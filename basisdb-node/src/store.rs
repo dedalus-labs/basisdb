@@ -139,22 +139,23 @@ impl RaftWal {
 
     /// Write records in staged order with one sync for every delta: group commit (§10.2.1).
     pub(crate) fn write_all(&mut self, records: &[Record]) -> Result<(), StoreError> {
-        let mut unsynced = false;
+        let mut deltas = Vec::new();
         for record in records {
             match record {
                 Record::Delta(delta) => {
-                    let encoded = postcard::to_stdvec(delta).map_err(StoreError::Encode)?;
-                    self.wal.append(self.delta_kind, encoded)?;
-                    unsynced = true;
+                    deltas.push(postcard::to_stdvec(delta).map_err(StoreError::Encode)?);
                 }
                 // A base holds every delta staged before it, so those need no sync of their own.
                 Record::Base(base) => {
+                    self.wal.append_all(self.delta_kind, &deltas)?;
+                    deltas.clear();
                     self.swap_in_base(base)?;
-                    unsynced = false;
                 }
             }
         }
-        if unsynced {
+        if !deltas.is_empty() {
+            // One write per segment for the whole run, then one sync.
+            self.wal.append_all(self.delta_kind, &deltas)?;
             self.wal.sync()?;
         }
         Ok(())
