@@ -108,6 +108,7 @@ correctness contract.
 | [14-storage.md](14-storage.md) | The log as the only write-ahead log, immutable files under one manifest, and incarnation fencing |
 | [15-range-runtime.md](15-range-runtime.md) | One Ready loop per range on its own thread, joined to the WAL writer, applier and image writer by channels |
 | [16-sql.md](16-sql.md) | PostgreSQL compatibility levels, types, plans and protocol, measured against reference applications' queries |
+| [17-answered-questions.md](17-answered-questions.md) | The primitives, and how each hard design question is answered by them or by prior art |
 | [18-documents.md](18-documents.md) | MongoDB core coverage, types, lowering, indexes, aggregation, transactions, change streams and wire protocol |
 | [19-objects.md](19-objects.md) | Full S3 object API levels, types, operations, conditional requests, GetPart, tagging, multipart uploads and versioning |
 | [20-analytics.md](20-analytics.md) | ClickHouse-modeled analytical SQL over columnar projections, insert-only ingest and snapshot consistency |
