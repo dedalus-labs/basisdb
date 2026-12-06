@@ -111,6 +111,7 @@ correctness contract.
 | [18-documents.md](18-documents.md) | MongoDB core coverage, types, lowering, indexes, aggregation, transactions, change streams and wire protocol |
 | [19-objects.md](19-objects.md) | Full S3 object API levels, types, operations, conditional requests, GetPart, tagging, multipart uploads and versioning |
 | [20-analytics.md](20-analytics.md) | ClickHouse-modeled analytical SQL over columnar projections, insert-only ingest and snapshot consistency |
+| [21-key-value.md](21-key-value.md) | DynamoDB core compatibility levels, types, operations, indexes, TTL, streams and protocol, checked against DynamoDB Local |
 | [22-vectors.md](22-vectors.md) | Vector types, distance operators, exact and HNSW search, freshness gating, pgvector-compatible SQL and native API |
 
 ## Performance Claims
