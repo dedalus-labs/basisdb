@@ -182,9 +182,10 @@ fn start(runtime: &RaftRuntime, parked: Parked) -> Result<Threads, RuntimeError>
     let range = shared.range;
     let ending = Arc::new(Ending(shared.clone()));
     let held = ending.clone();
+    let clock = runtime.clock.clone();
     let ready = spawn(format!("raft-{range}"), move || {
         let _held = held;
-        let mut ready = Ready::new(node, staged, disk);
+        let mut ready = Ready::new(node, staged, disk).with_clock(clock, shared.closed.clone());
         let ended = ready.run(&inputs, &|| shared.failed.load(Ordering::Acquire));
         match ended {
             Ok(Ended::Stopped) => {

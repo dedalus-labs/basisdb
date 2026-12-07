@@ -52,6 +52,7 @@ service KvService {
   // success ops if all hold and the failure ops otherwise, in one Raft entry.
   // A transaction carries at most 1,024 ops and 256 KiB of keys and values.
   rpc Txn(TxnRequest) returns (TxnResponse);
+  rpc TransactionStatus(TransactionStatusRequest) returns (TransactionStatusResponse);
 
   // Watch streams every change to a range from a start revision, in revision
   // order. A watcher that falls behind the server catches up from the stored
@@ -177,6 +178,10 @@ message RangeStatus {
   uint64 compaction_watermark = 9;
   // Snapshots of the range this node installed from a leader since it started.
   uint64 snapshots_installed = 10;
+  // The highest applied timestamp that fences future admissions.
+  uint64 closed_revision = 12;
+  // Every key has a final answer at or below this timestamp.
+  uint64 resolved_revision = 13;
 }
 
 message ListNamespacesRequest {
@@ -423,6 +428,30 @@ message NotLeader {
 // The error detail of a refusal whose keys lie in more than one range.
 message CrossRange {
   repeated uint64 range_ids = 1;
+}
+
+// TransactionPending lets a client resolve a request whose result was lost.
+message TransactionPending {
+  bytes token = 1;
+}
+
+message TransactionStatusRequest {
+  bytes token = 1;
+}
+
+message TransactionStatusResponse {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_PENDING = 1;
+    STATE_COMMITTED = 2;
+    STATE_ABORTED = 3;
+    STATE_REFUSED = 4;
+    STATE_COMPACTED = 5;
+  }
+  State state = 1;
+  uint64 revision = 2;
+  bool succeeded = 3;
+  string refusal = 4;
 }
 
 // Append an eight-byte big-endian unsigned integer to prefix. The integer

@@ -60,6 +60,7 @@ impl RaftRuntime {
         transport: Arc<PeerTransport>,
         proposals: Histogram,
         boot: Boot,
+        clock: Option<Arc<crate::clock::Clock>>,
     ) -> Result<Self, RuntimeError> {
         let member = boot.member();
         info!(%member, %range, ?boot, "decided Raft member");
@@ -95,6 +96,15 @@ impl RaftRuntime {
             restored.changes = Changes::new(config.store.watch_buffer);
             *state.write().await = restored;
         }
+        let (closed, last) = {
+            let state = state.read().await;
+            (state.closed, super::ready::recovered_floor(&persistent, &state)?)
+        };
+        if let Some(clock) = &clock {
+            clock.acknowledge(last).await?;
+        } else if last != 0 {
+            return Err(RuntimeError::TimestampMode);
+        }
         let node = RaftNode::restore(consensus, persistent);
         let (inputs, receiver) = mpsc::channel();
         let reports = inputs.clone();
@@ -115,6 +125,7 @@ impl RaftRuntime {
             transport,
             clients: StdRwLock::new(clients),
             failed: AtomicBool::new(false),
+            closed: Arc::new(AtomicU64::new(closed)),
             status: watch::Sender::new(Status::of(&node)),
             ended: watch::Sender::new(false),
             stopped: StdMutex::new(None),
@@ -132,6 +143,7 @@ impl RaftRuntime {
         let (staged, wal) = store.split();
         Ok(Self {
             config,
+            clock,
             member,
             stale,
             quorum_lost: StdMutex::new(None),

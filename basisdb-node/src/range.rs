@@ -7,8 +7,8 @@
 //!
 //! A node hosts one runtime per range, each with its own log, snapshot and
 //! store under `ranges/<id>/` in the data directory. Every range shares the
-//! node's identity and peer transport. A call is served by the one range
-//! holding all of its keys.
+//! node's identity and peer transport. Timestamped requests can coordinate
+//! multiple ranges.
 
 use std::fmt;
 use std::ops::Bound;
@@ -17,10 +17,12 @@ use std::sync::Arc;
 
 use basisdb_mvcc::KeyRange;
 use basisdb_proto::generated::basisdb::kv::v1::CrossRange;
-use connectrpc::{ConnectError, ErrorDetail};
+use basisdb_storage::Span as KeySpan;
+use connectrpc::{ConnectError, ErrorCode, ErrorDetail};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
+use tokio::time::{Duration, sleep, timeout};
 use tracing::info;
 
 use crate::command::KvState;
@@ -29,7 +31,7 @@ use crate::incarnation::digest;
 use crate::metrics::Metrics;
 use crate::runtime::{RaftRuntime, RuntimeError};
 use crate::tables::SegmentCache;
-use crate::transport::PeerTransport;
+use crate::transport::{PeerTransport, RangeAnswer, RangeCall};
 
 /// The Connect type name of the detail on every cross-range refusal.
 const CROSS_RANGE_TYPE: &str = "basisdb.kv.v1.CrossRange";
@@ -54,7 +56,7 @@ pub(crate) struct Span {
 
 impl Span {
     /// Whether every key of `range` is in this span.
-    fn covers(&self, range: &KeyRange) -> bool {
+    pub(crate) fn covers(&self, range: &KeyRange) -> bool {
         let starts_inside = match &range.0 {
             Bound::Included(start) | Bound::Excluded(start) => start >= &self.start,
             Bound::Unbounded => self.start.is_empty(),
@@ -66,6 +68,13 @@ impl Span {
             (Bound::Excluded(last), Some(end)) => last <= end,
         };
         starts_inside && ends_inside
+    }
+
+    /// The part of a normalized request owned by this range.
+    fn clip(&self, requested: &KeySpan) -> Option<KeySpan> {
+        let owned = KeySpan { start: self.start.clone(), end: self.end.clone() };
+        let part = owned.intersect(requested);
+        (!part.is_empty()).then_some(part)
     }
 }
 
@@ -92,6 +101,125 @@ pub(crate) struct Range {
     pub(crate) tables: Arc<SegmentCache>,
 }
 
+impl Range {
+    pub(crate) async fn call(&self, request: RangeCall) -> Result<RangeAnswer, ConnectError> {
+        let participant = crate::cross_range::participant(self.id);
+        match request {
+            RangeCall::Close(revision) => {
+                self.runtime.close_to(revision).await?;
+                Ok(RangeAnswer::Closed)
+            }
+            RangeCall::Admit { attempt, part } => {
+                if self.runtime.clock.is_none()
+                    || !attempt.participants.contains(&participant)
+                    || !crate::clock::attempt_slot(attempt.revision)
+                    || part.command.txn.key_ranges().iter().any(|keys| !self.span.covers(keys))
+                {
+                    return Err(ConnectError::failed_precondition("invalid participant admission"));
+                }
+                let crate::command::KvApplyResult::Admitted(vote) = self
+                    .runtime
+                    .propose_at(crate::command::KvCommand::Admit { attempt, participant, part }, 0)
+                    .await?
+                else {
+                    return Err(ConnectError::internal("invalid admission result"));
+                };
+                Ok(RangeAnswer::Admitted(vote))
+            }
+            RangeCall::Status(attempt) => {
+                self.runtime.read_barrier().await?;
+                let state = self.state.read().await;
+                if let Some(decided) = state.cross.decided.get(&attempt.id) {
+                    if decided.attempt != attempt {
+                        return Err(ConnectError::invalid_argument("attempt identity mismatch"));
+                    }
+                    return Ok(RangeAnswer::Decided(decided.clone()));
+                }
+                if attempt.revision < state.read_store().watermark() {
+                    return Ok(RangeAnswer::Compacted);
+                }
+                let status = state
+                    .cross
+                    .admitted
+                    .status(&attempt)
+                    .map_err(crate::cross_range::admission_error)?;
+                Ok(RangeAnswer::Status(status))
+            }
+            RangeCall::Compare(attempt) => {
+                self.runtime.read_barrier().await?;
+                let state = self.state.read().await;
+                state.part_at(&attempt)?;
+                let result = state.evaluate_cross(&attempt).await;
+                Ok(RangeAnswer::Compared(crate::cross_range::semantic_answer(result)?))
+            }
+            RangeCall::Preflight { attempt, succeeded } => {
+                self.runtime.read_barrier().await?;
+                let state = self.state.read().await;
+                state.part_at(&attempt)?;
+                let result = state.preflight_cross(&attempt, succeeded).await;
+                Ok(RangeAnswer::Preflight(crate::cross_range::semantic_answer(result)?))
+            }
+            RangeCall::Decide { attempt, decision } => {
+                if self.runtime.clock.is_none() || !attempt.participants.contains(&participant) {
+                    return Err(ConnectError::failed_precondition("invalid participant decision"));
+                }
+                let crate::command::KvApplyResult::Decided(decided) = self
+                    .runtime
+                    .propose_at(crate::command::KvCommand::Decide { attempt, decision }, 0)
+                    .await?
+                else {
+                    return Err(ConnectError::internal("invalid decision result"));
+                };
+                Ok(RangeAnswer::Decided(decided))
+            }
+            RangeCall::Claim { client, sequence, attempt, replace } => {
+                self.session_request(
+                    client,
+                    crate::command::KvCommand::ClaimRequest { client, sequence, attempt, replace },
+                )
+                .await
+            }
+            RangeCall::Complete { client, sequence, attempt, receipt } => {
+                self.session_request(
+                    client,
+                    crate::command::KvCommand::CompleteRequest {
+                        client,
+                        sequence,
+                        attempt,
+                        receipt,
+                    },
+                )
+                .await
+            }
+            RangeCall::Certify(attempt) => {
+                if self.runtime.clock.is_none() || !attempt.participants.contains(&participant) {
+                    return Err(ConnectError::failed_precondition(
+                        "invalid participant certificate",
+                    ));
+                }
+                self.runtime.propose_at(crate::command::KvCommand::Certify(attempt), 0).await?;
+                Ok(RangeAnswer::Certified)
+            }
+        }
+    }
+
+    async fn session_request(
+        &self,
+        client: u64,
+        command: crate::command::KvCommand,
+    ) -> Result<RangeAnswer, ConnectError> {
+        if self.runtime.clock.is_none() || client >> 32 != self.id.0 {
+            return Err(ConnectError::failed_precondition("session belongs to a different range"));
+        }
+        match self.runtime.propose_at(command, 0).await? {
+            crate::command::KvApplyResult::SessionRequest(request) => {
+                Ok(RangeAnswer::SessionRequest(request))
+            }
+            _ => Err(ConnectError::internal("unexpected session request result")),
+        }
+    }
+}
+
 /// Every range this node hosts, in key order, covering the whole keyspace.
 pub(crate) struct Ranges {
     /// In key order, the first starting at the empty key.
@@ -110,6 +238,7 @@ impl Ranges {
         if data_dir.join(RAFT_DIR).exists() {
             return Err(RangeError::LegacyLayout { data_dir: data_dir.to_path_buf() });
         }
+        let clock = crate::clock::Clock::open(config).map_err(RuntimeError::from)?.map(Arc::new);
         let transport = Arc::new(PeerTransport::new(
             config.raft_key.clone(),
             config.raft_addr,
@@ -134,6 +263,7 @@ impl Ranges {
                 transport.clone(),
                 metrics.proposals(id),
                 boot,
+                clock.clone(),
             )
             .await?;
             let tables = Arc::new(SegmentCache::new(runtime.config().tables_dir()));
@@ -201,8 +331,58 @@ impl Ranges {
         if holder.span.covers(range) {
             return Ok(holder);
         }
-        let spanned = self.hosted.iter().filter(|candidate| overlaps(&candidate.span, range));
-        Err(cross_range(spanned.map(|candidate| candidate.id)))
+        Err(cross_range(self.fragments(range).map(|(range, _)| range.id)))
+    }
+
+    /// Clip the request to each owning range, in key order.
+    pub(crate) fn fragments(&self, range: &KeyRange) -> impl Iterator<Item = (&Range, KeySpan)> {
+        let requested = KeySpan::of(range);
+        self.hosted
+            .iter()
+            .filter_map(move |range| range.span.clip(&requested).map(|part| (range, part)))
+    }
+
+    pub(crate) async fn call(
+        &self,
+        range: &Range,
+        request: RangeCall,
+    ) -> Result<RangeAnswer, ConnectError> {
+        let leader = range.runtime.status().borrow().leader;
+        match leader {
+            Some(leader) if leader == range.runtime.member().node() => range.call(request).await,
+            Some(leader) => self.transport.range_call(leader, range.id, request).await,
+            None => Err(range.runtime.not_leader(None)),
+        }
+    }
+
+    pub(crate) async fn close_snapshot(
+        &self,
+        range: &Range,
+        revision: basisdb_mvcc::Version,
+    ) -> Result<(), ConnectError> {
+        timeout(Duration::from_secs(5), async {
+            while range.runtime.closed() < revision {
+                match self.call(range, RangeCall::Close(revision)).await {
+                    Ok(RangeAnswer::Closed) => return range.runtime.wait_closed(revision).await,
+                    Ok(_) => {
+                        return Err(ConnectError::internal("unexpected snapshot close result"));
+                    }
+                    Err(error)
+                        if error.code == ErrorCode::Unavailable
+                            || error
+                                .details
+                                .iter()
+                                .any(|detail| detail.type_url == "basisdb.kv.v1.NotLeader") =>
+                    {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ConnectError::unavailable("could not close the snapshot"))?
     }
 
     /// The one range holding every key in `keys`; the first range when there are none.
@@ -240,19 +420,6 @@ pub(crate) fn spans(split_keys: &[Vec<u8>]) -> Result<Vec<(RangeId, Span)>, Rang
     Ok(spans)
 }
 
-fn overlaps(span: &Span, range: &KeyRange) -> bool {
-    let after_start = match (&range.1, span.start.as_slice()) {
-        (Bound::Unbounded, _) => true,
-        (Bound::Included(last), start) => last.as_slice() >= start,
-        (Bound::Excluded(last), start) => last.as_slice() > start,
-    };
-    let before_end = match (&range.0, &span.end) {
-        (_, None) | (Bound::Unbounded, _) => true,
-        (Bound::Included(first) | Bound::Excluded(first), Some(end)) => first < end,
-    };
-    after_start && before_end
-}
-
 /// Refuse a call whose keys lie in more than one range, naming them as a typed detail.
 fn cross_range(ranges: impl Iterator<Item = RangeId>) -> ConnectError {
     let range_ids: Vec<u64> = ranges.map(|range| range.0).collect();
@@ -277,5 +444,36 @@ impl Ranges {
         let first = ranges.first();
         let (runtime, state) = (first.runtime.clone(), first.state.clone());
         Ok((ranges, runtime, state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_partitions_inclusive_and_unbounded_requests() -> Result<(), RangeError> {
+        let owned = spans(&[b"m".to_vec(), b"z".to_vec()])?;
+        let inclusive =
+            KeySpan::of(&(Bound::Excluded(b"a".to_vec()), Bound::Included(b"m".to_vec())));
+        let unbounded = KeySpan::of(&(Bound::Included(b"z".to_vec()), Bound::Unbounded));
+        let clipped = |request: &KeySpan| {
+            owned
+                .iter()
+                .filter_map(|(id, span)| span.clip(request).map(|part| (*id, part)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            clipped(&inclusive),
+            [
+                (RangeId(1), KeySpan { start: b"a\0".to_vec(), end: Some(b"m".to_vec()) }),
+                (RangeId(2), KeySpan::point(b"m")),
+            ]
+        );
+        assert_eq!(
+            clipped(&unbounded),
+            [(RangeId(3), KeySpan { start: b"z".to_vec(), end: None })]
+        );
+        Ok(())
     }
 }

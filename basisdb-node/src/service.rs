@@ -18,7 +18,8 @@ use basisdb_proto::generated::basisdb::kv::v1::{
     HeadRequest, HeadResponse, KvService, KvServiceExt, ListNamespacesRequest,
     ListNamespacesResponse, ListRequest, ListResponse, PutRequest, PutResponse, RangeRequest,
     RangeResponse, RangeStatus, RegisterSessionRequest, RegisterSessionResponse, StatusRequest,
-    StatusResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
+    StatusResponse, TransactionStatusRequest, TransactionStatusResponse, TxnRequest, TxnResponse,
+    WatchRequest, WatchResponse,
 };
 use basisdb_storage::Snapshot;
 use connectrpc::{
@@ -128,7 +129,7 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
                     return Ok(());
                 };
                 tokio::select! {
-                    served = basisdb_sql::serve::serve(listener, api, config.auth.sql_login()) => {
+                    served = basisdb_sql::serve::serve(listener, api.clone(), config.auth.sql_login()) => {
                         served.context("serving SQL")
                     }
                     () = drained(stopping.clone()) => Ok(()),
@@ -141,11 +142,14 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
         let runs = ranges.iter().map(|range| range.runtime.clone().run());
         futures_util::future::try_join_all(runs).await.context("driving Raft runtime")
     });
+    let recovery = api.recover_cross_transactions();
+    tokio::pin!(recovery);
     tokio::pin!(serving);
     tokio::select! {
         served = &mut serving => served.map(|_| ())?,
         driven = &mut driving => drop(driven?),
         signalled = shutdown_signal() => signalled?,
+        () = &mut recovery => {},
     }
     info!("stopping: draining RPCs");
     let _ = stop.send(());
@@ -193,6 +197,14 @@ pub(crate) fn kv_app(api: Arc<KvApi>) -> AxumRouter {
 
 #[allow(refining_impl_trait)]
 impl KvService for KvApi {
+    async fn transaction_status(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, TransactionStatusRequest>,
+    ) -> ServiceResult<TransactionStatusResponse> {
+        Response::ok(self.transaction_outcome(request.token).await?)
+    }
+
     async fn list_namespaces(
         &self,
         _ctx: RequestContext,
@@ -205,7 +217,7 @@ impl KvService for KvApi {
             range.runtime.read_index().await?;
             let state = range.state.read().await;
             let store = state.read_store();
-            let pin = store.pin(store.applied()).map_err(storage_error)?;
+            let pin = store.pin(state.current_version()).map_err(storage_error)?;
             drop(state);
             pages.push(crate::browse::namespaces(&pin, request.start_after, limit).await?);
         }
@@ -224,7 +236,7 @@ impl KvService for KvApi {
         range.runtime.read_index().await?;
         let state = range.state.read().await;
         let store = state.read_store();
-        let pin = store.pin(store.applied()).map_err(storage_error)?;
+        let pin = store.pin(state.current_version()).map_err(storage_error)?;
         drop(state);
         Response::ok(
             crate::browse::entries(
@@ -244,7 +256,12 @@ impl KvService for KvApi {
         request: ServiceRequest<'_, RegisterSessionRequest>,
     ) -> ServiceResult<RegisterSessionResponse> {
         let range = self.ranges.for_key(request.key);
-        match range.runtime.propose(KvCommand::RegisterSession).await? {
+        let command = if range.runtime.clock.is_some() {
+            KvCommand::RegisterScopedSession { range: range.id.0 }
+        } else {
+            KvCommand::RegisterSession
+        };
+        match range.runtime.propose(command).await? {
             KvApplyResult::RegisterSession(response) => Response::ok(response),
             _ => Err(ConnectError::internal("Raft session command mismatch")),
         }
@@ -406,7 +423,7 @@ impl KvApi {
         range.runtime.read_index().await?;
         let state = range.state.read().await;
         let store = state.read_store();
-        let pin = store.pin(store.applied()).map_err(storage_error)?;
+        let pin = store.pin(state.current_version()).map_err(storage_error)?;
         drop(state);
         pin.get(&name.store_key())
             .await
@@ -422,7 +439,7 @@ async fn range_status(range: &Range) -> Result<RangeStatus, ConnectError> {
     let leader_slot = range.runtime.progress().leader_slot.unwrap_or(0);
     let state = range.state.read().await;
     let store = state.read_store();
-    let pin = store.pin(store.applied()).map_err(storage_error)?;
+    let pin = store.pin(state.current_version()).map_err(storage_error)?;
     let mut status = RangeStatus {
         range_id: range.id.0,
         start_key: range.span.start.clone(),
@@ -433,6 +450,8 @@ async fn range_status(range: &Range) -> Result<RangeStatus, ConnectError> {
         applied_index: state.applied,
         compaction_watermark: state.read_store().watermark(),
         snapshots_installed: state.snapshots_installed,
+        closed_revision: state.closed,
+        resolved_revision: state.resolved_through(),
         ..Default::default()
     };
     drop(state);

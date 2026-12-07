@@ -17,7 +17,7 @@ use std::time::Duration;
 use basisdb_core::{SharedString, fs};
 use basisdb_node::{
     AdminToken, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey, RetentionPolicy,
-    Rollback, Slot, StoreConfig, TokenDigest, raft_config,
+    Rollback, Slot, StoreConfig, TimeConfig, TokenDigest, raft_config,
 };
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ReadOnly;
@@ -29,6 +29,8 @@ struct ConfigFile {
     node: NodeSection,
     storage: StorageSection,
     cluster: ClusterSection,
+    #[serde(default, skip_serializing_if = "TimeConfig::is_legacy")]
+    time: TimeConfig,
     #[serde(default)]
     consensus: ConsensusSection,
     #[serde(default)]
@@ -340,6 +342,7 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         durability,
         join: config.cluster.join,
         split_keys: config.cluster.split_keys.into_iter().map(String::into_bytes).collect(),
+        time: config.time,
         snapshot_entries: config.storage.snapshot_entries,
         snapshot_catch_up_entries: config.storage.snapshot_catch_up_entries,
         auth,

@@ -20,6 +20,7 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
 
 pub(crate) enum Input {
     Propose(Command, Reply<crate::command::KvApplyResult>),
+    ProposeAt(Command, basisdb_mvcc::Version, Reply<crate::command::KvApplyResult>),
     Message(Message),
     Install(Box<Received>),
     SnapshotReport(NodeId, SnapshotOutcome),

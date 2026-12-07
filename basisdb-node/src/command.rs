@@ -9,13 +9,13 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use basisdb_mvcc::{Conflict, Store, Txn, TxnOutcome, VersionError};
+use basisdb_mvcc::{Conflict, Store, Txn, TxnOutcome, Version, VersionError};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactResponse, DeleteResponse, PutResponse, RegisterSessionResponse, TxnResponse,
 };
 use basisdb_storage::Engine;
 use connectrpc::ConnectError;
-use dedalus_raft::LogIndex;
+use dedalus_raft::{Command, LogIndex};
 use serde::{Deserialize, Serialize};
 
 use crate::incarnation::{MemberId, Slot};
@@ -30,13 +30,39 @@ const SESSION_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const SESSION_SWEEP_INTERVAL_MS: u64 = SESSION_TIMEOUT_MS / 10;
 
 /// One log entry: a command and the leader's wall-clock time when it was proposed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KvEntry {
     pub(crate) at_ms: u64,
     pub(crate) command: KvCommand,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// A u64 varint cannot begin with eleven continuation bytes.
+const FORMAT_PREFIX: [u8; 11] = [0xff; 11];
+const TIME_FORMAT: u8 = 1;
+
+pub(crate) fn stamp(command: Command, revision: Version) -> Result<Command, postcard::Error> {
+    let mut stamped = FORMAT_PREFIX.to_vec();
+    stamped.push(TIME_FORMAT);
+    let mut stamped = postcard::to_extend(&revision, stamped)?;
+    stamped.extend(command.0);
+    Ok(Command(stamped))
+}
+
+pub(crate) fn split_command(bytes: &[u8]) -> Result<(Option<Version>, &[u8]), postcard::Error> {
+    let Some(tagged) = bytes.strip_prefix(&FORMAT_PREFIX) else {
+        return Ok((None, bytes));
+    };
+    let Some((&TIME_FORMAT, payload)) = tagged.split_first() else {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    };
+    let (revision, raw) = postcard::take_from_bytes::<Version>(payload)?;
+    if revision == 0 || revision > crate::clock::MAX_REVISION {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok((Some(revision), raw))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum KvCommand {
     RegisterSession,
     Put {
@@ -86,6 +112,32 @@ pub(crate) enum KvCommand {
         end: Option<Vec<u8>>,
         retain_ms: u64,
     },
+    Close,
+    Admit {
+        attempt: basisdb_mvcc::admission::Attempt,
+        participant: basisdb_mvcc::admission::Participant,
+        part: crate::cross_range::Part,
+    },
+    Decide {
+        attempt: basisdb_mvcc::admission::Attempt,
+        decision: crate::cross_range::Decision,
+    },
+    RegisterScopedSession {
+        range: u64,
+    },
+    ClaimRequest {
+        client: u64,
+        sequence: u64,
+        attempt: basisdb_mvcc::admission::Attempt,
+        replace: Option<basisdb_mvcc::admission::TransactionId>,
+    },
+    CompleteRequest {
+        client: u64,
+        sequence: u64,
+        attempt: basisdb_mvcc::admission::TransactionId,
+        receipt: Option<crate::cross_range::Receipt>,
+    },
+    Certify(basisdb_mvcc::admission::Attempt),
 }
 
 pub(crate) enum KvApplyResult {
@@ -97,6 +149,11 @@ pub(crate) enum KvApplyResult {
     Txn(TxnResponse),
     Compact(CompactResponse),
     Expired,
+    Closed,
+    Admitted(basisdb_mvcc::admission::Vote),
+    Decided(crate::cross_range::Decided),
+    SessionRequest(crate::cross_range::RequestRecord),
+    Certified,
 }
 
 /// A clone shares the store, which a snapshot image reads while the applier goes on.
@@ -117,6 +174,12 @@ pub(crate) struct KvState {
     /// The index of the last applied entry. Entries that write no key leave
     /// the store's version behind it.
     pub(crate) applied: LogIndex,
+    /// The latest applied timestamped command. Snapshots encode it in a
+    /// separately versioned extension of the legacy state.
+    #[serde(skip)]
+    pub(crate) closed: Version,
+    #[serde(skip)]
+    pub(crate) cross: crate::cross_range::State,
     pub(crate) sessions: BTreeMap<u64, SessionState>,
     pub(crate) clock_ms: u64,
     last_sweep_ms: u64,
@@ -163,20 +226,38 @@ impl KvState {
         self.apply_command(index, entry, None).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn apply_command(
         &mut self,
         index: LogIndex,
         entry: KvEntry,
         engine: Option<&mut Engine>,
     ) -> Result<KvApplyResult, ConnectError> {
-        self.applied = index;
+        self.apply_at(index, index, entry, engine).await
+    }
+
+    pub(crate) async fn apply_at(
+        &mut self,
+        index: LogIndex,
+        revision: Version,
+        entry: KvEntry,
+        engine: Option<&mut Engine>,
+    ) -> Result<KvApplyResult, ConnectError> {
+        self.applied = self.applied.max(index);
         // Log time only moves forward, even when a new leader's clock lags the old one's.
         self.clock_ms = self.clock_ms.max(entry.at_ms);
         self.expire_sessions();
         match entry.command {
             // §6.3, Figure 6.1 RegisterClient: allocate a session in log order.
             KvCommand::RegisterSession => {
-                let client_id = self.next_client_id()?;
+                let client_id = self.next_client_id(0)?;
+                Ok(KvApplyResult::RegisterSession(RegisterSessionResponse {
+                    client_id,
+                    ..Default::default()
+                }))
+            }
+            KvCommand::RegisterScopedSession { range } => {
+                let client_id = self.next_client_id(range)?;
                 Ok(KvApplyResult::RegisterSession(RegisterSessionResponse {
                     client_id,
                     ..Default::default()
@@ -192,7 +273,7 @@ impl KvState {
                 if_none_match,
             } => {
                 self.apply_put(
-                    index,
+                    revision,
                     client_id,
                     sequence,
                     &namespace,
@@ -205,8 +286,10 @@ impl KvState {
                 .await
             }
             KvCommand::Delete { client_id, sequence, namespace, key, if_match } => {
-                self.apply_delete(index, client_id, sequence, &namespace, &key, &if_match, engine)
-                    .await
+                self.apply_delete(
+                    revision, client_id, sequence, &namespace, &key, &if_match, engine,
+                )
+                .await
             }
             KvCommand::SetPeer { slot, raft_addr, client_addr, member } => {
                 self.set_peer(slot, raft_addr, client_addr, member)
@@ -215,7 +298,7 @@ impl KvState {
                 self.apply_ingest(index, client_id, sequence, table, lines)
             }
             KvCommand::Txn { client_id, sequence, txn } => {
-                self.apply_txn(index, client_id, sequence, txn, engine).await
+                self.apply_txn(revision, client_id, sequence, txn, engine).await
             }
             KvCommand::Compact { below } => self.apply_compact(below, engine),
             KvCommand::ExpirePrefix { mut prefix, start, end, retain_ms } => {
@@ -229,12 +312,49 @@ impl KvState {
                         ConnectError::failed_precondition("prefix retention requires sorted runs")
                     })?;
                     if !span.is_empty() {
-                        engine.apply_range_tombstone(index, span.clone()).map_err(storage_error)?;
-                        self.changes.replay_deletes(index, span);
+                        if self.closed == 0 {
+                            engine.apply_range_tombstone(revision, span.clone())
+                        } else {
+                            engine.apply_resolved_tombstone(revision, span.clone())
+                        }
+                        .map_err(storage_error)?;
+                        self.changes.replay_deletes(revision, span);
                     }
                 }
                 Ok(KvApplyResult::Expired)
             }
+            KvCommand::Close => Ok(KvApplyResult::Closed),
+            KvCommand::Admit { attempt, participant, part } => {
+                let watermark = self.read_store().watermark();
+                let writes = part.command.txn.write_ranges();
+                let request = basisdb_mvcc::admission::Admission {
+                    snapshot: None,
+                    watermark,
+                    max_lead: crate::clock::MAX_ADMISSION_LEAD,
+                    part,
+                    writes,
+                };
+                match self.cross.admitted.admit(attempt, revision, participant, request) {
+                    Ok(vote) => Ok(KvApplyResult::Admitted(vote)),
+                    Err(error) => {
+                        self.cross
+                            .admitted
+                            .close(revision)
+                            .map_err(crate::cross_range::admission_error)?;
+                        Err(crate::cross_range::admission_error(error))
+                    }
+                }
+            }
+            KvCommand::Decide { attempt, decision } => {
+                self.apply_cross_decision(attempt, decision, engine).await
+            }
+            KvCommand::ClaimRequest { client, sequence, attempt, replace } => self
+                .claim_request(client, sequence, attempt, replace)
+                .map(KvApplyResult::SessionRequest),
+            KvCommand::CompleteRequest { client, sequence, attempt, receipt } => self
+                .complete_request(client, sequence, attempt, receipt)
+                .map(KvApplyResult::SessionRequest),
+            KvCommand::Certify(attempt) => self.certify(&attempt),
         }
     }
 
@@ -245,9 +365,18 @@ impl KvState {
         engine: Option<&mut Engine>,
     ) -> Result<TxnOutcome, ConnectError> {
         let events = self.changes.events();
-        match engine {
-            Some(engine) => engine.apply(index, txn, events).await.map_err(storage_error),
-            None => self.store.apply(index, txn, events).map_err(|error| conflict_error(&error)),
+        match (engine, self.closed != 0) {
+            (Some(engine), true) => {
+                engine.apply_resolved(index, txn, events).await.map_err(storage_error)
+            }
+            (Some(engine), false) => engine.apply(index, txn, events).await.map_err(storage_error),
+            (None, true) => self
+                .store
+                .apply_resolved(index, txn, events)
+                .map_err(|error| conflict_error(&error)),
+            (None, false) => {
+                self.store.apply(index, txn, events).map_err(|error| conflict_error(&error))
+            }
         }
     }
 
@@ -282,12 +411,24 @@ impl KvState {
         }
         self.last_sweep_ms = self.clock_ms;
         let now = self.clock_ms;
-        self.sessions
-            .retain(|_, session| now.saturating_sub(session.last_active_ms) <= SESSION_TIMEOUT_MS);
+        self.sessions.retain(|id, session| {
+            now.saturating_sub(session.last_active_ms) <= SESSION_TIMEOUT_MS
+                || self.cross.requests.get(id).is_some_and(|request| !request.finished)
+        });
+        self.cross.requests.retain(|id, _| self.sessions.contains_key(id));
     }
 
-    fn next_client_id(&mut self) -> Result<u64, ConnectError> {
-        let client_id = self.next_client_id;
+    fn next_client_id(&mut self, range: u64) -> Result<u64, ConnectError> {
+        let client_id = if range == 0 {
+            self.next_client_id
+        } else {
+            let range = u32::try_from(range).map_err(|_| {
+                ConnectError::resource_exhausted("session range id space exhausted")
+            })?;
+            let sequence = u32::try_from(self.next_client_id)
+                .map_err(|_| ConnectError::resource_exhausted("session id space exhausted"))?;
+            u64::from(range) << 32 | u64::from(sequence)
+        };
         self.next_client_id = self
             .next_client_id
             .checked_add(1)

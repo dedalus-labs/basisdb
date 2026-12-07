@@ -206,6 +206,14 @@ impl RaftService for Recorder {
     ) -> impl Future<Output = ServiceResult<Ack>> + Send {
         std::future::ready(Err(ConnectError::unimplemented("the recorder takes no snapshots")))
     }
+
+    async fn range_call(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, RangeCallRequest>,
+    ) -> ServiceResult<RangeCallResponse> {
+        Err(ConnectError::unimplemented("the recorder takes no range calls"))
+    }
 }
 
 fn heartbeat(to: NodeId, term: u64) -> Message {
@@ -244,6 +252,7 @@ fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<N
         durability: Durability::Stable,
         join: false,
         split_keys: Vec::new(),
+        time: crate::TimeConfig::LogIndex,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,
