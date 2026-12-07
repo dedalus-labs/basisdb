@@ -28,6 +28,27 @@ pub struct Txn {
     pub failure: Vec<Op>,
 }
 
+impl Txn {
+    /// All spans touched by a compare or by either possible branch.
+    pub fn key_ranges(&self) -> Vec<KeyRange> {
+        self.compares
+            .iter()
+            .map(|compare| compare.keys.clone())
+            .chain(self.success.iter().chain(&self.failure).map(Op::key_range))
+            .collect()
+    }
+
+    /// Spans that either branch may write, before the branch is known.
+    pub fn write_ranges(&self) -> Vec<KeyRange> {
+        self.success
+            .iter()
+            .chain(&self.failure)
+            .filter(|op| !matches!(op, Op::Range { .. }))
+            .map(Op::key_range)
+            .collect()
+    }
+}
+
 /// A test of every live key in `keys` against `target`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compare {
@@ -104,6 +125,22 @@ pub enum Op {
 }
 
 impl Op {
+    /// The keys this operation can access.
+    pub fn key_range(&self) -> KeyRange {
+        match self {
+            Self::Put { key, .. }
+            | Self::Atomic { key, .. }
+            | Self::CounterAdd { key, .. }
+            | Self::JsonUpdate { key, .. } => {
+                (Bound::Included(key.clone()), Bound::Included(key.clone()))
+            }
+            Self::PutRef { key, .. } | Self::PutRefPatched { key, .. } => {
+                (Bound::Included(key.encode(0)), Bound::Included(key.encode(u64::MAX)))
+            }
+            Self::DeleteRange { keys } | Self::Range { keys, .. } => keys.clone(),
+        }
+    }
+
     /// The key whose previous value resolution needs.
     pub fn resolution_input(&self) -> Option<&Vec<u8>> {
         match self {

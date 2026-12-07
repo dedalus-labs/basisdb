@@ -3,12 +3,9 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Reads: the memtable and the runs merged newest first.
-//!
-//! Every run covers a revision span below the memtable's and below every
-//! newer run's, so a point read stops at the first base it meets, and a
-//! range tombstone in one source hides only versions in it and older ones.
+//! Reads merge versions from memtables and runs in revision order.
 
+use std::cmp::Reverse;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -20,7 +17,7 @@ use crate::codec::Stored;
 use crate::error::{Corruption, Error};
 use crate::fold::{Version, fold};
 use crate::key;
-use crate::memtable::Memtable;
+use crate::memtable::{Entry, Memtable};
 use crate::run::{Run, Sequential};
 use crate::span::Span;
 
@@ -79,30 +76,26 @@ impl View {
     /// The key's visible versions at or below `at`, newest first, down to a base.
     async fn collect_chain(&self, user_key: &[u8], at: Revision) -> Result<Vec<Version>, Error> {
         let mut chain = Vec::new();
-        let mut hidden = self.cover_memtables(user_key, at);
+        // A base ends the chain, unless a newer base or range tombstone
+        // supersedes it. Other sources can still contain newer deltas.
+        let mut floor = self.cover_memtables(user_key, at);
         for memtable in &self.memtables {
-            for (stored, value) in memtable.read_versions(user_key, at) {
-                if take(&mut chain, decode_version(MEMTABLE, &stored, &value)?, hidden) {
-                    return Ok(chain);
-                }
-            }
+            collect_source(&mut chain, &mut floor, MEMTABLE, memtable.read_versions(user_key, at))?;
         }
         for run in &self.runs {
             let (oldest, newest) = run.file.timestamps;
-            if oldest > at {
+            if oldest > at || newest < floor {
                 continue;
             }
-            hidden = hidden.max(run.cover(user_key, at).await?);
-            if hidden > newest {
-                break;
-            }
-            let location = run.file.location.as_str();
-            for (stored, value) in run.read_versions(user_key, at).await? {
-                if take(&mut chain, decode_version(location, &stored, &value)?, hidden) {
-                    return Ok(chain);
-                }
+            floor = floor.max(run.cover(user_key, at).await?);
+            if newest >= floor {
+                let location = run.file.location.as_str();
+                let versions = run.read_versions(user_key, at).await?;
+                collect_source(&mut chain, &mut floor, location, versions)?;
             }
         }
+        chain.retain(|version| version.revision >= floor);
+        chain.sort_by_key(|version| Reverse(version.revision));
         Ok(chain)
     }
 
@@ -154,6 +147,28 @@ impl View {
         }
         Ok(None)
     }
+}
+
+/// Skip any source history below the freshest base or covering tombstone.
+fn collect_source(
+    chain: &mut Vec<Version>,
+    floor: &mut Revision,
+    location: &str,
+    versions: Vec<Entry>,
+) -> Result<(), Error> {
+    for (stored, value) in versions {
+        let version = decode_version(location, &stored, &value)?;
+        if version.revision < *floor {
+            break;
+        }
+        if version.stored.is_base() {
+            *floor = version.revision;
+            chain.push(version);
+            break;
+        }
+        chain.push(version);
+    }
+    Ok(())
 }
 
 /// Add `found` to the chain unless a range tombstone hides it. True once
@@ -367,5 +382,52 @@ impl Merged {
         let Some(stored) = least else { return Ok(None) };
         let prefix = key::decode(stored).map_err(|reason| Error::corrupt(MEMTABLE, reason))?.prefix;
         Ok(Some(prefix.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use basisdb_mvcc::{Events, Op, Txn, Value};
+    use object_store::{memory::InMemory, path::Path};
+
+    use super::*;
+    use crate::{Engine, EngineOptions};
+
+    #[tokio::test]
+    async fn point_reads_merge_overlapping_memtable_and_run_revisions() -> Result<(), Error> {
+        let mut engine =
+            Engine::open(Arc::new(InMemory::new()), Path::from("range"), EngineOptions::default())
+                .await?;
+        engine
+            .apply(
+                20,
+                Txn {
+                    success: vec![Op::Put { key: b"a".to_vec(), value: Value::Int(20) }],
+                    ..Txn::default()
+                },
+                Events::Skip,
+            )
+            .await?;
+        engine
+            .apply_range_tombstone(21, Span { start: b"b".to_vec(), end: Some(b"c".to_vec()) })?;
+        engine.flush(21).await?;
+
+        // Simulate a lower timestamp materialized after the higher revisions
+        // were flushed. The engine's public apply path is still monotonic.
+        let active = engine.active();
+        active.insert(key::encode(b"a", 15, key::Kind::Tombstone), Stored::Tombstone.encode());
+        let late = Stored::Value { exact: None, value: Value::Int(16) };
+        active.insert(key::encode(b"b", 16, late.kind()), late.encode());
+
+        let view = engine.shared.view();
+        assert_eq!(view.get(b"a", 15).await?, None);
+        assert_eq!(view.get(b"a", 21).await?.map(|kv| kv.record.value), Some(Value::Int(20)));
+        assert_eq!(view.get(b"b", 20).await?.map(|kv| kv.record.value), Some(Value::Int(16)));
+        assert_eq!(view.get(b"b", 21).await?, None);
+        assert_eq!(
+            view.scan(&Span::all(), 21, 10).await?.kvs,
+            view.get(b"a", 21).await?.into_iter().collect::<Vec<_>>()
+        );
+        Ok(())
     }
 }
