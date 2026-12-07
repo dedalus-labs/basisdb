@@ -555,6 +555,14 @@ $ curl -sS http://127.0.0.1:19090/basisdb.admin.v1.AdminService/Digest \
 |---|---|
 | `out_of_range` | `revision` is ahead of what the node applied, or below the compaction watermark. |
 
+### Backup
+
+`AdminService.Backup` takes a `backupId` and a `rangeId`. A positive range ID captures that
+range on its leader and writes its checkpoint to the configured backup store. Range ID 0
+publishes the complete backup manifest once all ranges have a durable capture. Each returned
+range includes its KV revision, Raft snapshot index and term, compaction watermark, and Digest.
+Capture and finalization may be retried with the same ID. See the [backup and restore drill](guides/backup.md).
+
 ## Versioned KV
 
 `Range`, `Txn`, `Watch` and `Compact` follow etcd's v3 KV API, on the same keys as the v1 calls.

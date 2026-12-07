@@ -28,6 +28,7 @@ use crate::v1::{KvName, MAX_VALUE_BYTES};
 
 mod atomic;
 mod auth;
+mod backup;
 mod cluster;
 mod codec;
 mod compaction;
@@ -313,6 +314,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             client_peers: BTreeMap::new(),
             raft_key: key.clone(),
             run_store_dir: None,
+            backup_store: None,
             retention: Vec::new(),
             storage: StorageOptions {
                 name: SharedString::literal("test"),
@@ -381,6 +383,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         client_peers: std::collections::BTreeMap::from([(slot, client_addr)]),
         raft_key: RaftKey::from_hex(&"01".repeat(32)).unwrap(),
         run_store_dir: None,
+        backup_store: None,
         retention: Vec::new(),
         storage: StorageOptions {
             name: SharedString::literal("test"),

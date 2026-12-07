@@ -160,6 +160,8 @@ struct NodeSection {
 struct StorageSection {
     data_dir: String,
     run_store_dir: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_store: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prefix_retention: Vec<PrefixRetention>,
     #[serde(default = "default_snapshot_entries")]
@@ -347,6 +349,7 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         client_peers,
         raft_key,
         run_store_dir: config.storage.run_store_dir,
+        backup_store: config.storage.backup_store,
         retention,
         storage: StorageOptions {
             name: SharedString::from("default"),

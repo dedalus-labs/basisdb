@@ -10,6 +10,8 @@
   example.
 - [Build an event log](guides/event-log.md): appends as transactions, reads
   as ranges and follows as watches.
+- [Back up and restore a cluster](guides/backup.md) covers live capture, key custody,
+  and recovery into a fresh seed.
 
 The normative specifications live in [`/spec/`](../spec/).
 

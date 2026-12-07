@@ -129,6 +129,24 @@ impl Boot {
 }
 
 impl Durability {
+    pub(crate) async fn vouch_for_seed(
+        &self,
+        member: MemberId,
+        states: &[Persistent],
+    ) -> Result<(), IncarnationError> {
+        let Self::Rollback(rollback) = self else { return Ok(()) };
+        let path = rollback.counter.path(member.slot());
+        let record = Record { incarnation: member.incarnation(), clean: Some(digest(states)?) };
+        if rollback.counter.write(&path, &record, PutMode::Create).await? {
+            return Ok(());
+        }
+        let existing = rollback.counter.read(&path).await?;
+        if existing.as_ref().is_some_and(|(existing, _)| existing == &record) {
+            return Ok(());
+        }
+        let found = existing.map_or(0, |(record, _)| record.incarnation);
+        Err(IncarnationError::Superseded { path, found, member })
+    }
     pub(crate) fn with_key(&self, key: Option<&basisdb_crypto::ClusterKey>) -> Self {
         let mut configured = self.clone();
         if let Self::Rollback(rollback) = &mut configured {

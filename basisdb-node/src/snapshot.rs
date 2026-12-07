@@ -23,6 +23,7 @@ use basisdb_mvcc::{Exported, SharedPin, Store, Version, VersionError};
 use dedalus_raft::SnapshotMeta;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::command::KvState;
@@ -143,6 +144,33 @@ enum Contents {
 }
 
 impl Image {
+    pub(crate) fn reset_cluster_identity(&mut self) {
+        if let Contents::Memory { state, .. } = &mut self.contents {
+            state.reset_cluster_identity();
+        }
+    }
+
+    /// Digest the exact revision held by this image before releasing its history pin.
+    pub(crate) fn backup_digest(&self) -> anyhow::Result<(Version, Version, String)> {
+        let Contents::Memory { pin, through, .. } = &self.contents else {
+            anyhow::bail!("expected a memory snapshot");
+        };
+        let mut hash = Sha256::new();
+        pin.export(*through).try_fold(
+            None,
+            |previous: Option<Vec<u8>>, version| -> anyhow::Result<_> {
+                if previous.as_ref() == Some(&version.key) {
+                    return Ok(previous);
+                }
+                if version.record.is_some() {
+                    hash.update(serde_json::to_vec(&version)?);
+                }
+                Ok(Some(version.key))
+            },
+        )?;
+        Ok((*through, pin.version(), crate::auth::encode_hex(&hash.finalize())))
+    }
+
     pub(crate) fn reference(meta: SnapshotMeta, digest: [u8; 32]) -> Self {
         Self { meta, contents: Contents::Runs(digest) }
     }

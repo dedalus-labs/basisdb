@@ -1,0 +1,47 @@
+# Isolated S3-compatible storage for the backup drill and backup fault workload.
+x-s3: &s3
+  AWS_ACCESS_KEY_ID: basisdb-test
+  AWS_SECRET_ACCESS_KEY: basisdb-test-backup
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ENDPOINT: http://minio:9000
+  AWS_ALLOW_HTTP: "true"
+
+services:
+  minio:
+    image: ghcr.io/projekt-manager-org/minio@sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2
+    platform: linux/amd64
+    command: [server, /objects]
+    environment:
+      MINIO_ROOT_USER: basisdb-test
+      MINIO_ROOT_PASSWORD: basisdb-test-backup
+    volumes: [backups:/objects]
+    healthcheck:
+      test: [CMD, curl, --fail, http://localhost:9000/minio/health/ready]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  minio-client:
+    image: ghcr.io/projekt-manager-org/mc@sha256:eb4ea9884b77704230e2423e9004d2fa738dc272876b9cc41a297d29443b8780
+    platform: linux/amd64
+    environment:
+      MC_HOST_target: http://basisdb-test:basisdb-test-backup@minio:9000
+    depends_on:
+      minio:
+        condition: service_healthy
+    command: [mb, --ignore-existing, target/backups]
+  node-1:
+    environment: *s3
+  node-2:
+    environment: *s3
+  node-3:
+    environment: *s3
+  node-4:
+    environment: *s3
+  driver:
+    environment:
+      <<: *s3
+      BASISDB_BACKUP: "1"
+    volumes:
+      - ./node-1.toml:/etc/basisdb-source.toml:ro
+volumes:
+  backups:

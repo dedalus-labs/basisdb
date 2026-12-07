@@ -16,7 +16,7 @@ mod inputs;
 mod io;
 mod ready;
 mod retention;
-mod runs;
+pub(crate) mod runs;
 mod snapshot;
 pub(crate) mod snapshot_gc;
 

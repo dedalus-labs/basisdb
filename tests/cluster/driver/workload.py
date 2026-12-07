@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import encryption
 import hegel
 import properties
+from backup import BackupRules
 from bank import BankRules
 from checks import CheckRules
 from cycle import CycleRules
@@ -195,6 +196,7 @@ def matches(replica: Replica, acknowledged: AcknowledgedWrite) -> bool:
 
 
 class Workload(
+    BackupRules,
     BankRules,
     CycleRules,
     CheckRules,

@@ -8,26 +8,23 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use axum::http::Uri;
-use axum::http::header::AUTHORIZATION;
-use basisdb_proto::generated::basisdb::admin::v1::{
-    AdminService, AdminServiceClient, ChangeMembershipRequest, ChangeMembershipResponse,
-    DigestRequest, DigestResponse, MembershipChange, MembershipRequest, MembershipResponse,
-    RejoinRequest, RejoinResponse, SetMembersRequest, TransferLeadershipRequest,
-    TransferLeadershipResponse,
-};
-use connectrpc::client::{ClientConfig, HttpClient};
-use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
-use dedalus_raft::{ConfigChange, LogIndex, NodeId};
-use sha2::{Digest, Sha256};
-
-use crate::auth::encode_hex;
 use crate::command::{KvApplyResult, KvCommand, storage_error};
 use crate::incarnation::{MemberId, Slot};
 use crate::runtime::RaftRuntime;
 use crate::service::KvApi;
 use crate::token::AdminToken;
 use crate::transport::PeerTransport;
+use axum::http::Uri;
+use axum::http::header::AUTHORIZATION;
+use basisdb_proto::generated::basisdb::admin::v1::{
+    AdminService, AdminServiceClient, BackupRequest, BackupResponse, ChangeMembershipRequest,
+    ChangeMembershipResponse, DigestRequest, DigestResponse, MembershipChange, MembershipRequest,
+    MembershipResponse, RejoinRequest, RejoinResponse, SetMembersRequest,
+    TransferLeadershipRequest, TransferLeadershipResponse,
+};
+use connectrpc::client::{ClientConfig, HttpClient};
+use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
+use dedalus_raft::{ConfigChange, LogIndex, NodeId};
 
 /// Long enough for the leader to add the learner, catch it up and swap it in.
 const REJOIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -145,19 +142,15 @@ impl AdminService for KvApi {
         let pin = store.pin(at).map_err(storage_error)?;
         let applied = state.applied;
         drop(state);
-        let mut hasher = Sha256::new();
-        pin.visit(|exported| {
-            let encoded = serde_json::to_vec(&exported)
-                .map_err(|error| ConnectError::internal(format!("encoding a version: {error}")))?;
-            hasher.update(encoded);
-            Ok(())
-        })
-        .await?;
-        Response::ok(DigestResponse {
-            digest: encode_hex(&hasher.finalize()),
-            applied,
-            ..Default::default()
-        })
+        Response::ok(DigestResponse { digest: pin.digest().await?, applied, ..Default::default() })
+    }
+
+    async fn backup(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, BackupRequest>,
+    ) -> ServiceResult<BackupResponse> {
+        Response::ok(crate::backup::handle(self, request.backup_id, request.range_id).await?)
     }
 }
 

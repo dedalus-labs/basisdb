@@ -70,6 +70,7 @@ plugins:
         Guides:
           - guides/go-client.md
           - guides/event-log.md
+          - guides/backup.md
         Reference:
           - api.md
   - llmstxt-md:
@@ -124,6 +125,7 @@ nav:
       - Run in a container: guides/container.md
       - Call BasisDB from Go: guides/go-client.md
       - Build an event log: guides/event-log.md
+      - Back up and restore a cluster: guides/backup.md
   - API reference: api.md
 
 extra_css:

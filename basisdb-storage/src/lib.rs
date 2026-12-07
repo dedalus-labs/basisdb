@@ -39,7 +39,7 @@ mod writer;
 use basisdb_core::SharedString;
 use serde::{Deserialize, Serialize};
 
-pub use checkpoint::RunCheckpoint;
+pub use checkpoint::{RunCheckpoint, shared_run_path};
 pub use engine::{Engine, EngineOptions, EnginePin, Reader};
 pub use error::{Corruption, Error};
 pub use flush::{Compacted, Compaction, FrozenFlush, WrittenFlush};

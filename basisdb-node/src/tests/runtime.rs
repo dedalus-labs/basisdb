@@ -269,6 +269,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         client_peers: BTreeMap::new(),
         raft_key: RaftKey::from_hex(&"01".repeat(32)).unwrap(),
         run_store_dir: None,
+        backup_store: None,
         retention: Vec::new(),
         storage: StorageOptions {
             name: SharedString::literal("test"),

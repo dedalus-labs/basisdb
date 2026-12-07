@@ -79,6 +79,17 @@ every replica. Changes to policies take effect when nodes restart. Logical
 expiry is replicated once per period; physical reclamation waits for the
 history watermark and for snapshots and transfers to release old runs.
 
+## Backup and restore
+
+`tests/cluster/backup-smoke.sh` backs up to an isolated MinIO bucket, deletes
+the source node volumes, and checks the restored seed before and after restart.
+Set `BASISDB_ENCRYPTION=1` to run the drill with encrypted sorted runs.
+
+The backup Compose overlay enables the Hegel `backup_restore` rule. Bring up
+MinIO and its bucket initializer alongside the regular fault workload. The rule
+writes a probe, backs up the live source, and restores the cut into a temporary
+seed while other rules continue to use the source cluster.
+
 ## Mutual TLS
 
 Run the same smoke and Jepsen workloads with mutual TLS on both HTTP ports:

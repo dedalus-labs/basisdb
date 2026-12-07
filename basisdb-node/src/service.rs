@@ -45,6 +45,7 @@ use crate::v1::{
 #[derive(Clone)]
 pub(crate) struct KvApi {
     pub(crate) ranges: Arc<Ranges>,
+    pub(crate) backup: Option<crate::backup::Repository>,
     pub(crate) ingests: Arc<Semaphore>,
     /// When this process started serving, which `Status` reports as its uptime.
     pub(crate) started: Instant,
@@ -53,7 +54,7 @@ pub(crate) struct KvApi {
 impl KvApi {
     pub(crate) fn new(ranges: Arc<Ranges>) -> Self {
         let ingests = Arc::new(Semaphore::new(MAX_INGESTS_IN_FLIGHT));
-        Self { ranges, ingests, started: Instant::now() }
+        Self { ranges, ingests, backup: None, started: Instant::now() }
     }
 
     /// The range serving tables; tables are not split across ranges.
@@ -64,8 +65,15 @@ impl KvApi {
 
 #[instrument(skip_all)]
 pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
+    let backup = config
+        .backup_store
+        .as_deref()
+        .map(|url| crate::backup::Repository::s3(url, config.encryption.clone()))
+        .transpose()?;
     let ranges = Arc::new(Ranges::open(&config).await?);
-    let api = Arc::new(KvApi::new(ranges.clone()));
+    let mut api = KvApi::new(ranges.clone());
+    api.backup = backup;
+    let api = Arc::new(api);
     let client_app = kv_app(api.clone());
     let raft_app = raft_app(ranges.clone());
     let client_connections = client_connections()?;

@@ -91,6 +91,7 @@ pub(crate) fn write_cluster(cluster: &NewCluster, out: &Path) -> Result<Vec<Path
             storage: StorageSection {
                 data_dir: cluster.data_dir.clone(),
                 run_store_dir: None,
+                backup_store: None,
                 prefix_retention: Vec::new(),
                 snapshot_entries: DEFAULT_SNAPSHOT_ENTRIES,
                 snapshot_catch_up_entries: DEFAULT_SNAPSHOT_CATCH_UP_ENTRIES,

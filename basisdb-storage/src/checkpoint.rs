@@ -11,7 +11,9 @@ use std::sync::atomic::Ordering;
 
 use futures_util::TryStreamExt;
 use object_store::path::Path;
-use object_store::{CopyMode, CopyOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{
+    CopyMode, CopyOptions, GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions,
+};
 use sha2::{Digest, Sha256};
 
 use crate::engine::{Engine, RUNS, Shared, join_path};
@@ -56,7 +58,21 @@ impl Engine {
         if Sha256::digest(&bytes).as_slice() != digest {
             return Err(Error::corrupt(&path, Corruption::FileDigest));
         }
-        let mut next = Manifest::decode(&bytes).map_err(|reason| Error::corrupt(&path, reason))?;
+        self.install_checkpoint(
+            shared_root,
+            Manifest::decode(&bytes).map_err(|reason| Error::corrupt(&path, reason))?,
+        )
+        .await
+    }
+
+    /// Install a verified backup manifest whose runs have been staged under `shared_root`.
+    pub async fn install_checkpoint(
+        &mut self,
+        shared_root: &Path,
+        mut next: Manifest,
+    ) -> Result<(), Error> {
+        self.check_writer()?;
+        let store = &*self.shared.store;
         if next.applied < self.reader().applied() || next.watermark < self.reader().watermark() {
             return Err(Error::StaleCheckpoint);
         }
@@ -88,6 +104,19 @@ impl Engine {
 }
 
 impl RunCheckpoint {
+    /// The manifest pinned by this checkpoint, in the same order as its run handles.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Stream the logical bytes of a pinned run without relying on its original path at restore.
+    pub async fn get_run(&self, position: usize) -> object_store::Result<GetResult> {
+        let run = self.runs.get(position).ok_or_else(|| object_store::Error::Generic {
+            store: "run checkpoint",
+            source: std::io::Error::other("run position is outside checkpoint").into(),
+        })?;
+        self.shared.store.get(run.location()).await
+    }
     /// Collect shared objects unreachable from protected snapshots. The caller
     /// must exclude concurrent publication, restore, and changes to protection.
     pub async fn collect_shared(
@@ -154,6 +183,11 @@ async fn copy_once(store: &dyn ObjectStore, source: &Path, target: &Path) -> Res
         Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
         Err(error) => Err(Error::store(target, error)),
     }
+}
+
+/// Resolve a run's content address under a shared checkpoint root.
+pub fn shared_run_path(root: &Path, digest: &[u8; 32]) -> Path {
+    join_path(root, &shared_run(digest))
 }
 
 fn shared_run(digest: &[u8; 32]) -> String {

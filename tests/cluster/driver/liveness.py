@@ -20,6 +20,7 @@ from typing import NamedTuple
 import encryption
 import hegel
 import properties
+from backup import check_after_faults
 from checks import agree, check_agreement
 from hegel import generators
 from kv import ADMIN, Refused, Unavailable, replicas, rpc, slot, spans
@@ -164,6 +165,7 @@ class LivenessRules:
         self.check_members(key, revision, deliveries)
         self.check_retention()
         encryption.verify()
+        check_after_faults()
 
     def write_within_bound(self, key: bytes) -> int | None:
         """The revision of a put that commits within the bound, freeing the
