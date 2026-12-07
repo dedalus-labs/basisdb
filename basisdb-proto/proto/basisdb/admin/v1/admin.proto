@@ -36,6 +36,14 @@ service AdminService {
   // Digest hashes the keys a read at a revision sees on this node, so
   // replicas can be compared without sending their data.
   rpc Digest(DigestRequest) returns (DigestResponse);
+
+  // Invalidate cached routes for an existing data range. The descriptor's
+  // bounds and replica placement stay fixed.
+  rpc BumpRangeGeneration(BumpRangeGenerationRequest) returns (BumpRangeGenerationResponse);
+
+  // Commit a one-way write fence on the source range before transferring its
+  // ownership. Reads remain available. This does not change the directory.
+  rpc FenceRangeWrites(FenceRangeWritesRequest) returns (FenceRangeWritesResponse);
 }
 
 enum MembershipChange {
@@ -95,6 +103,8 @@ message RejoinRequest {
   // The range to rejoin, or 0 for the first. A rejoining node rejoins every
   // range it hosts, each through that range's leader.
   uint64 range_id = 5;
+  // Internal rejoin of the metadata group.
+  bool meta_range = 6;
 }
 
 message RejoinResponse {
@@ -127,4 +137,24 @@ message DigestResponse {
   string digest = 1;
   // The log index of the last entry this node applied.
   uint64 applied = 2;
+}
+
+
+message BumpRangeGenerationRequest {
+  uint64 range_id = 1;
+  uint64 expected_generation = 2;
+}
+
+message BumpRangeGenerationResponse {
+  uint64 generation = 1;
+}
+
+message FenceRangeWritesRequest {
+  uint64 range_id = 1;
+  uint64 generation = 2;
+}
+
+message FenceRangeWritesResponse {
+  // The first committed fence index for this generation.
+  uint64 index = 1;
 }

@@ -6,6 +6,8 @@
 //! Every request async code makes of a range: a send onto the Ready loop, then a wait for its
 //! answer, which becomes a client error when the loop refuses.
 
+use std::net::SocketAddr;
+
 use basisdb_proto::generated::basisdb::kv::v1::NotLeader;
 use connectrpc::{ConnectError, ErrorDetail};
 use dedalus_raft::raft::Message;
@@ -19,7 +21,7 @@ use tokio::time::{Duration, timeout};
 use super::inputs::{Input, Refusal, Reply};
 use super::{RaftRuntime, RuntimeError};
 use crate::command::{KvApplyResult, KvCommand, KvEntry};
-use crate::incarnation::MemberId;
+use crate::incarnation::{MemberId, Slot};
 use crate::transport::MAX_COMMAND_BYTES;
 
 /// How long a request waits for the loop's answer.
@@ -40,7 +42,7 @@ impl RaftRuntime {
     }
 
     pub(super) fn send(&self, input: Input) -> Result<(), RuntimeError> {
-        if self.failed() {
+        if self.failed() || *self.shared.ended.borrow() {
             return Err(RuntimeError::Failed);
         }
         self.inputs.send(input).map_err(|_| RuntimeError::Failed)
@@ -65,6 +67,30 @@ impl RaftRuntime {
 
     /// Propose a command and wait for the result of the entry that applied it.
     pub(crate) async fn propose(&self, command: KvCommand) -> Result<KvApplyResult, ConnectError> {
+        if self.config.merge_split_bytes.is_some() && command.changes_data() {
+            let state = self.state.read().await;
+            if state.topology.blocks_changes() || state.topology.preparing.is_some() {
+                return Err(ConnectError::unavailable("range is draining writes for a merge"));
+            }
+        }
+        let _fence = if matches!(
+            command,
+            KvCommand::FenceMerge { .. } | KvCommand::PrepareMerge(_) | KvCommand::SplitRange(_)
+        ) {
+            let guard = self
+                .topology_gate
+                .acquire()
+                .await
+                .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
+            self.topology_barrier().await?;
+            let status = self.status();
+            if status.borrow().configuration.is_joint() {
+                return Err(ConnectError::aborted("range membership is changing"));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let started = tokio::time::Instant::now();
         let command = encode(command)?;
         // An entry no message can carry would stall replication at its index for good.
@@ -86,6 +112,14 @@ impl RaftRuntime {
     /// leadership after the read began, and the state machine has applied everything committed
     /// then. The caller runs the query.
     pub(crate) async fn read_index(&self) -> Result<(), ConnectError> {
+        self.topology_barrier().await?;
+        if self.state.read().await.topology.blocks_changes() {
+            return Err(ConnectError::unavailable("range is fenced for a merge"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn topology_barrier(&self) -> Result<(), ConnectError> {
         self.call(Input::ReadIndex, PROPOSAL_TIMEOUT, "read index timed out").await
     }
 
@@ -94,6 +128,22 @@ impl RaftRuntime {
         &self,
         change: ConfigChange,
     ) -> Result<LogIndex, ConnectError> {
+        let _topology = self
+            .topology_gate
+            .acquire()
+            .await
+            .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
+        if self.config.merge_split_bytes.is_some() {
+            self.topology_barrier().await?;
+            let state = self.state.read().await;
+            if state.topology.blocks_changes()
+                || state.topology.preparing.is_some()
+                || state.topology.unpublished.is_some()
+                || state.topology.split.is_some()
+            {
+                return Err(ConnectError::unavailable("range is changing ownership"));
+            }
+        }
         let configure = |reply| Input::Configure(change, reply);
         self.call(configure, PROPOSAL_TIMEOUT, "membership change timed out").await
     }
@@ -143,14 +193,19 @@ impl RaftRuntime {
         }
     }
 
+    /// The client API address from configuration or an applied peer change.
+    pub(crate) fn client_address(&self, slot: Slot) -> Option<SocketAddr> {
+        match self.shared.clients.read() {
+            Ok(clients) => clients.get(&slot).copied(),
+            Err(_poisoned) => std::process::abort(),
+        }
+    }
+
     /// Refuse as a follower, naming the leader's slot and client API as a typed detail.
     pub(crate) fn not_leader(&self, leader_hint: Option<NodeId>) -> ConnectError {
         let range = self.shared.range;
         let slot = leader_hint.map(|leader| MemberId::from(leader).slot());
-        let client_addr = match self.shared.clients.read() {
-            Ok(clients) => slot.and_then(|slot| clients.get(&slot).copied()),
-            Err(_poisoned) => std::process::abort(),
-        };
+        let client_addr = slot.and_then(|slot| self.client_address(slot));
         let scheme = if self.config.tls.is_some() { "https" } else { "http" };
         let client_url = client_addr.map(|addr| format!("{scheme}://{addr}"));
         let message = match (slot, &client_url) {

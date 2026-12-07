@@ -45,6 +45,7 @@ struct Options {
     runs: Option<std::path::PathBuf>,
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
+    topology: bool,
 }
 
 impl Cluster {
@@ -74,6 +75,18 @@ impl Cluster {
             late,
             &[],
             Options { runs: Some(dir.join("runs")), ..Options::default() },
+        )
+        .await
+    }
+
+    pub(super) async fn start_topology(dir: &std::path::Path) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            &[],
+            &["m"],
+            Options { runs: Some(dir.join("runs")), topology: true, ..Options::default() },
         )
         .await
     }
@@ -167,6 +180,7 @@ impl Cluster {
                 durability: Durability::Stable,
                 join: false,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
+                merge_split_bytes: options.topology.then_some(512 * 1024 * 1024),
                 snapshot_entries,
                 snapshot_catch_up_entries: 0,
                 auth: crate::ClientAuth::Open,
@@ -174,7 +188,14 @@ impl Cluster {
                 snapshot_chunk_delay: Duration::ZERO,
                 store,
             };
-            let (ranges, runtime, state) = Ranges::open_first(&config).await?;
+            let (ranges, runtime, state) = if options.topology {
+                let ranges = Arc::new(Ranges::open(&config).await?);
+                let runtime = ranges.first().runtime.clone();
+                let state = ranges.first().state.clone();
+                (ranges, runtime, state)
+            } else {
+                Ranges::open_first(&config).await?
+            };
             cluster.apis.push(Arc::new(KvApi::new(ranges)));
             cluster.configs.push(config);
             cluster.states.push(state);
@@ -201,8 +222,11 @@ impl Cluster {
                 .abort_handle(),
         ];
         tasks.extend(
-            ranges.iter().map(|range| tokio::spawn(range.runtime.clone().run()).abort_handle()),
+            ranges.all().map(|range| tokio::spawn(range.runtime.clone().run()).abort_handle()),
         );
+        if self.configs[node].merge_split_bytes.is_some() {
+            tasks.push(tokio::spawn(async move { crate::meta::run(&ranges).await }).abort_handle());
+        }
         self.tasks[node] = tasks;
         Ok(())
     }

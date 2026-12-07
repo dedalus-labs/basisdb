@@ -251,6 +251,8 @@ struct Manifest {
     log_checksum: [u8; 32],
     membership: Configuration,
     /// The timestamp of the last applied entry.
+    last_applied_timestamp: Revision,
+    /// The most recent closed timestamp, frozen while merge-fenced.
     closed: Revision,
     watermark: Revision,
     protected: Vec<Protection>,
@@ -272,6 +274,8 @@ struct FileRef {
     /// The keys the range reads from it, which may be narrower than its content.
     keys: KeySpan,
     timestamps: (Revision, Revision),
+    /// The range whose log positions `log_span` names.
+    source_range: RangeId,
     log_span: (LogIndex, LogIndex),
     /// Blobs its versions point to.
     blobs: Option<FileRef>,
@@ -290,7 +294,13 @@ stops with a fencing error.
 
 **Narrow key spans.** A file reference may cover fewer keys than the file
 holds. A split gives each child references to the parent's files with the
-child's span, so a split copies no data.
+child's span, so a split copies no data. Point reads, scans, change-event
+replay and compaction honor each reference's effective span. Restrict range
+tombstones to that span too. Publish clipped references only after every
+replica that may read the manifest enforces those spans.
+When a merge combines references from separate logs, the log spans keep their
+original range identities. For each key, retain newest-first revision order
+among the runs that cover it.
 
 ## Snapshots Are Manifests
 
@@ -317,10 +327,14 @@ Each replica flushes its own level-0 runs. The leader compacts:
    outputs as shared objects.
 2. It proposes a compaction entry naming the replaced log span, the replaced
    shared files, the outputs with their metadata, and the watermark used.
-3. Every replica applying the entry swaps its manifest: it drops its own runs
-   inside `(a, b]` and the replaced shared files, and names the outputs. A
-   replica that has not yet flushed through `b` applies the swap after it
-   does.
+3. Every replica applying the entry swaps its manifest. It drops its own
+   inputs for the named log span and the named shared references, and adds
+   the outputs. Each input match includes the source range, source log span
+   and effective key span. A content hash identifies the bytes. Two references
+   with the same hash can cover disjoint slices after a split, so replacing
+   one must preserve the other even when both later belong to the same
+   merged range. A replica that has not yet flushed through `b` applies
+   the swap after it does.
 
 Flush boundaries are identical on every replica, so the outputs read exactly
 as each replica's own runs did, minus what the watermark removes. Outputs of

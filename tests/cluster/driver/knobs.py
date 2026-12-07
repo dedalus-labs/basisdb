@@ -52,18 +52,24 @@ def draw(integer: Draw) -> Knobs:
 def write(node: int, knobs: Knobs) -> None:
     """Write the node's file whole, so a node never starts from half of it."""
     retention = ""
+    topology = os.environ.get("BASISDB_TOPOLOGY") == "1"
     if os.environ.get("BASISDB_RETENTION") == "1":
         retention = (
             'run_store_dir = "/runs"\n'
             '[[storage.prefix_retention]]\nprefix = "retention/"\n'
             'retention = "7d"\nperiod = "1s"\n'
         )
+    elif topology:
+        retention = 'run_store_dir = "/runs"\n'
+    range_settings = "[ranges]\nonline_merges = true\nsplit_bytes = 32768\n" if topology else ""
+    retain_versions = 1_000_000 if topology else knobs.retain_versions
     lines = (
         f"snapshot_entries = {knobs.snapshot_entries}\n"
         f"snapshot_catch_up_entries = {knobs.snapshot_catch_up_entries}\n"
-        f"retain_versions = {knobs.retain_versions}\n"
+        f"retain_versions = {retain_versions}\n"
         f"max_store_bytes = {knobs.max_store_bytes}\n"
         f"{retention}"
+        f"{range_settings}"
         f"[testing]\nwatch_buffer = {knobs.watch_buffer}\n"
     )
     if os.environ.get("BASISDB_TLS") == "1":
@@ -77,14 +83,17 @@ def write(node: int, knobs: Knobs) -> None:
     os.replace(partial, KNOBS / f"node-{node}.toml")
 
 
-def draw_nodes(integer: Draw) -> None:
+def configure_nodes(configs: dict[int, Knobs]) -> None:
     generate(replicas())
-    drawn = {node: draw(integer) for node in range(1, len(replicas()) + 1)}
-    for node, knobs in drawn.items():
+    for node, knobs in configs.items():
         write(node, knobs)
-    details = {f"node-{node}": knobs._asdict() for node, knobs in drawn.items()}
+    details = {f"node-{node}": knobs._asdict() for node, knobs in configs.items()}
     print(f"Storage knobs: {details}", flush=True)
     properties.reachable("Storage knobs drawn", details)
+
+
+def draw_nodes(integer: Draw) -> None:
+    configure_nodes({node: draw(integer) for node in range(1, len(replicas()) + 1)})
 
 
 def harness_integer(low: int, high: int) -> int:

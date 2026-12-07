@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::incarnation::{MemberId, Slot};
 use crate::read_store::ReadStore;
 use crate::session::SessionState;
+use crate::topology::{
+    MergeDecision, MergeFence, MergeId, MergeInstall, MergePair, Split, Topology,
+};
 use crate::txn::TxnCommand;
 use crate::watch::Changes;
 
@@ -34,6 +37,17 @@ const SESSION_SWEEP_INTERVAL_MS: u64 = SESSION_TIMEOUT_MS / 10;
 pub(crate) struct KvEntry {
     pub(crate) at_ms: u64,
     pub(crate) command: KvCommand,
+}
+
+impl KvEntry {
+    /// Check the postcard discriminant without decoding the command body in
+    /// the Ready loop. Existing command variants retain their wire numbers.
+    pub(crate) fn topology_checkpoint(bytes: &[u8]) -> bool {
+        postcard::take_from_bytes::<u64>(bytes)
+            .ok()
+            .and_then(|(_, tail)| postcard::take_from_bytes::<u32>(tail).ok())
+            .is_some_and(|(tag, _)| matches!(tag, 12 | 14 | 15))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +100,55 @@ pub(crate) enum KvCommand {
         end: Option<Vec<u8>>,
         retain_ms: u64,
     },
+    /// Stop writes in this group before another group takes ownership.
+    FenceWrites {
+        generation: u64,
+    },
+    FenceMerge {
+        pair: MergePair,
+    },
+    AbortMerge {
+        id: MergeId,
+    },
+    ReleaseMerge {
+        id: MergeId,
+    },
+    InstallMerge(MergeInstall),
+    AcknowledgeMerge {
+        id: MergeId,
+    },
+    RetireMerge {
+        id: MergeId,
+    },
+    SplitRange(Split),
+    AcknowledgeSplit {
+        child: crate::range::RangeId,
+    },
+    RegisterRangedSession {
+        range: crate::range::RangeId,
+        key: Vec<u8>,
+    },
+    AlignMergeWatermark {
+        below: LogIndex,
+    },
+    PrepareMerge(MergeFence),
+}
+
+impl KvCommand {
+    pub(crate) fn changes_data(&self) -> bool {
+        matches!(
+            self,
+            Self::RegisterSession
+                | Self::RegisterRangedSession { .. }
+                | Self::Put { .. }
+                | Self::Delete { .. }
+                | Self::Ingest { .. }
+                | Self::Txn { .. }
+                | Self::Compact { .. }
+                | Self::AlignMergeWatermark { .. }
+                | Self::ExpirePrefix { .. }
+        )
+    }
 }
 
 pub(crate) enum KvApplyResult {
@@ -97,12 +160,23 @@ pub(crate) enum KvApplyResult {
     Txn(TxnResponse),
     Compact(CompactResponse),
     Expired,
+    WritesFenced { index: LogIndex },
+    MergeFenced(MergeFence),
+    MergeOutcome(MergeDecision),
+    MergeReleased,
+}
+
+/// The committed source boundary a destination snapshot must include.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WriteFence {
+    pub(crate) generation: std::num::NonZeroU64,
+    pub(crate) index: LogIndex,
 }
 
 /// A clone shares the store, which a snapshot image reads while the applier goes on.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct KvState {
-    next_client_id: u64,
+    pub(crate) next_client_id: u64,
     /// Every version of every key, at the index of the entry that wrote it.
     /// A snapshot writes it after the rest of the state, version by version.
     #[serde(skip)]
@@ -128,6 +202,12 @@ pub(crate) struct KvState {
     /// Every line ingested into each table, in log order.
     #[serde(default)]
     pub(crate) tables: BTreeMap<String, Vec<String>>,
+    /// The ownership generation this group no longer serves writes for.
+    /// Snapshot and run checkpoints record this separately for old images.
+    #[serde(skip)]
+    pub(crate) write_fence: Option<WriteFence>,
+    #[serde(skip)]
+    pub(crate) topology: Topology,
     /// What each applied entry wrote, for watchers.
     #[serde(skip)]
     pub(crate) changes: Changes,
@@ -170,13 +250,178 @@ impl KvState {
         engine: Option<&mut Engine>,
     ) -> Result<KvApplyResult, ConnectError> {
         self.applied = index;
-        // Log time only moves forward, even when a new leader's clock lags the old one's.
-        self.clock_ms = self.clock_ms.max(entry.at_ms);
-        self.expire_sessions();
+        if self.topology.blocks_changes() {
+            return match entry.command {
+                KvCommand::FenceMerge { pair } => match &self.topology.fence {
+                    Some(fence) if fence.pair == pair => {
+                        Ok(KvApplyResult::MergeFenced(fence.clone()))
+                    }
+                    _ => Err(ConnectError::unavailable("range is fenced for another merge")),
+                },
+                KvCommand::AbortMerge { id } => self
+                    .topology
+                    .decisions
+                    .get(&id)
+                    .cloned()
+                    .map(KvApplyResult::MergeOutcome)
+                    .ok_or_else(|| ConnectError::unavailable("range is fenced for a merge")),
+                KvCommand::ReleaseMerge { id }
+                    if self.topology.retired.is_none()
+                        && self.topology.fence.as_ref().is_some_and(|fence| fence.id == id) =>
+                {
+                    self.topology.fence = None;
+                    Ok(KvApplyResult::MergeReleased)
+                }
+                _ => Err(ConnectError::unavailable("range is fenced for a merge")),
+            };
+        }
+        if self.topology.preparing.is_some() && entry.command.changes_data() {
+            return Err(ConnectError::unavailable("range is draining writes for a merge"));
+        }
+        if self.write_fence.is_some() && entry.command.changes_data() {
+            return Err(ConnectError::failed_precondition("range writes are fenced"));
+        }
+        if let Some(owner) = &self.topology.owner {
+            use std::ops::Bound::Included;
+            let owns = |key: Vec<u8>| owner.span.covers(&(Included(key.clone()), Included(key)));
+            let in_range = match &entry.command {
+                KvCommand::Put { namespace, key, .. }
+                | KvCommand::Delete { namespace, key, .. } => {
+                    owns(crate::v1::KvName::new(namespace, key)?.store_key())
+                }
+                KvCommand::Txn { txn, .. } => {
+                    txn.key_ranges().iter().all(|keys| owner.span.covers(keys))
+                }
+                KvCommand::RegisterRangedSession { range, key } => {
+                    *range == owner.id && owns(key.clone())
+                }
+                _ => true,
+            };
+            if !in_range {
+                return Err(ConnectError::unavailable("range no longer owns the request span"));
+            }
+        }
+        if self.write_fence.is_none() {
+            // Log time only moves forward, even when a new leader's clock lags the old one's.
+            self.clock_ms = self.clock_ms.max(entry.at_ms);
+            self.expire_sessions();
+        }
+        let revision = if self.topology.revision == 0 {
+            index
+        } else {
+            let next = self
+                .topology
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| ConnectError::out_of_range("range revision exhausted"))?;
+            self.topology.revision = index.max(next);
+            self.topology.revision
+        };
         match entry.command {
+            KvCommand::InstallMerge(_) => {
+                Err(ConnectError::internal("merge installation requires the Raft checkpoint"))
+            }
+            KvCommand::SplitRange(_) => {
+                Err(ConnectError::internal("range splitting requires the Raft checkpoint"))
+            }
+            KvCommand::AcknowledgeSplit { child } => {
+                if self.topology.split.as_ref().is_some_and(|split| split.child == child) {
+                    self.topology.split = None;
+                }
+                Ok(KvApplyResult::MergeReleased)
+            }
+            KvCommand::FenceMerge { pair } => {
+                if self.write_fence.is_some()
+                    || pair.merged().is_none()
+                    || self.topology.preparing.is_some()
+                    || self.topology.unpublished.is_some()
+                    || self.topology.split.is_some()
+                    || self.topology.owner.as_ref().is_some_and(|owner| owner != &pair.right)
+                {
+                    return Err(ConnectError::aborted("range is ineligible for the merge fence"));
+                }
+                let fence = MergeFence {
+                    id: MergeId { right: pair.right.id, fence_index: index },
+                    live_bytes: crate::merge::measure(&self.read_store(), &pair.right, u64::MAX)
+                        .await?
+                        .0,
+                    pair,
+                    closed: self.read_store().applied(),
+                };
+                self.topology.fence = Some(fence.clone());
+                self.changes.topology_changed();
+                Ok(KvApplyResult::MergeFenced(fence))
+            }
+            KvCommand::PrepareMerge(fence) => {
+                let id = fence.id;
+                if let Some(previous) = self.topology.decisions.get(&id) {
+                    return Ok(KvApplyResult::MergeOutcome(previous.clone()));
+                }
+                if self.topology.preparing.is_some_and(|pending| pending != id) {
+                    return Err(ConnectError::unavailable("range is preparing another merge"));
+                }
+                if self.write_fence.is_some()
+                    || self.topology.unpublished.is_some()
+                    || self.topology.split.is_some()
+                    || self.topology.owner.as_ref().is_some_and(|owner| owner != &fence.pair.left)
+                {
+                    self.topology.decisions.insert(id, MergeDecision::Aborted);
+                    return Ok(KvApplyResult::MergeOutcome(MergeDecision::Aborted));
+                }
+                self.topology.preparing = Some(id);
+                Ok(KvApplyResult::MergeReleased)
+            }
+            KvCommand::AbortMerge { id } => {
+                if self.topology.preparing == Some(id) {
+                    self.topology.preparing = None;
+                }
+                let outcome = self.topology.decisions.entry(id).or_insert(MergeDecision::Aborted);
+                Ok(KvApplyResult::MergeOutcome(outcome.clone()))
+            }
+            KvCommand::ReleaseMerge { .. } => Ok(KvApplyResult::MergeReleased),
+            KvCommand::AcknowledgeMerge { id } => {
+                if self.topology.unpublished == Some(id) {
+                    self.topology.unpublished = None;
+                }
+                Ok(KvApplyResult::MergeReleased)
+            }
+            KvCommand::RetireMerge { .. } => {
+                Err(ConnectError::aborted("range does not have the requested merge fence"))
+            }
+            KvCommand::FenceWrites { generation } => {
+                if self.topology.preparing.is_some() {
+                    return Err(ConnectError::unavailable("range is preparing a merge"));
+                }
+                let generation = std::num::NonZeroU64::new(generation)
+                    .ok_or_else(|| ConnectError::invalid_argument("fence generation is zero"))?;
+                if let Some(fence) = self.write_fence {
+                    if generation != fence.generation {
+                        return Err(ConnectError::aborted(
+                            "the source is already fenced for another generation",
+                        ));
+                    }
+                    return Ok(KvApplyResult::WritesFenced { index: fence.index });
+                }
+                self.write_fence = Some(WriteFence { generation, index });
+                Ok(KvApplyResult::WritesFenced { index })
+            }
+
             // §6.3, Figure 6.1 RegisterClient: allocate a session in log order.
             KvCommand::RegisterSession => {
                 let client_id = self.next_client_id()?;
+                Ok(KvApplyResult::RegisterSession(RegisterSessionResponse {
+                    client_id,
+                    ..Default::default()
+                }))
+            }
+            KvCommand::RegisterRangedSession { range, .. } => {
+                let prefix = u32::try_from(range.0)
+                    .map_err(|_| ConnectError::out_of_range("range session namespace exhausted"))?;
+                let sequence = u32::try_from(self.next_client_id)
+                    .map_err(|_| ConnectError::out_of_range("range session sequences exhausted"))?;
+                self.next_client_id += 1;
+                let client_id = (u64::from(prefix) << 32) | u64::from(sequence);
+                self.sessions.insert(client_id, SessionState::new(self.clock_ms));
                 Ok(KvApplyResult::RegisterSession(RegisterSessionResponse {
                     client_id,
                     ..Default::default()
@@ -192,7 +437,7 @@ impl KvState {
                 if_none_match,
             } => {
                 self.apply_put(
-                    index,
+                    revision,
                     client_id,
                     sequence,
                     &namespace,
@@ -205,32 +450,61 @@ impl KvState {
                 .await
             }
             KvCommand::Delete { client_id, sequence, namespace, key, if_match } => {
-                self.apply_delete(index, client_id, sequence, &namespace, &key, &if_match, engine)
-                    .await
+                self.apply_delete(
+                    revision, client_id, sequence, &namespace, &key, &if_match, engine,
+                )
+                .await
             }
             KvCommand::SetPeer { slot, raft_addr, client_addr, member } => {
                 self.set_peer(slot, raft_addr, client_addr, member)
             }
             KvCommand::Ingest { client_id, sequence, table, lines } => {
-                self.apply_ingest(index, client_id, sequence, table, lines)
+                self.apply_ingest(revision, client_id, sequence, table, lines)
             }
             KvCommand::Txn { client_id, sequence, txn } => {
-                self.apply_txn(index, client_id, sequence, txn, engine).await
+                self.apply_txn(revision, client_id, sequence, txn, engine).await
             }
             KvCommand::Compact { below } => self.apply_compact(below, engine),
+            KvCommand::AlignMergeWatermark { below } => {
+                let engine = engine.ok_or_else(|| {
+                    ConnectError::failed_precondition("merging requires sorted runs")
+                })?;
+                if engine.reader().watermark() < below {
+                    if engine.reader().applied() < below {
+                        let revision = revision.max(below);
+                        let empty =
+                            Txn { compares: Vec::new(), success: Vec::new(), failure: Vec::new() };
+                        engine
+                            .apply(revision, empty, basisdb_mvcc::Events::Skip)
+                            .await
+                            .map_err(storage_error)?;
+                        self.topology.revision = revision;
+                    }
+                    engine.compact(below).map_err(storage_error)?;
+                }
+                Ok(KvApplyResult::Expired)
+            }
             KvCommand::ExpirePrefix { mut prefix, start, end, retain_ms } => {
                 if let Some(cutoff) = self.clock_ms.checked_sub(retain_ms) {
                     prefix.extend_from_slice(&cutoff.to_be_bytes());
-                    let span = basisdb_storage::Span {
+                    let mut span = basisdb_storage::Span {
                         start,
                         end: end.filter(|end| end < &prefix).or(Some(prefix)),
                     };
+                    if let Some(owner) = &self.topology.owner {
+                        span = span.intersect(&basisdb_storage::Span {
+                            start: owner.span.start.clone(),
+                            end: owner.span.end.clone(),
+                        });
+                    }
                     let engine = engine.ok_or_else(|| {
                         ConnectError::failed_precondition("prefix retention requires sorted runs")
                     })?;
                     if !span.is_empty() {
-                        engine.apply_range_tombstone(index, span.clone()).map_err(storage_error)?;
-                        self.changes.replay_deletes(index, span);
+                        engine
+                            .apply_range_tombstone(revision, span.clone())
+                            .map_err(storage_error)?;
+                        self.changes.replay_deletes(revision, span);
                     }
                 }
                 Ok(KvApplyResult::Expired)

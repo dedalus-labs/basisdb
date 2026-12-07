@@ -103,16 +103,27 @@ pub(crate) fn page_limit(limit: u64) -> usize {
 }
 
 impl KvApi {
+    #[cfg(test)]
     pub(crate) async fn range_at(
         &self,
         request: RangeRequest,
     ) -> Result<RangeResponse, ConnectError> {
+        self.range_routed(request, None).await
+    }
+
+    pub(crate) async fn range_routed(
+        &self,
+        request: RangeRequest,
+        hint: Option<crate::directory::RouteHint>,
+    ) -> Result<RangeResponse, ConnectError> {
         let keys = key_range(&request.key, &request.range_end)?;
         let range = self.ranges.for_span(&keys)?;
+        self.ranges.check_route(&range, hint)?;
         if request.revision == 0 {
             range.runtime.read_index().await?;
         }
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
         let at = state.readable(request.revision)?;
         let store = state.read_store();
         let pin = store.pin(at).map_err(storage_error)?;
@@ -150,10 +161,14 @@ async fn read_page(
 impl KvState {
     /// The store revision that serves a read at `revision`, zero meaning the latest.
     pub(crate) fn readable(&self, revision: LogIndex) -> Result<LogIndex, ConnectError> {
-        if revision > self.applied {
+        let closed = self
+            .topology
+            .fence
+            .as_ref()
+            .map_or_else(|| self.applied.max(self.topology.revision), |fence| fence.closed);
+        if revision > closed {
             return Err(ConnectError::out_of_range(format!(
-                "revision {revision} is ahead of applied {}",
-                self.applied
+                "revision {revision} is ahead of applied {closed}"
             )));
         }
         let latest = self.read_store().applied();

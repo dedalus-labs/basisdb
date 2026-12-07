@@ -545,3 +545,61 @@ async fn restore_shared_checkpoint_after_source_sweeps() {
         Err(Error::StaleCheckpoint)
     ));
 }
+
+#[tokio::test]
+async fn restricted_checkpoints_share_bytes_and_preserve_each_sides_history() {
+    let store = Arc::new(InMemory::new());
+    let shared = Path::from("shared");
+    let open = |root: &'static str| {
+        Engine::open(store.clone(), Path::from(root), EngineOptions::default())
+    };
+    let mut parent = open("parent").await.unwrap();
+    parent
+        .apply(1, put(&[(b"a", b"left"), (b"m", b"boundary"), (b"z", b"right")]), Events::Skip)
+        .await
+        .unwrap();
+    parent.apply_range_tombstone(2, Span::all()).unwrap();
+    parent.apply(3, put(&[(b"a", b"new left"), (b"z", b"new right")]), Events::Skip).await.unwrap();
+    parent.flush(3).await.unwrap();
+
+    let left = Span { start: vec![], end: Some(b"m".to_vec()) };
+    let right = Span { start: b"m".to_vec(), end: None };
+    let left_snapshot = parent.capture_checkpoint().unwrap().restrict_to(&left);
+    let left_digest = left_snapshot.publish(&shared).await.unwrap();
+    let right_digest =
+        parent.capture_checkpoint().unwrap().restrict_to(&right).publish(&shared).await.unwrap();
+    assert_ne!(left_digest, right_digest);
+    let objects: Vec<_> = store.list(Some(&Path::from("shared/runs"))).try_collect().await.unwrap();
+    assert_eq!(objects.len(), 1);
+
+    for (root, digest, span) in [("left", left_digest, &left), ("right", right_digest, &right)] {
+        let mut child = open(root).await.unwrap();
+        child.restore_checkpoint(&shared, digest).await.unwrap();
+        for compact in [false, true] {
+            if compact {
+                child.compact_runs(0..1).await.unwrap();
+                drop(child);
+                child = open(root).await.unwrap();
+            }
+            let reader = child.reader();
+            for revision in 1..=3 {
+                let expected = parent.reader().scan(span, revision, 10).await.unwrap();
+                let actual = reader.scan(&Span::all(), revision, 10).await.unwrap();
+                assert_eq!(actual.kvs, expected.kvs);
+                for key in [b"a", b"m", b"z"] {
+                    let expected = if span.contains(key) {
+                        parent.reader().get(key, revision).await.unwrap()
+                    } else {
+                        None
+                    };
+                    assert_eq!(reader.get(key, revision).await.unwrap(), expected);
+                }
+            }
+            let expected = parent.reader().events(span, 1..=3).await.unwrap();
+            assert_eq!(reader.events(&Span::all(), 1..=3).await.unwrap(), expected);
+            assert!(
+                child.manifest().runs.iter().all(|file| file.keys.intersect(span) == file.keys)
+            );
+        }
+    }
+}

@@ -12,4 +12,9 @@ COPY *.py ./
 COPY --chmod=755 first_start_workload serial_driver_wait /opt/harness/test/v1/main/
 # The Jepsen template's nodes need their limits too, and only Python draws them.
 COPY --chmod=755 first_draw_knobs /opt/harness/test/v1/jepsen/
+COPY --chmod=755 first_draw_knobs /opt/harness/test/v1/topology/
+COPY --chmod=755 topology.py /opt/harness/test/v1/topology/singleton_driver_split_merge
+COPY --chmod=755 stress.py /opt/harness/test/v1/stress/first_prepare_stress
+COPY --chmod=755 stress.py /opt/harness/test/v1/stress/singleton_driver_cycle_contention
+COPY --chmod=755 stress.py /opt/harness/test/v1/stress/singleton_driver_watch_catchup
 ENTRYPOINT ["python", "/driver/workload.py"]

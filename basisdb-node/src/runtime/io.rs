@@ -78,6 +78,10 @@ impl Io for Disk {
 impl RaftRuntime {
     /// Run the four threads, and any rejoin, until one fails or `stop` ends them.
     pub(crate) async fn run(self: Arc<Self>) -> Result<(), RuntimeError> {
+        if self.state.read().await.topology.retired.is_some() {
+            self.shared.ended.send_replace(true);
+            return Ok(());
+        }
         let parked = lock_std(&self.parked).take().ok_or(RuntimeError::AlreadyRunning)?;
         let threads = start(&self, parked)?;
         // A driver dropped mid-run still stops the threads, after their writes land.
@@ -252,6 +256,7 @@ fn write_records(
 
 /// The nice value of the applier and image writer. Under load they run behind the Ready loop
 /// and the WAL writer, so a busy node still ticks and heartbeats inside an election timeout.
+#[cfg(target_os = "linux")]
 const BACKGROUND_NICE: i32 = 5;
 
 /// Lower the calling thread's priority. Linux keeps a nice value per thread, so `None` names

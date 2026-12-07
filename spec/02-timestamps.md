@@ -144,7 +144,8 @@ The two orders agree for the entries a range assigns itself. They differ for
 cross-range transactions, which the coordinator places at a future timestamp
 before the range applies them
 ([08-transactions.md](08-transactions.md#cross-range-transactions)). Every
-range manifest records both the applied index and the closed timestamp
+range manifest records the applied index, last applied entry timestamp and
+closed timestamp
 ([14-storage.md](14-storage.md#the-manifest)).
 
 ## Assigning Timestamps in a Range
@@ -171,9 +172,9 @@ Under interval time, the leader may assign a timestamp above `now().latest`,
 for example to close a timestamp a reader asked for. It never assigns one
 below.
 
-A new leader derives `last` from the greater of its manifest's `closed`
-timestamp and the greatest entry timestamp in its own log, and collects the
-timestamps of `pending` transactions and the transaction timestamps of any
+A new leader derives `last` from the greater of its manifest's last applied
+entry timestamp and the greatest entry timestamp in its own log. It collects
+the timestamps of `pending` transactions and the transaction timestamps of any
 unapplied admission entries in its own log, before it proposes anything.
 Entries the old leader proposed and the new leader does not hold were never
 committed, so nothing depends on them.
@@ -224,10 +225,11 @@ transaction identity for transactions on disjoint ranges.
 A range's closed timestamp `closed` is a promise: every write the range will
 ever hold at or below `closed` is already in its committed log.
 
-**Closing.** Applying an entry closes the entry's timestamp. `closed` is the
-timestamp of the last applied entry. It lives in the log, so a restarted
-replica and a new leader recover it by replay, and a snapshot carries it in
-its manifest.
+**Closing.** Applying an entry closes the entry's timestamp. During a merge
+fence, `closed` stays at the fence's timestamp while later entries still
+advance the last applied entry timestamp. Releasing the fence closes the
+release entry's timestamp. Both values are recoverable by log replay and
+carried in snapshots.
 
 **Admission.** A cross-range transaction at `t` is admitted only by an entry
 applied while `closed < t`

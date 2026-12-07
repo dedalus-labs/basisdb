@@ -47,6 +47,22 @@ Both scripts remove their containers and volumes on exit. Run one instance
 per Docker engine because the cluster uses a fixed subnet and fixed container
 names.
 
+Run the Jepsen history alongside a delete-heavy topology workload with a
+32 KiB split threshold and a shared run store.
+
+```sh
+BASISDB_TOPOLOGY=1 tests/cluster/jepsen.sh 60
+```
+
+The driver requires a split followed by a merge and checks that acknowledged
+values survive the handoff. Its keys are separate from the keys in Jepsen's
+history. The Rust cluster tests also remove the right leader after a committed
+fence and exercise a split child followed by a merge.
+
+In the hosted fault-injection harness, use the `topology` template with
+`docker-compose.topology.yaml` alongside the base Compose file. It draws
+the topology storage limits before running the same split and merge driver.
+
 Each node also serves `basisdb.admin.v1.AdminService` on its client port, and
 the leader answers every change once it commits:
 
@@ -68,6 +84,18 @@ curl -s -X POST -H 'Content-Type: application/json' \
   -d '{"change":"MEMBERSHIP_CHANGE_ADD_LEARNER","nodeId":"17179869185","raftAddr":"10.237.0.14:19091","clientAddr":"10.237.0.14:19090"}' \
   http://10.237.0.11:19090/basisdb.admin.v1.AdminService/ChangeMembership
 ```
+
+## Deterministic stress cases
+
+The `stress` harness template runs the cycle contention and watch catch-up
+cases separately from the randomized workload. It gives each case a quiet
+window and leaves enough retained history for the watch to start 1,000
+revisions back. The watch must replay the whole sequence and receive a
+write committed after replay starts.
+
+On a fresh Compose cluster, run `stress.py prepare` in the driver to set the
+storage limits and wait for readiness. Then run `stress.py cycle_contention`
+or `stress.py watch_catchup` in the same driver environment.
 
 ## Prefix retention
 
