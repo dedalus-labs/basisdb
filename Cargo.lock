@@ -461,6 +461,7 @@ version = "0.1.0-alpha.4"
 dependencies = [
  "crossbeam-skiplist",
  "hegeltest",
+ "num-bigint 0.5.1",
  "serde",
  "serde_json",
  "thiserror",

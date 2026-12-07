@@ -39,6 +39,7 @@ type TypedValue struct {
 	//	*TypedValue_BytesValue
 	//	*TypedValue_ListValue
 	//	*TypedValue_MapValue
+	//	*TypedValue_DecimalValue
 	Kind          isTypedValue_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -153,6 +154,15 @@ func (x *TypedValue) GetMapValue() *ValueMap {
 	return nil
 }
 
+func (x *TypedValue) GetDecimalValue() *DecimalValue {
+	if x != nil {
+		if x, ok := x.Kind.(*TypedValue_DecimalValue); ok {
+			return x.DecimalValue
+		}
+	}
+	return nil
+}
+
 type isTypedValue_Kind interface {
 	isTypedValue_Kind()
 }
@@ -189,6 +199,10 @@ type TypedValue_MapValue struct {
 	MapValue *ValueMap `protobuf:"bytes,8,opt,name=map_value,json=mapValue,proto3,oneof"`
 }
 
+type TypedValue_DecimalValue struct {
+	DecimalValue *DecimalValue `protobuf:"bytes,9,opt,name=decimal_value,json=decimalValue,proto3,oneof"`
+}
+
 func (*TypedValue_NullValue) isTypedValue_Kind() {}
 
 func (*TypedValue_BoolValue) isTypedValue_Kind() {}
@@ -204,6 +218,8 @@ func (*TypedValue_BytesValue) isTypedValue_Kind() {}
 func (*TypedValue_ListValue) isTypedValue_Kind() {}
 
 func (*TypedValue_MapValue) isTypedValue_Kind() {}
+
+func (*TypedValue_DecimalValue) isTypedValue_Kind() {}
 
 type ValueList struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -293,11 +309,65 @@ func (x *ValueMap) GetFields() map[string]*TypedValue {
 	return nil
 }
 
+// A finite decimal with value coefficient times 10 raised to minus scale.
+type DecimalValue struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Signed ASCII integer digits, with no leading zeros.
+	Coefficient   string `protobuf:"bytes,1,opt,name=coefficient,proto3" json:"coefficient,omitempty"`
+	Scale         int64  `protobuf:"zigzag64,2,opt,name=scale,proto3" json:"scale,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecimalValue) Reset() {
+	*x = DecimalValue{}
+	mi := &file_basisdb_kv_v1_value_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecimalValue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecimalValue) ProtoMessage() {}
+
+func (x *DecimalValue) ProtoReflect() protoreflect.Message {
+	mi := &file_basisdb_kv_v1_value_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecimalValue.ProtoReflect.Descriptor instead.
+func (*DecimalValue) Descriptor() ([]byte, []int) {
+	return file_basisdb_kv_v1_value_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *DecimalValue) GetCoefficient() string {
+	if x != nil {
+		return x.Coefficient
+	}
+	return ""
+}
+
+func (x *DecimalValue) GetScale() int64 {
+	if x != nil {
+		return x.Scale
+	}
+	return 0
+}
+
 var File_basisdb_kv_v1_value_proto protoreflect.FileDescriptor
 
 const file_basisdb_kv_v1_value_proto_rawDesc = "" +
 	"\n" +
-	"\x19basisdb/kv/v1/value.proto\x12\rbasisdb.kv.v1\"\xd3\x02\n" +
+	"\x19basisdb/kv/v1/value.proto\x12\rbasisdb.kv.v1\"\x97\x03\n" +
 	"\n" +
 	"TypedValue\x12\x1f\n" +
 	"\n" +
@@ -312,7 +382,8 @@ const file_basisdb_kv_v1_value_proto_rawDesc = "" +
 	"bytesValue\x129\n" +
 	"\n" +
 	"list_value\x18\a \x01(\v2\x18.basisdb.kv.v1.ValueListH\x00R\tlistValue\x126\n" +
-	"\tmap_value\x18\b \x01(\v2\x17.basisdb.kv.v1.ValueMapH\x00R\bmapValueB\x06\n" +
+	"\tmap_value\x18\b \x01(\v2\x17.basisdb.kv.v1.ValueMapH\x00R\bmapValue\x12B\n" +
+	"\rdecimal_value\x18\t \x01(\v2\x1b.basisdb.kv.v1.DecimalValueH\x00R\fdecimalValueB\x06\n" +
 	"\x04kind\">\n" +
 	"\tValueList\x121\n" +
 	"\x06values\x18\x01 \x03(\v2\x19.basisdb.kv.v1.TypedValueR\x06values\"\x9d\x01\n" +
@@ -320,7 +391,10 @@ const file_basisdb_kv_v1_value_proto_rawDesc = "" +
 	"\x06fields\x18\x01 \x03(\v2#.basisdb.kv.v1.ValueMap.FieldsEntryR\x06fields\x1aT\n" +
 	"\vFieldsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12/\n" +
-	"\x05value\x18\x02 \x01(\v2\x19.basisdb.kv.v1.TypedValueR\x05value:\x028\x01B\xb0\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\x19.basisdb.kv.v1.TypedValueR\x05value:\x028\x01\"F\n" +
+	"\fDecimalValue\x12 \n" +
+	"\vcoefficient\x18\x01 \x01(\tR\vcoefficient\x12\x14\n" +
+	"\x05scale\x18\x02 \x01(\x12R\x05scaleB\xb0\x01\n" +
 	"\x11com.basisdb.kv.v1B\n" +
 	"ValueProtoP\x01Z9github.com/dedalus-labs/basisdb/go/gen/basisdb/kv/v1;kvv1\xa2\x02\x03BKX\xaa\x02\rBasisdb.Kv.V1\xca\x02\rBasisdb\\Kv\\V1\xe2\x02\x19Basisdb\\Kv\\V1\\GPBMetadata\xea\x02\x0fBasisdb::Kv::V1b\x06proto3"
 
@@ -336,24 +410,26 @@ func file_basisdb_kv_v1_value_proto_rawDescGZIP() []byte {
 	return file_basisdb_kv_v1_value_proto_rawDescData
 }
 
-var file_basisdb_kv_v1_value_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_basisdb_kv_v1_value_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_basisdb_kv_v1_value_proto_goTypes = []any{
-	(*TypedValue)(nil), // 0: basisdb.kv.v1.TypedValue
-	(*ValueList)(nil),  // 1: basisdb.kv.v1.ValueList
-	(*ValueMap)(nil),   // 2: basisdb.kv.v1.ValueMap
-	nil,                // 3: basisdb.kv.v1.ValueMap.FieldsEntry
+	(*TypedValue)(nil),   // 0: basisdb.kv.v1.TypedValue
+	(*ValueList)(nil),    // 1: basisdb.kv.v1.ValueList
+	(*ValueMap)(nil),     // 2: basisdb.kv.v1.ValueMap
+	(*DecimalValue)(nil), // 3: basisdb.kv.v1.DecimalValue
+	nil,                  // 4: basisdb.kv.v1.ValueMap.FieldsEntry
 }
 var file_basisdb_kv_v1_value_proto_depIdxs = []int32{
 	1, // 0: basisdb.kv.v1.TypedValue.list_value:type_name -> basisdb.kv.v1.ValueList
 	2, // 1: basisdb.kv.v1.TypedValue.map_value:type_name -> basisdb.kv.v1.ValueMap
-	0, // 2: basisdb.kv.v1.ValueList.values:type_name -> basisdb.kv.v1.TypedValue
-	3, // 3: basisdb.kv.v1.ValueMap.fields:type_name -> basisdb.kv.v1.ValueMap.FieldsEntry
-	0, // 4: basisdb.kv.v1.ValueMap.FieldsEntry.value:type_name -> basisdb.kv.v1.TypedValue
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	3, // 2: basisdb.kv.v1.TypedValue.decimal_value:type_name -> basisdb.kv.v1.DecimalValue
+	0, // 3: basisdb.kv.v1.ValueList.values:type_name -> basisdb.kv.v1.TypedValue
+	4, // 4: basisdb.kv.v1.ValueMap.fields:type_name -> basisdb.kv.v1.ValueMap.FieldsEntry
+	0, // 5: basisdb.kv.v1.ValueMap.FieldsEntry.value:type_name -> basisdb.kv.v1.TypedValue
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_basisdb_kv_v1_value_proto_init() }
@@ -370,6 +446,7 @@ func file_basisdb_kv_v1_value_proto_init() {
 		(*TypedValue_BytesValue)(nil),
 		(*TypedValue_ListValue)(nil),
 		(*TypedValue_MapValue)(nil),
+		(*TypedValue_DecimalValue)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -377,7 +454,7 @@ func file_basisdb_kv_v1_value_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_basisdb_kv_v1_value_proto_rawDesc), len(file_basisdb_kv_v1_value_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

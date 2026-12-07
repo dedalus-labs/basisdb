@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file basisdb/kv/v1/value.proto.
  */
 export const file_basisdb_kv_v1_value: GenFile = /*@__PURE__*/
-  fileDesc("ChliYXNpc2RiL2t2L3YxL3ZhbHVlLnByb3RvEg1iYXNpc2RiLmt2LnYxIvkBCgpUeXBlZFZhbHVlEhQKCm51bGxfdmFsdWUYASABKAhIABIUCgpib29sX3ZhbHVlGAIgASgISAASEwoJaW50X3ZhbHVlGAMgASgSSAASFQoLZmxvYXRfdmFsdWUYBCABKAFIABIWCgxzdHJpbmdfdmFsdWUYBSABKAlIABIVCgtieXRlc192YWx1ZRgGIAEoDEgAEi4KCmxpc3RfdmFsdWUYByABKAsyGC5iYXNpc2RiLmt2LnYxLlZhbHVlTGlzdEgAEiwKCW1hcF92YWx1ZRgIIAEoCzIXLmJhc2lzZGIua3YudjEuVmFsdWVNYXBIAEIGCgRraW5kIjYKCVZhbHVlTGlzdBIpCgZ2YWx1ZXMYASADKAsyGS5iYXNpc2RiLmt2LnYxLlR5cGVkVmFsdWUiiQEKCFZhbHVlTWFwEjMKBmZpZWxkcxgBIAMoCzIjLmJhc2lzZGIua3YudjEuVmFsdWVNYXAuRmllbGRzRW50cnkaSAoLRmllbGRzRW50cnkSCwoDa2V5GAEgASgJEigKBXZhbHVlGAIgASgLMhkuYmFzaXNkYi5rdi52MS5UeXBlZFZhbHVlOgI4AWIGcHJvdG8z");
+  fileDesc("ChliYXNpc2RiL2t2L3YxL3ZhbHVlLnByb3RvEg1iYXNpc2RiLmt2LnYxIq8CCgpUeXBlZFZhbHVlEhQKCm51bGxfdmFsdWUYASABKAhIABIUCgpib29sX3ZhbHVlGAIgASgISAASEwoJaW50X3ZhbHVlGAMgASgSSAASFQoLZmxvYXRfdmFsdWUYBCABKAFIABIWCgxzdHJpbmdfdmFsdWUYBSABKAlIABIVCgtieXRlc192YWx1ZRgGIAEoDEgAEi4KCmxpc3RfdmFsdWUYByABKAsyGC5iYXNpc2RiLmt2LnYxLlZhbHVlTGlzdEgAEiwKCW1hcF92YWx1ZRgIIAEoCzIXLmJhc2lzZGIua3YudjEuVmFsdWVNYXBIABI0Cg1kZWNpbWFsX3ZhbHVlGAkgASgLMhsuYmFzaXNkYi5rdi52MS5EZWNpbWFsVmFsdWVIAEIGCgRraW5kIjYKCVZhbHVlTGlzdBIpCgZ2YWx1ZXMYASADKAsyGS5iYXNpc2RiLmt2LnYxLlR5cGVkVmFsdWUiiQEKCFZhbHVlTWFwEjMKBmZpZWxkcxgBIAMoCzIjLmJhc2lzZGIua3YudjEuVmFsdWVNYXAuRmllbGRzRW50cnkaSAoLRmllbGRzRW50cnkSCwoDa2V5GAEgASgJEigKBXZhbHVlGAIgASgLMhkuYmFzaXNkYi5rdi52MS5UeXBlZFZhbHVlOgI4ASIyCgxEZWNpbWFsVmFsdWUSEwoLY29lZmZpY2llbnQYASABKAkSDQoFc2NhbGUYAiABKBJiBnByb3RvMw");
 
 /**
  * A typed operand or document value.
@@ -74,6 +74,12 @@ export type TypedValue = Message<"basisdb.kv.v1.TypedValue"> & {
      */
     value: ValueMap;
     case: "mapValue";
+  } | {
+    /**
+     * @generated from field: basisdb.kv.v1.DecimalValue decimal_value = 9;
+     */
+    value: DecimalValue;
+    case: "decimalValue";
   } | { case: undefined; value?: undefined };
 };
 
@@ -117,4 +123,30 @@ export type ValueMap = Message<"basisdb.kv.v1.ValueMap"> & {
  */
 export const ValueMapSchema: GenMessage<ValueMap> = /*@__PURE__*/
   messageDesc(file_basisdb_kv_v1_value, 2);
+
+/**
+ * A finite decimal with value coefficient times 10 raised to minus scale.
+ *
+ * @generated from message basisdb.kv.v1.DecimalValue
+ */
+export type DecimalValue = Message<"basisdb.kv.v1.DecimalValue"> & {
+  /**
+   * Signed ASCII integer digits, with no leading zeros.
+   *
+   * @generated from field: string coefficient = 1;
+   */
+  coefficient: string;
+
+  /**
+   * @generated from field: sint64 scale = 2;
+   */
+  scale: bigint;
+};
+
+/**
+ * Describes the message basisdb.kv.v1.DecimalValue.
+ * Use `create(DecimalValueSchema)` to create a new message.
+ */
+export const DecimalValueSchema: GenMessage<DecimalValue> = /*@__PURE__*/
+  messageDesc(file_basisdb_kv_v1_value, 3);
 

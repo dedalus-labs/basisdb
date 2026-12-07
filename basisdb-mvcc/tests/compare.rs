@@ -23,8 +23,8 @@ use hegel::TestCase;
 use hegel::generators as gs;
 
 use basisdb_mvcc::{
-    Compare, CompareResult, Conflict, Events, KeyRange, Op, OrderedF64, PathSeg, Record, Store,
-    Target, Txn, Value,
+    Compare, CompareResult, Conflict, Decimal, Events, KeyRange, Op, OrderedF64, PathSeg, Record,
+    Store, Target, Txn, Value,
 };
 
 const RESULTS: [CompareResult; 4] =
@@ -117,39 +117,116 @@ fn draw_float(tc: &TestCase, int: i64) -> f64 {
     }
 }
 
+fn decimal(coefficient: &str, scale: i64) -> Value {
+    Value::Decimal(Decimal::new(coefficient.to_owned(), scale).unwrap())
+}
+
+fn float(value: f64) -> Value {
+    Value::Float(OrderedF64::new(value))
+}
+
+fn check_numeric_pair(a: &Value, b: &Value) -> Ordering {
+    let expected = reference::compare(a, b).unwrap();
+    for result in RESULTS {
+        assert_eq!(
+            holds(a.clone(), Target::Value(b.clone()), result),
+            Ok(passes(expected, result)),
+            "{a:?} {result:?} {b:?}",
+        );
+        assert_eq!(
+            holds(
+                document("n", a.clone()),
+                Target::Field { path: field("n"), value: b.clone() },
+                result,
+            ),
+            Ok(passes(expected, result)),
+            "field {a:?} {result:?} {b:?}",
+        );
+    }
+    expected
+}
+
+fn draw_number(tc: &TestCase) -> Value {
+    let integer = draw_int(tc);
+    match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => Value::Int(integer),
+        1 => float(draw_float(tc, integer)),
+        2 => float(f64::from_bits(tc.draw(gs::integers::<u64>()))),
+        _ => decimal(
+            &integer.to_string(),
+            tc.draw(gs::integers::<i64>().min_value(-400).max_value(1100)),
+        ),
+    }
+}
+
 /// Property: Numbers compare by value.
 ///
-/// Invariant: every compare result between an `Int` and a `Float`, in either
-/// position and through a whole value or a field, agrees with the exact
-/// order. Witness: Hegel draws edge integers around 2^53 and the i64 limits,
-/// and floats at, beside and far from them, NaNs of both signs, infinities
-/// and signed zeros, and checks each against an integer-only reference.
+/// Invariant: exact numeric comparison agrees with a rational reference.
+/// Witness: independent pairs and floats at and beside drawn integers.
 #[hegel::test]
 fn numbers_compare_by_value(tc: TestCase) {
+    let (a, b) = (draw_number(&tc), draw_number(&tc));
+    let ordering = check_numeric_pair(&a, &b);
+    assert_eq!(check_numeric_pair(&b, &a), ordering.reverse());
+
     let int = draw_int(&tc);
-    let float = draw_float(&tc, int);
-    let exact = reference::order_exact(int, float);
-    let int_value = Value::Int(int);
-    let float_value = Value::Float(OrderedF64::new(float));
-    for result in RESULTS {
-        let cases = [
-            (int_value.clone(), Target::Value(float_value.clone()), exact),
-            (float_value.clone(), Target::Value(int_value.clone()), exact.reverse()),
-            (
-                document("n", int_value.clone()),
-                Target::Field { path: field("n"), value: float_value.clone() },
-                exact,
-            ),
-            (
-                document("n", float_value.clone()),
-                Target::Field { path: field("n"), value: int_value.clone() },
-                exact.reverse(),
-            ),
-        ];
-        for (stored, target, ordering) in cases {
-            let context = format!("{stored:?} {result:?} {target:?}");
-            assert_eq!(holds(stored, target, result), Ok(passes(ordering, result)), "{context}");
+    let (a, b) = (Value::Int(int), float(draw_float(&tc, int)));
+    check_numeric_pair(&a, &b);
+    check_numeric_pair(&b, &a);
+}
+
+#[test]
+fn numeric_edge_matrix_matches_exact_reference() {
+    let fractions = [
+        decimal("0", 1000),
+        decimal("-0", -1000),
+        decimal("1", 1),
+        decimal("-1", 1),
+        decimal("1000000000000000055511151231257827021181583404541015625", 55),
+        decimal("1", 324),
+        decimal("49", 325),
+        decimal("1", -309),
+        decimal("-1", -309),
+        decimal("9007199254740993", 0),
+        decimal("-9223372036854775808", 0),
+        decimal("922337203685477580800", 2),
+        decimal(&"9".repeat(1000), 990),
+    ];
+    let edges: Vec<_> = EDGE_INTS
+        .map(Value::Int)
+        .into_iter()
+        .chain(EDGE_FLOATS.map(float))
+        .chain([
+            float(0.1),
+            float(f64::from_bits(0x7ff0_0000_0000_0001)),
+            float(f64::from_bits(0xfff8_0000_0000_0055)),
+        ])
+        .chain(fractions)
+        .collect();
+    for a in &edges {
+        for b in &edges {
+            check_numeric_pair(a, b);
         }
+    }
+}
+
+#[hegel::test]
+fn numeric_comparison_is_a_total_preorder(tc: TestCase) {
+    let (a, b, c) = (draw_number(&tc), draw_number(&tc), draw_number(&tc));
+    let order = |a: &Value, b: &Value| {
+        if holds(a.clone(), Target::Value(b.clone()), CompareResult::Less).unwrap() {
+            Ordering::Less
+        } else if holds(a.clone(), Target::Value(b.clone()), CompareResult::Equal).unwrap() {
+            Ordering::Equal
+        } else {
+            assert!(holds(a.clone(), Target::Value(b.clone()), CompareResult::Greater).unwrap());
+            Ordering::Greater
+        }
+    };
+    assert_eq!(order(&a, &b), order(&b, &a).reverse());
+    assert_eq!(order(&a, &a), Ordering::Equal);
+    if order(&a, &b).is_le() && order(&b, &c).is_le() {
+        assert!(order(&a, &c).is_le());
     }
 }
 
@@ -205,11 +282,13 @@ fn ordering_across_types_is_refused() {
     let cases = [
         (at("balance", float(10.0)), Greater, Expect::Branch(true)),
         (at("balance", float(25.0)), Equal, Expect::Branch(true)),
+        (at("balance", decimal("2500", 2)), Equal, Expect::Branch(true)),
         (at("balance", float(25.5)), Less, Expect::Branch(true)),
         (at("balance", text()), Equal, Expect::Branch(false)),
         (at("balance", text()), NotEqual, Expect::Branch(true)),
         (at("balance", Value::Null), Equal, Expect::Branch(false)),
         (at("null", Value::Null), Equal, Expect::Branch(true)),
+        (at("null", Value::Null), Greater, Expect::Refused("null", "null")),
         (at("null", Value::Null), NotEqual, Expect::Branch(false)),
         (at("null", Value::Int(0)), Equal, Expect::Branch(false)),
         (at("null", Value::Bool(false)), NotEqual, Expect::Branch(true)),
@@ -219,6 +298,7 @@ fn ordering_across_types_is_refused() {
         (at("balance", Value::Null), Less, Expect::Refused("an int", "null")),
         (Target::Value(Value::Int(1)), Greater, Expect::Refused("a map", "an int")),
         (Target::Value(Value::Null), Equal, Expect::Branch(false)),
+        (Target::Value(Value::Map(BTreeMap::new())), Less, Expect::Refused("a map", "a map")),
     ];
     for (target, result, expect) in cases {
         let context = format!("{target:?} {result:?}");
@@ -261,10 +341,12 @@ fn absent_field_fails_every_compare() {
         Value::Bytes(Vec::new()),
         Value::List(Vec::new()),
         Value::Map(BTreeMap::new()),
+        decimal("0", 2),
     ];
     let absent = [
         (point(b"a"), field("missing")),
         (point(b"a"), vec![PathSeg::Index(0)]),
+        (point(b"a"), vec![PathSeg::Key("balance".to_owned()), PathSeg::Index(0)]),
         (point(b"absent"), field("balance")),
     ];
     for (keys, path) in &absent {
@@ -279,29 +361,96 @@ fn absent_field_fails_every_compare() {
     }
 }
 
-/// Invariant: floats compare as numbers among themselves, so equality stays
-/// transitive across ints and floats: -0 equals +0, as both equal Int 0.
-/// Witness: every pair of edge floats, signed zeros and NaNs included,
-/// against IEEE order with NaNs placed by the total order.
 #[test]
-fn floats_compare_as_numbers() {
-    let edges = [-f64::NAN, f64::NEG_INFINITY, -1.5, -0.0, 0.0, 1.5, f64::INFINITY, f64::NAN];
-    for a in edges {
-        for b in edges {
-            let ordering = a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
-            for result in RESULTS {
-                let stored = Value::Float(OrderedF64::new(a));
-                let target = Target::Value(Value::Float(OrderedF64::new(b)));
-                let context = format!("{a} {result:?} {b}");
-                assert_eq!(
-                    holds(stored, target, result),
-                    Ok(passes(ordering, result)),
-                    "{context}"
-                );
-            }
+fn containers_compare_recursively_by_value() {
+    let left = Value::List(vec![document("n", Value::Int(1)), float(-f64::NAN), Value::Null]);
+    let right = Value::List(vec![document("n", decimal("100", 2)), float(f64::NAN), Value::Null]);
+    let different =
+        Value::List(vec![document("missing", Value::Int(1)), float(f64::NAN), Value::Null]);
+    for (a, b, equal) in [
+        (left.clone(), right, true),
+        (left.clone(), different, false),
+        (left, Value::List(Vec::new()), false),
+        (document("null", Value::Null), Value::Map(BTreeMap::new()), false),
+    ] {
+        let b = Target::Value(b);
+        assert_eq!(holds(a.clone(), b.clone(), CompareResult::Equal), Ok(equal));
+        assert_eq!(holds(a.clone(), b.clone(), CompareResult::NotEqual), Ok(!equal));
+        for result in [CompareResult::Less, CompareResult::Greater] {
+            assert!(matches!(holds(a.clone(), b.clone(), result), Err(Conflict::Unordered { .. })));
         }
     }
-    let zero = |x: f64| Value::Float(OrderedF64::new(x));
-    assert_eq!(holds(zero(-0.0), Target::Value(Value::Int(0)), CompareResult::Equal), Ok(true));
-    assert_eq!(holds(zero(0.0), Target::Value(Value::Int(0)), CompareResult::Equal), Ok(true));
+}
+
+#[test]
+fn scalar_compare_truth_table() {
+    for (a, b, expected) in [
+        (Value::Bool(false), Value::Bool(true), Ordering::Less),
+        (Value::Str("z".into()), Value::Str("é".into()), Ordering::Less),
+        (Value::Bytes(vec![1, 0]), Value::Bytes(vec![1, 255]), Ordering::Less),
+    ] {
+        for result in RESULTS {
+            assert_eq!(
+                holds(a.clone(), Target::Value(b.clone()), result),
+                Ok(passes(expected, result))
+            );
+        }
+    }
+}
+
+#[test]
+fn decimal_preserves_scale_and_rejects_invalid_coefficients() {
+    for (coefficient, scale) in [("100", 2), ("1", 0), ("0", 100), ("-12300", -10)] {
+        let decimal = Decimal::new(coefficient.to_owned(), scale).unwrap();
+        assert_eq!((decimal.coefficient(), decimal.scale()), (coefficient, scale));
+        assert_eq!(decimal.payload_bytes(), coefficient.len() + 8);
+    }
+    let zero = Decimal::new("-0".into(), i64::MIN).unwrap();
+    assert_eq!((zero.coefficient(), zero.scale()), ("0", i64::MIN));
+    for invalid in ["", "NaN", "Inf", "-", "1.00", "1e2", "+1", " 1", "00", "-01", "١"] {
+        assert!(Decimal::new(invalid.to_owned(), 0).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn decimal_compare_handles_extreme_scales() {
+    let big = decimal("1", i64::MIN);
+    let small = decimal("1", i64::MAX);
+    assert_eq!(holds(big.clone(), Target::Value(small.clone()), CompareResult::Greater), Ok(true));
+    assert_eq!(
+        holds(big, Target::Value(decimal("10", i64::MIN + 1)), CompareResult::Equal),
+        Ok(true),
+    );
+    assert_eq!(holds(small, Target::Value(Value::Int(0)), CompareResult::Greater), Ok(true));
+}
+
+#[test]
+fn a_later_unordered_key_refuses_a_range_compare() {
+    let store = Store::new();
+    let txn = Txn {
+        success: vec![
+            Op::Put { key: b"a".to_vec(), value: decimal("5", 1) },
+            Op::Put { key: b"z".to_vec(), value: Value::List(Vec::new()) },
+        ],
+        ..Txn::default()
+    };
+    store.apply(1, txn, Events::Skip).unwrap();
+    let size = store.bytes();
+    let txn = Txn {
+        compares: vec![Compare {
+            keys: (Bound::Included(b"a".to_vec()), Bound::Included(b"z".to_vec())),
+            target: Target::Value(Value::Int(1)),
+            result: CompareResult::Greater,
+        }],
+        success: vec![Op::Put { key: b"success".to_vec(), value: Value::Null }],
+        failure: vec![Op::Put { key: b"failure".to_vec(), value: Value::Null }],
+    };
+    assert_eq!(
+        store.apply(2, txn, Events::Collect),
+        Err(Conflict::Unordered { stored: "a list", target: "an int" }),
+    );
+    assert_eq!((store.applied(), store.bytes()), (1, size));
+    for key in [b"success", b"failure"] {
+        assert!(store.get(key, 1).unwrap().is_none());
+    }
 }

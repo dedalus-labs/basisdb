@@ -545,3 +545,47 @@ async fn restore_shared_checkpoint_after_source_sweeps() {
         Err(Error::StaleCheckpoint)
     ));
 }
+
+#[tokio::test]
+async fn decimal_scale_survives_flushing_compacting_and_reopening() {
+    use std::ops::Bound;
+
+    use basisdb_mvcc::{Compare, CompareResult, Decimal, Target};
+
+    let dir = tempfile::tempdir().unwrap();
+    let objects =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    let open = || Engine::open(objects.clone(), Path::from("replica"), EngineOptions::default());
+    let mut engine = open().await.unwrap();
+    let key = b"decimal".to_vec();
+    let old = Value::Decimal(Decimal::new("100".into(), 2).unwrap());
+    let new = Value::Decimal(Decimal::new("1000".into(), 3).unwrap());
+    for (version, value) in [(1, old.clone()), (2, new.clone())] {
+        let txn = Txn { success: vec![Op::Put { key: key.clone(), value }], ..Txn::default() };
+        engine.apply(version, txn, Events::Skip).await.unwrap();
+        engine.flush(version).await.unwrap();
+    }
+    engine.compact_runs(0..2).await.unwrap();
+    drop(engine);
+
+    let mut engine = open().await.unwrap();
+    let reader = engine.reader();
+    assert_eq!(reader.get(&key, 1).await.unwrap().unwrap().record.value, old);
+    assert_eq!(reader.get(&key, 2).await.unwrap().unwrap().record.value, new);
+    let txn = Txn {
+        compares: vec![Compare {
+            keys: (Bound::Included(key.clone()), Bound::Included(key)),
+            target: Target::Value(Value::Int(1)),
+            result: CompareResult::Equal,
+        }],
+        success: put(&[(b"compared", b"equal")]).success,
+        ..Txn::default()
+    };
+    let result = engine.apply(3, txn, Events::Collect).await.unwrap();
+    assert!(result.succeeded);
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(
+        engine.reader().get(b"compared", 3).await.unwrap().unwrap().record.value,
+        Value::Bytes(b"equal".to_vec())
+    );
+}
