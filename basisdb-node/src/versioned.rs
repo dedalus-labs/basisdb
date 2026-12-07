@@ -112,15 +112,18 @@ impl KvApi {
         if request.revision == 0 {
             range.runtime.read_index().await?;
         }
-        let state = range.state.read().await;
-        let at = state.readable(request.revision)?;
-        let store = state.read_store();
-        let pin = store.pin(at).map_err(storage_error)?;
-        drop(state);
-        let revision = if request.revision == 0 { at } else { request.revision };
-        let page = read_page(&pin, &keys, &request).await?;
-        let count = Snapshot::count(&pin, &keys).await.map_err(storage_error)?;
-        Ok(range_response(revision, page, count, request.keys_only, request.count_only))
+        let read = async {
+            let state = range.state.read().await;
+            let at = state.readable(request.revision)?;
+            let store = state.read_store();
+            let pin = store.pin(at).map_err(storage_error)?;
+            drop(state);
+            let revision = if request.revision == 0 { at } else { request.revision };
+            let page = read_page(&pin, &keys, &request).await?;
+            let count = Snapshot::count(&pin, &keys).await.map_err(storage_error)?;
+            Ok(range_response(revision, page, count, request.keys_only, request.count_only))
+        };
+        range.runtime.observe_read(|| crate::load::Footprint::span(&keys), read).await
     }
 
     pub(crate) async fn compact_below(

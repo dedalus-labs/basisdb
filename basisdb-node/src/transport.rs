@@ -14,19 +14,20 @@ mod snapshot;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use anyhow::{Context, Result, anyhow};
 use axum::Router as AxumRouter;
 use axum::http::Uri;
 use basisdb_proto::generated::basisdb::raft::v1::{
-    Ack, Envelope, EnvelopeView, RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC, RAFT_SERVICE_STREAM_SPEC,
-    RaftService, RaftServiceClient, RaftServiceExt, SnapshotChunk,
+    Ack, Envelope, EnvelopeView, RAFT_SERVICE_BALANCE_SPEC, RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC,
+    RAFT_SERVICE_STREAM_SPEC, RaftService, RaftServiceClient, RaftServiceExt, SignedBalance,
+    SnapshotChunk,
 };
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{
     ConnectError, ErrorCode, InboundStream, Limits, RequestContext, Response,
-    Router as ConnectRouter, ServiceResult,
+    Router as ConnectRouter, ServiceRequest, ServiceResult,
 };
 use dedalus_raft::raft::{Message, Payload};
 use dedalus_raft::{NodeId, SnapshotOutcome};
@@ -103,9 +104,25 @@ pub(crate) struct PeerTransport {
     unrouted: AtomicU64,
     /// Set once the node stops serving, so inbound streams end and the server can drain.
     stopping: watch::Sender<bool>,
+    pub(crate) balance_challenge: Mutex<crate::balance::Challenge>,
 }
 
 impl PeerTransport {
+    pub(crate) fn balance_key(&self) -> &RaftKey {
+        &self.key
+    }
+
+    pub(crate) async fn balance(
+        &self,
+        to: NodeId,
+        request: SignedBalance,
+    ) -> Result<SignedBalance, ConnectError> {
+        let addr =
+            self.address(to).ok_or_else(|| ConnectError::unavailable("peer has no route"))?;
+        let response = client(addr, RAFT_RPC_TIMEOUT, self.tls.clone()).balance(request).await?;
+        Ok(response.into_owned())
+    }
+
     pub(crate) fn new(
         key: RaftKey,
         raft_addr: SocketAddr,
@@ -122,6 +139,7 @@ impl PeerTransport {
             dropped: AtomicU64::new(0),
             unrouted: AtomicU64::new(0),
             stopping: watch::Sender::new(false),
+            balance_challenge: Mutex::default(),
         }
     }
 
@@ -432,9 +450,11 @@ pub(crate) fn raft_app(ranges: Arc<Ranges>) -> AxumRouter {
     let envelope =
         Limits::default().with_max_message_size(MAX_RAFT_MESSAGE_BYTES + ENVELOPE_OVERHEAD_BYTES);
     let chunk = Limits::default().with_max_message_size(snapshot::MAX_CHUNK_BYTES);
+    let balance = Limits::default().with_max_message_size(1024);
     let connect = RaftServiceExt::register(Arc::new(RaftServer { ranges }), ConnectRouter::new())
         .with_route_limits(RAFT_SERVICE_STREAM_SPEC.procedure, envelope)
-        .with_route_limits(RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC.procedure, chunk);
+        .with_route_limits(RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC.procedure, chunk)
+        .with_route_limits(RAFT_SERVICE_BALANCE_SPEC.procedure, balance);
     AxumRouter::new().fallback_service(connect.into_axum_service())
 }
 
@@ -502,6 +522,14 @@ impl RaftService for RaftServer {
     ) -> ServiceResult<Ack> {
         snapshot::receive(&self.ranges, chunks).await?;
         Response::ok(Ack::default())
+    }
+
+    async fn balance(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, SignedBalance>,
+    ) -> ServiceResult<SignedBalance> {
+        Response::ok(crate::balance::receive(&self.ranges, &request.body, request.signature).await?)
     }
 }
 

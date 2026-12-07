@@ -45,6 +45,8 @@ struct Options {
     runs: Option<std::path::PathBuf>,
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
+    observe_load: bool,
+    balance_leaders: bool,
 }
 
 impl Cluster {
@@ -64,6 +66,30 @@ impl Cluster {
     /// Three nodes whose keyspace is cut into ranges at `split_keys`.
     pub(super) async fn start_split(dir: &std::path::Path, split_keys: &[&str]) -> Result<Self> {
         Self::open(dir, 8192, StoreConfig::default(), &[], split_keys, Options::default()).await
+    }
+
+    pub(super) async fn start_observing_load(dir: &std::path::Path) -> Result<Self> {
+        Self::open(
+            dir,
+            8192,
+            StoreConfig::default(),
+            &[],
+            &[],
+            Options { observe_load: true, ..Options::default() },
+        )
+        .await
+    }
+
+    pub(super) async fn start_balancing(dir: &std::path::Path) -> Result<Self> {
+        Self::open(
+            dir,
+            8192,
+            StoreConfig::default(),
+            &[],
+            &["b", "d"],
+            Options { observe_load: true, balance_leaders: true, ..Options::default() },
+        )
+        .await
     }
 
     pub(super) async fn start_runs(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
@@ -167,6 +193,12 @@ impl Cluster {
                 durability: Durability::Stable,
                 join: false,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
+                observe_load: options.observe_load,
+                balance_leaders: options.balance_leaders,
+                load_thresholds: crate::LoadThresholds {
+                    requests_per_second: options.balance_leaders.then_some(1.0),
+                    ..crate::LoadThresholds::default()
+                },
                 snapshot_entries,
                 snapshot_catch_up_entries: 0,
                 auth: crate::ClientAuth::Open,

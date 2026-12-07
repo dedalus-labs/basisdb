@@ -139,7 +139,10 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
     // Boxed, so the selects below can poll it in place and shutdown can await it to the end.
     let mut driving = Box::pin(async {
         let runs = ranges.iter().map(|range| range.runtime.clone().run());
-        futures_util::future::try_join_all(runs).await.context("driving Raft runtime")
+        tokio::select! {
+            result = futures_util::future::try_join_all(runs) => result.map(|_| ()).context("driving Raft runtime"),
+            () = crate::balance::run(&ranges) => Ok(()),
+        }
     });
     tokio::pin!(serving);
     tokio::select! {
@@ -402,17 +405,20 @@ impl KvApi {
 
     /// The newest record of `name`, read linearizably.
     async fn read(&self, name: &KvName) -> Result<KvRecord, ConnectError> {
-        let range = self.ranges.for_key(&name.store_key());
+        let key = name.store_key();
+        let range = self.ranges.for_key(&key);
         range.runtime.read_index().await?;
-        let state = range.state.read().await;
-        let store = state.read_store();
-        let pin = store.pin(store.applied()).map_err(storage_error)?;
-        drop(state);
-        pin.get(&name.store_key())
-            .await
-            .map_err(storage_error)?
-            .map(KvRecord::new)
-            .transpose()?
+        let read = async {
+            let state = range.state.read().await;
+            let store = state.read_store();
+            let pin = store.pin(store.applied()).map_err(storage_error)?;
+            drop(state);
+            pin.get(&key).await.map_err(storage_error)?.map(KvRecord::new).transpose()
+        };
+        range
+            .runtime
+            .observe_read(|| crate::load::Footprint::point(key.clone()), read)
+            .await?
             .ok_or_else(key_not_found)
     }
 }

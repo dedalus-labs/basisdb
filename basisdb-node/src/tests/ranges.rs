@@ -11,11 +11,13 @@
 use anyhow::{Context, Result, bail};
 use basisdb_proto::generated::basisdb::kv::v1::{CrossRange, RangeResponse, TxnRequest};
 use connectrpc::ErrorCode;
+use tokio::time::{Duration, sleep, timeout};
 
 use super::cluster::Cluster;
 use super::group::Group;
 use super::until;
 use super::versioned::{put, range};
+use crate::command::{KvApplyResult, KvCommand};
 use crate::range::RangeId;
 use crate::runtime::RaftRuntime;
 
@@ -38,6 +40,85 @@ fn range_group(cluster: &Cluster, id: u64, nodes: &[usize]) -> Result<Group> {
 async fn read(cluster: &Cluster, nodes: &[usize], id: u64, key: &[u8]) -> Result<RangeResponse> {
     let group = range_group(cluster, id, nodes)?;
     Ok(group.call(|node| cluster.apis[node].range_at(range(key, b"", 0))).await??)
+}
+
+/// Witness: the leader observes a write and its read, while retries and follower apply add no work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invariant_load_counts_only_serving_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_observing_load(dir.path()).await?;
+    let group = range_group(&cluster, 1, &[0, 1, 2])?;
+    let leader = group.leader().await?;
+    let api = &cluster.apis[leader];
+    let range_state = api.ranges.first();
+    let KvApplyResult::RegisterSession(session) =
+        range_state.runtime.propose(KvCommand::RegisterSession).await?
+    else {
+        bail!("the session registration returned a different result");
+    };
+    let request = TxnRequest {
+        client_id: session.client_id,
+        sequence: 1,
+        success: vec![put(b"fruit", b"ripe")],
+        ..Default::default()
+    };
+    assert!(api.txn_apply(request.clone()).await?.succeeded);
+    assert!(api.txn_apply(request).await?.succeeded);
+    assert_eq!(
+        pairs(&api.range_at(range(b"fruit", b"", 0)).await?),
+        [(b"fruit".to_vec(), b"ripe".to_vec()),]
+    );
+    for (node, api) in cluster.apis.iter().enumerate() {
+        let range = api.ranges.first();
+        let load = range.runtime.load_report(&range.span).context("load disabled")?;
+        assert_eq!(load.samples, if node == leader { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+/// Witness: a coordinator directs a remote leader to move one of its busy ranges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invariant_leader_balance_moves_a_range_off_a_loaded_node() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_balancing(dir.path()).await?;
+    let nodes = [0, 1, 2];
+    let coordinator = range_group(&cluster, 1, &nodes)?.leader().await?;
+    let overloaded = (coordinator + 1) % nodes.len();
+    let ranges = [range_group(&cluster, 2, &nodes)?, range_group(&cluster, 3, &nodes)?];
+    for (group, key) in ranges.iter().zip([b"berry".as_slice(), b"durian".as_slice()]) {
+        let leader = group.leader().await?;
+        let source = group.runtime(leader);
+        let target = group.runtime(overloaded).member().node();
+        if leader != overloaded {
+            source.transfer_leadership(target).await?;
+        }
+        let request = TxnRequest { success: vec![put(key, b"ripe")], ..Default::default() };
+        group.call(|node| cluster.apis[node].txn_apply(request.clone())).await??;
+        assert_eq!(group.leader().await?, overloaded);
+        for _ in 0..20 {
+            cluster.apis[overloaded].range_at(range(key, b"", 0)).await?;
+        }
+    }
+
+    let local = cluster.apis[coordinator].ranges.clone();
+    let task = tokio::spawn(async move { crate::balance::run(&local).await });
+    let result = timeout(Duration::from_secs(15), async {
+        loop {
+            let first = ranges[0].leader().await?;
+            let second = ranges[1].leader().await?;
+            if first != second {
+                return Ok::<_, anyhow::Error>((first, second));
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    task.abort();
+    let (first, second) = result.context("leadership stayed on the overloaded node")??;
+    assert!(first == overloaded || second == overloaded);
+    assert_eq!(read(&cluster, &nodes, 2, b"berry").await?.kvs.len(), 1);
+    assert_eq!(read(&cluster, &nodes, 3, b"durian").await?.kvs.len(), 1);
+    Ok(())
 }
 
 /// Witness: a transaction commits in each range and reads back only there,
@@ -131,8 +212,14 @@ async fn invariant_ranges_elect_independently() -> Result<()> {
     }
     let target = (leaders[1] + 1) % 3;
     let moved = range_group(&cluster, 2, &all)?;
-    moved.runtime(leaders[1]).transfer_leadership(moved.runtime(target).member().node()).await?;
-    // The transfer replies when the old leader steps down, before statuses may reflect it.
+    let source = moved.runtime(leaders[1]);
+    let target_member = moved.runtime(target).member().node();
+    let term = source.status().borrow().term;
+    let refused = source.transfer_leadership_in_term(target_member, term + 1).await;
+    assert_eq!(refused.err().map(|error| error.code), Some(ErrorCode::Unavailable));
+    source.wait_until_caught_up(target_member).await?;
+    assert_eq!(source.transfer_leadership_in_term(target_member, term).await?, target_member);
+    // The source confirmed the target. Every other replica must observe it too.
     let runtimes = all.map(|node| moved.runtime(node));
     until(&runtimes, || async {
         Ok(all.iter().all(|&node| (moved.runtime(node).mode() == "leader") == (node == target)))

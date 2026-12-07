@@ -10,7 +10,7 @@ use basisdb_proto::generated::basisdb::kv::v1::NotLeader;
 use connectrpc::{ConnectError, ErrorDetail};
 use dedalus_raft::raft::Message;
 use dedalus_raft::{
-    Command, ConfigChange, ConfigChangeError, LogIndex, Members, NodeId, ProposeError,
+    Command, ConfigChange, ConfigChangeError, LogIndex, Members, NodeId, ProposeError, Term,
     TransferError,
 };
 use tokio::sync::oneshot;
@@ -114,8 +114,31 @@ impl RaftRuntime {
         &self,
         target: NodeId,
     ) -> Result<Option<NodeId>, ConnectError> {
-        let transfer = |reply| Input::Transfer(target, reply);
+        let transfer = |reply| Input::Transfer(target, None, reply);
         self.call(transfer, PROPOSAL_TIMEOUT, "leadership transfer timed out").await
+    }
+
+    /// Transfer only from the observed term and confirm the chosen voter won.
+    pub(crate) async fn transfer_leadership_in_term(
+        &self,
+        target: NodeId,
+        term: Term,
+    ) -> Result<NodeId, ConnectError> {
+        let mut status = self.status();
+        let transfer = |reply| Input::Transfer(target, Some(term), reply);
+        self.call(transfer, PROPOSAL_TIMEOUT, "leadership transfer timed out").await?;
+        let confirmed = timeout(
+            PROPOSAL_TIMEOUT,
+            status.wait_for(|current| current.term > term && current.leader.is_some()),
+        )
+        .await
+        .map_err(|_| ConnectError::unavailable("new leader has not been confirmed"))?
+        .map_err(|_| ConnectError::unavailable("range runtime stopped"))?;
+        if confirmed.leader == Some(target) {
+            Ok(target)
+        } else {
+            Err(ConnectError::aborted("another voter became leader"))
+        }
     }
 
     /// Wait until a learner holds everything committed when the wait began (§4.2.1:
