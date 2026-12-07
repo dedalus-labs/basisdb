@@ -42,7 +42,8 @@ pub(crate) fn finish(plan: &Plan, rows: Vec<Vec<Scalar>>) -> Table {
     sort(plan, rows)
 }
 
-/// Orders and limits a projection's rows, which arrive in document order.
+/// Orders and limits a projection's rows. Without `order_by`, the rows stay
+/// in the order they arrive and the limit keeps the first.
 pub(crate) fn finish_rows(plan: &Plan, mut rows: Vec<Vec<Scalar>>) -> Table {
     if !plan.order_by.is_empty() {
         return sort(plan, rows);

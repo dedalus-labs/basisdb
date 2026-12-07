@@ -84,9 +84,10 @@ pub enum Out {
 /// A query over one table of JSON documents.
 ///
 /// A plan with neither `group_by` nor `aggs` is a projection: it yields one
-/// row per document that passes the filter, in document order unless
-/// `order_by` says otherwise. Any other plan aggregates, and without
-/// `group_by` it yields one row, even over no documents.
+/// row per document that passes the filter. As in SQL, the rows come in no
+/// particular order unless `order_by` gives one, and a `limit` without
+/// `order_by` keeps any `limit` of them. Any other plan aggregates, and
+/// without `group_by` it yields one row, even over no documents.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub filter: Option<Expr>,

@@ -17,7 +17,7 @@ use flate2::read::MultiGzDecoder;
 pub(crate) const CORPUS_LINES: usize = 100_000;
 
 const DIDS: u64 = 3_000;
-const COLLECTIONS: [&str; 8] = [
+pub(crate) const COLLECTIONS: [&str; 8] = [
     "app.bsky.feed.like",
     "app.bsky.feed.like",
     "app.bsky.feed.like",
@@ -27,10 +27,10 @@ const COLLECTIONS: [&str; 8] = [
     "app.bsky.graph.block",
     "app.bsky.actor.profile",
 ];
-const OPERATIONS: [&str; 4] = ["create", "create", "update", "delete"];
-const KINDS: [&str; 5] = ["commit", "commit", "commit", "identity", "account"];
+pub(crate) const OPERATIONS: [&str; 4] = ["create", "create", "update", "delete"];
+pub(crate) const KINDS: [&str; 5] = ["commit", "commit", "commit", "identity", "account"];
 const TEXTS: [&str; 5] = ["héllo", "wörld 🌍", "tab\there", "line\nbreak", "back\\slash"];
-const START_MICROS: u64 = 1_732_206_349_000_000;
+pub(crate) const START_MICROS: u64 = 1_732_206_349_000_000;
 
 /// The corpus lines: the file named by `BASISDB_JSONBENCH_NDJSON`, or
 /// generated ones.
@@ -49,7 +49,7 @@ pub(crate) fn corpus() -> Vec<String> {
 }
 
 /// A xorshift generator, so the corpus is the same on every run.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -59,11 +59,11 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+    pub(crate) fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
         items[usize::try_from(self.below(items.len() as u64)).expect("small index")]
     }
 }

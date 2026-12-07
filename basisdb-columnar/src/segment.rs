@@ -9,16 +9,21 @@
 //! path with values of several types has several columns, like `ClickHouse`'s
 //! `Variant`. An array is not shredded: it is kept as JSON text in a column of
 //! type `Json` at the array's path.
+//!
+//! A sealed segment sorts its rows by its lowest-cardinality columns (see
+//! [`crate::sort`]), so row order within a segment is not arrival order.
 
 use std::sync::Arc;
 
 use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
-use arrow_array::{Array, ArrayRef, DictionaryArray, Int32Array, StringArray};
+use arrow_array::{Array, ArrayRef, DictionaryArray, Int32Array, StringArray, UInt32Array};
+use arrow_schema::ArrowError;
 use hashbrown::HashMap;
 use rayon::prelude::*;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value};
 
 use crate::plan::Path;
+use crate::sort::{self, Order};
 
 /// The most rows one segment holds.
 pub const SEGMENT_ROWS: usize = 1 << 20;
@@ -111,6 +116,8 @@ pub enum ShredError {
     DuplicateKey { line: usize },
     #[error("A segment holds at most {SEGMENT_ROWS} rows, and {rows} were given.")]
     TooManyRows { rows: usize },
+    #[error("Sorting a sealed segment's columns failed.")]
+    Sort(#[source] ArrowError),
 }
 
 /// What to do with a line that is not a JSON object.
@@ -135,6 +142,9 @@ pub struct Segment {
     pub(crate) rows: usize,
     /// Sorted by path, then type.
     pub(crate) columns: Vec<Column>,
+    pub(crate) order: Order,
+    /// One row per composite run, in the sort-key columns.
+    run_keys: Option<Box<Segment>>,
 }
 
 impl Segment {
@@ -174,12 +184,48 @@ impl Segment {
                 rows += 1;
             }
         }
-        Ok(Built { segment: shredder.seal(rows), skipped })
+        Ok(Built { segment: shredder.seal(rows)?, skipped })
     }
 
+    /// A segment of `columns` in the given row order, unsorted.
+    #[cfg(test)]
     pub(crate) fn from_columns(rows: usize, mut columns: Vec<Column>) -> Self {
         columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
-        Self { rows, columns }
+        Self { rows, columns, order: Order::default(), run_keys: None }
+    }
+
+    pub(crate) fn with_order(
+        rows: usize,
+        mut columns: Vec<Column>,
+        order: Order,
+    ) -> Result<Self, ArrowError> {
+        columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
+        let run_keys = if let Some((_, previous)) = order.ends().split_last() {
+            let firsts: UInt32Array = std::iter::once(0).chain(previous.iter().copied()).collect();
+            let keys = columns
+                .iter()
+                .filter(|column| order.contains(&column.path, column.ty))
+                .map(|column| {
+                    let array = arrow_select::take::take(&column.array, &firsts, None)?;
+                    Ok(Column { path: column.path.clone(), ty: column.ty, array })
+                })
+                .collect::<Result<_, ArrowError>>()?;
+            Some(Box::new(Self {
+                rows: firsts.len(),
+                columns: keys,
+                order: Order::default(),
+                run_keys: None,
+            }))
+        } else {
+            None
+        };
+        Ok(Self { rows, columns, order, run_keys })
+    }
+
+    /// Key columns with one row per run in `order().ends()`. Key columns
+    /// omitted by a projected read are also absent here.
+    pub fn run_keys(&self) -> Option<&Self> {
+        self.run_keys.as_deref()
     }
 
     pub fn rows(&self) -> usize {
@@ -188,6 +234,11 @@ impl Segment {
 
     pub fn columns(&self) -> &[Column] {
         &self.columns
+    }
+
+    /// The columns the rows are sorted by and the runs they form.
+    pub fn order(&self) -> &Order {
+        &self.order
     }
 
     /// The column for `path` holding values of type `ty`, if any row has one.
@@ -321,28 +372,42 @@ impl Shredder {
         Ok(())
     }
 
-    fn seal(self, rows: usize) -> Segment {
+    fn seal(self, rows: usize) -> Result<Segment, ShredError> {
         let mut columns = Vec::new();
         self.bools.finish(ScalarType::Bool, rows, &mut columns);
         self.ints.finish(ScalarType::Int, rows, &mut columns);
         self.floats.finish(ScalarType::Float, rows, &mut columns);
         self.strs.finish(ScalarType::Str, rows, &mut columns);
         self.jsons.finish(ScalarType::Json, rows, &mut columns);
-        let columns = columns
+        let mut columns: Vec<Column> = columns
             .into_par_iter()
             .map(|column| match column.ty {
                 ScalarType::Str => Column { array: dictionary_encode(column.array), ..column },
                 _ => column,
             })
             .collect();
-        Segment::from_columns(rows, columns)
+        columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
+        let (columns, order) = sort::sort(rows, columns).map_err(ShredError::Sort)?;
+        Segment::with_order(rows, columns, order).map_err(ShredError::Sort)
     }
+}
+
+/// Reorders every column so that row `i` is the old row `order[i]`.
+pub(crate) fn take_rows(columns: Vec<Column>, order: Vec<u32>) -> Result<Vec<Column>, ArrowError> {
+    let indices = UInt32Array::from(order);
+    columns
+        .into_par_iter()
+        .map(|column| {
+            let array = arrow_select::take::take(&column.array, &indices, None)?;
+            Ok(Column { array, ..column })
+        })
+        .collect()
 }
 
 /// Dictionary-encodes a string column whose distinct values and their
 /// offsets take fewer bytes than its values, so the keys cost no more than
 /// the offsets they replace, and returns any other column unchanged.
-fn dictionary_encode(array: ArrayRef) -> ArrayRef {
+pub(crate) fn dictionary_encode(array: ArrayRef) -> ArrayRef {
     let Some(strings) = array.as_any().downcast_ref::<StringArray>() else {
         return array;
     };

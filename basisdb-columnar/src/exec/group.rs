@@ -225,6 +225,17 @@ impl Acc {
         }
     }
 
+    /// Adds every row of `rows`, which share one group. A count adds the
+    /// number of rows without reading them.
+    pub(crate) fn add_rows(&mut self, input: &Input<'_>, rows: Range<usize>, hasher: &RandomState) {
+        match (self, input) {
+            (Self::Count(count), Input::CountStar) => {
+                *count += i64::try_from(rows.len()).unwrap_or(i64::MAX);
+            }
+            (state, input) => rows.for_each(|row| state.add(input, row, hasher)),
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         match (self, other) {
             (Self::Count(count), Self::Count(other)) => *count += other,
