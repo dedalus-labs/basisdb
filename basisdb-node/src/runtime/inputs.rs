@@ -24,6 +24,7 @@ pub(crate) enum Input {
     Install(Box<Received>),
     SnapshotReport(NodeId, SnapshotOutcome),
     ReadIndex(Reply<()>),
+    Backup(Reply<crate::backup::Capture>),
     /// A membership change, answered once it commits.
     Configure(ConfigChange, Reply<LogIndex>),
     /// Hand leadership away, answered once this node steps down.

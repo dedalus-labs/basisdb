@@ -180,6 +180,7 @@ impl Cluster {
                 client_peers: client_peers.clone(),
                 raft_key: key.clone(),
                 run_store_dir: options.runs.clone(),
+                backup_store: None,
                 retention: options.retention.clone(),
                 storage: StorageOptions {
                     name: SharedString::literal("test"),

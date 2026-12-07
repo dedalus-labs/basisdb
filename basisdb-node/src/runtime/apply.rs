@@ -24,6 +24,7 @@ use super::ready::{Applying, Batch};
 use super::runs::{self, RunStore};
 use super::snapshot::SnapshotFile;
 use super::{RuntimeError, Shared};
+use crate::backup::Capture;
 use crate::command::{KvApplyResult, KvCommand, KvEntry, KvState};
 use crate::config::NodeConfig;
 use crate::incarnation::Slot;
@@ -45,6 +46,8 @@ pub(super) struct Applier {
     /// What a snapshot of the state at `applied` covers.
     pub(super) meta: SnapshotMeta,
     pub(super) waiters: HashMap<LogIndex, (Term, Reply<KvApplyResult>)>,
+    pub(super) pending_backup: Option<Reply<Capture>>,
+    pub(super) writing_backup: Option<(LogIndex, Reply<Capture>, basisdb_storage::EnginePin)>,
 }
 
 impl Applier {
@@ -59,10 +62,29 @@ impl Applier {
                 Applying::Install(meta, state) => self.install(meta, *state)?,
                 Applying::Apply(batch) => self.apply(batch)?,
                 Applying::Imaged => self.image()?,
+                Applying::Backup(reply) => self.backup(reply)?,
                 Applying::RunWritten(meta, result) => self.install_run(meta, *result)?,
                 Applying::RunsCompacted(meta, result) => self.install_compaction(meta, *result)?,
                 Applying::Stop => break,
             }
+        }
+        Ok(())
+    }
+
+    fn backup(&mut self, reply: Reply<Capture>) -> Result<(), RuntimeError> {
+        if self.runs.is_none() {
+            let state = self.state.blocking_read();
+            let captured = Image::new(self.meta.clone(), &state)
+                .map(|image| Capture::Memory(Box::new(image)))
+                .map_err(|error| Refusal::Applied(ConnectError::internal(error.to_string())));
+            let _ = reply.send(captured);
+        } else if self.pending_backup.as_ref().is_some_and(|waiting| !waiting.is_closed()) {
+            let _ = reply.send(Err(Refusal::Applied(ConnectError::resource_exhausted(
+                "a backup is waiting for this range's checkpoint",
+            ))));
+        } else {
+            self.pending_backup = Some(reply);
+            self.image()?;
         }
         Ok(())
     }
@@ -128,8 +150,10 @@ impl Applier {
                 || (!self.config.retention.is_empty()
                     && runs.engine.reader().watermark() > runs.engine.manifest().watermark)
         });
-        if self.applied <= self.imaged
-            || (!full && self.applied - self.imaged < self.config.snapshot_entries)
+        let backup = self.pending_backup.as_ref().is_some_and(|reply| !reply.is_closed());
+        if (!backup
+            && (self.applied <= self.imaged
+                || (!full && self.applied - self.imaged < self.config.snapshot_entries)))
             || self.imaging.swap(true, Ordering::AcqRel)
         {
             return Ok(());
@@ -137,6 +161,10 @@ impl Applier {
         self.imaged = self.applied;
         let state = self.state.blocking_read();
         if let Some(runs) = &mut self.runs {
+            if let Some(reply) = self.pending_backup.take().filter(|reply| !reply.is_closed()) {
+                let reader = runs.engine.reader();
+                self.writing_backup = Some((self.applied, reply, reader.pin(reader.applied())?));
+            }
             let checkpoint = postcard::to_stdvec(&(&self.meta, &*state))
                 .map_err(RuntimeError::RunCheckpointCodec)?;
             let frozen =
@@ -158,12 +186,22 @@ impl Applier {
         result: Result<basisdb_storage::WrittenFlush, basisdb_storage::Error>,
     ) -> Result<(), RuntimeError> {
         if meta.index != self.imaged {
+            if let Some((_, reply, _)) = self.writing_backup.take() {
+                let _ = reply.send(Err(Refusal::Superseded));
+            }
             self.imaging.store(false, Ordering::Release);
             return self.image();
         }
         let runs = self.runs.as_mut().ok_or(RuntimeError::MissingRunCheckpoint)?;
         let previous_watermark = runs.engine.manifest().watermark;
         runs::installed(self.executor.block_on(runs.engine.install_flush(result?)))?;
+        if let Some((index, reply, pin)) = self.writing_backup.take() {
+            debug_assert_eq!(index, meta.index);
+            if !reply.is_closed() {
+                let checkpoint = runs.engine.capture_checkpoint()?;
+                let _ = reply.send(Ok(Capture::Runs(Box::new(checkpoint), pin)));
+            }
+        }
         if !self.config.retention.is_empty() {
             if previous_watermark < runs.engine.manifest().watermark {
                 runs::installed(self.executor.block_on(runs.engine.reclaim_covered_runs()))?;

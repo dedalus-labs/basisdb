@@ -23,33 +23,22 @@ use crate::store::sync_dir;
 
 pub(super) const FLUSH_BYTES: u64 = 4 << 20;
 
-pub(super) struct RunStore {
-    pub(super) engine: Engine,
-    pub(super) shared: Path,
+pub(crate) struct RunStore {
+    pub(crate) engine: Engine,
+    pub(crate) shared: Path,
 }
 
 impl RunStore {
-    pub(super) async fn open(
+    pub(crate) async fn open(
         config: &NodeConfig,
         range: RangeId,
         member: MemberId,
     ) -> Result<Option<Self>, RuntimeError> {
         let Some(dir) = &config.run_store_dir else { return Ok(None) };
-        let dir = std::path::absolute(dir).map_err(SnapshotError::Io)?;
-        fs_err::create_dir_all(&dir).map_err(SnapshotError::Io)?;
-        let store = LocalFileSystem::new_with_prefix(&dir)
-            .map_err(RuntimeError::RunObjects)?
-            .with_fsync(true);
         let root = Path::from("ranges").join(range.to_string());
         let private = root.clone().join("replicas").join(member.node().0.to_string());
         let options = EngineOptions { cache_bytes: 8 << 20, ..EngineOptions::default() };
-        let store: Arc<dyn object_store::ObjectStore> = Arc::new(store);
-        let store = if let Some(key) = &config.encryption {
-            Arc::new(basisdb_storage::encryption::EncryptedStore::new(store, key.clone()))
-                as Arc<dyn object_store::ObjectStore>
-        } else {
-            store
-        };
+        let store = run_objects(dir, config.encryption.as_ref())?;
         let engine = Engine::open(store, private, options).await?;
         Ok(Some(Self { engine, shared: root.join("shared") }))
     }
@@ -104,7 +93,7 @@ impl RunStore {
         Ok(Some(state))
     }
 
-    fn checkpoint(&self) -> Result<Option<(SnapshotMeta, KvState)>, RuntimeError> {
+    pub(crate) fn checkpoint(&self) -> Result<Option<(SnapshotMeta, KvState)>, RuntimeError> {
         let payload = &self.engine.manifest().checkpoint;
         if payload.is_empty() {
             if self.engine.manifest().sequence == 0 {
@@ -133,6 +122,21 @@ impl RunStore {
         }
         Ok(state)
     }
+}
+
+pub(crate) fn run_objects(
+    dir: &std::path::Path,
+    key: Option<&basisdb_crypto::ClusterKey>,
+) -> Result<Arc<dyn object_store::ObjectStore>, RuntimeError> {
+    let dir = std::path::absolute(dir).map_err(SnapshotError::Io)?;
+    fs_err::create_dir_all(&dir).map_err(SnapshotError::Io)?;
+    let store =
+        LocalFileSystem::new_with_prefix(&dir).map_err(RuntimeError::RunObjects)?.with_fsync(true);
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(store);
+    Ok(match key {
+        Some(key) => Arc::new(basisdb_storage::encryption::EncryptedStore::new(store, key.clone())),
+        None => store,
+    })
 }
 
 pub(super) fn installed(result: Result<(), basisdb_storage::Error>) -> Result<(), RuntimeError> {

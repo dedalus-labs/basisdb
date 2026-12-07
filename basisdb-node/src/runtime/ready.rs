@@ -68,6 +68,7 @@ pub(crate) enum Applying {
     Fail(LogIndex),
     /// The image writer finished, so the applier may image the state again.
     Imaged,
+    Backup(Reply<crate::backup::Capture>),
     RunsCompacted(SnapshotMeta, Box<Result<basisdb_storage::Compacted, basisdb_storage::Error>>),
     RunWritten(SnapshotMeta, Box<Result<basisdb_storage::WrittenFlush, basisdb_storage::Error>>),
     Stop,
@@ -212,6 +213,13 @@ impl<I: Io> Ready<I> {
             Input::Install(received) => self.install(received),
             Input::SnapshotReport(to, outcome) => self.node.report_snapshot(to, outcome),
             Input::ReadIndex(reply) => self.waiting.reads.push(reply),
+            Input::Backup(reply) => {
+                if self.node.is_leader() {
+                    self.io.hand(Applying::Backup(reply));
+                } else {
+                    let _ = reply.send(Err(Refusal::NotLeader(self.node.leader())));
+                }
+            }
             Input::Configure(change, reply) => self.configure(&change, reply),
             Input::Transfer(target, reply) => self.transfer(target, reply),
             Input::CaughtUp(learner, reply) => {

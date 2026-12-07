@@ -9,6 +9,7 @@ data_dir = "./basisdb-data"
 # Set this on a fresh cluster to keep KV history in sorted runs.
 # All replicas must use the same dedicated filesystem directory.
 # run_store_dir = "./basisdb-runs"
+# backup_store = "s3://my-backup-bucket/my-cluster"
 
 # Optional retention for raw keys beginning with a prefix followed immediately
 # by an eight-byte big-endian Unix millisecond timestamp.

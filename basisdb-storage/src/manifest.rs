@@ -75,7 +75,7 @@ impl Manifest {
     }
 
     /// The digest of the body, then the body with a reserved zero byte.
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut body = vec![0];
         for number in [self.sequence, self.applied, self.watermark, self.runs.len() as u64] {
             put_varint(&mut body, number);
@@ -87,7 +87,8 @@ impl Manifest {
         out
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Manifest, Corruption> {
+    /// Decode and validate the format and checksum of a manifest.
+    pub fn decode(bytes: &[u8]) -> Result<Manifest, Corruption> {
         if bytes.len() < DIGEST {
             return Err(Corruption::Truncated { what: "manifest digest" });
         }

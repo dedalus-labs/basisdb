@@ -36,6 +36,28 @@ service AdminService {
   // Digest hashes the keys a read at a revision sees on this node, so
   // replicas can be compared without sending their data.
   rpc Digest(DigestRequest) returns (DigestResponse);
+
+  // Backup captures one range on its leader, or finalizes all captured ranges
+  // when range_id is zero. The node uses its configured backup repository.
+  rpc Backup(BackupRequest) returns (BackupResponse);
+}
+
+message BackupRequest {
+  string backup_id = 1;
+  uint64 range_id = 2;
+}
+
+message BackupResponse {
+  repeated BackupRange ranges = 1;
+}
+
+message BackupRange {
+  uint64 range_id = 1;
+  uint64 revision = 2;
+  uint64 snapshot_index = 3;
+  uint64 snapshot_term = 4;
+  uint64 watermark = 5;
+  string digest = 6;
 }
 
 enum MembershipChange {

@@ -80,6 +80,7 @@ impl LateCluster {
                 client_peers: BTreeMap::new(),
                 raft_key: key.clone(),
                 run_store_dir: None,
+                backup_store: None,
                 retention: Vec::new(),
                 storage: StorageOptions {
                     name: SharedString::literal("test"),

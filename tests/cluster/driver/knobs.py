@@ -59,12 +59,13 @@ def write(node: int, knobs: Knobs) -> None:
             '[[storage.prefix_retention]]\nprefix = "retention/"\n'
             'retention = "7d"\nperiod = "1s"\n'
         )
+    backup = 'backup_store = "s3://backups/cluster"\n' if os.environ.get("BASISDB_BACKUP") == "1" else ""
     lines = (
         f"snapshot_entries = {knobs.snapshot_entries}\n"
         f"snapshot_catch_up_entries = {knobs.snapshot_catch_up_entries}\n"
         f"retain_versions = {knobs.retain_versions}\n"
         f"max_store_bytes = {knobs.max_store_bytes}\n"
-        f"{retention}"
+        f"{backup}{retention}"
         f"[testing]\nwatch_buffer = {knobs.watch_buffer}\n"
     )
     if os.environ.get("BASISDB_ENCRYPTION") == "1":

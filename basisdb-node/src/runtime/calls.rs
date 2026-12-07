@@ -89,6 +89,11 @@ impl RaftRuntime {
         self.call(Input::ReadIndex, PROPOSAL_TIMEOUT, "read index timed out").await
     }
 
+    pub(crate) async fn backup_cut(&self) -> Result<crate::backup::Capture, ConnectError> {
+        self.read_index().await?;
+        self.call(Input::Backup, Duration::from_secs(120), "capturing backup timed out").await
+    }
+
     /// Propose one membership change and wait until it commits.
     pub(crate) async fn change_membership(
         &self,

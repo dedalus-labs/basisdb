@@ -137,6 +137,13 @@ pub(crate) struct KvState {
 }
 
 impl KvState {
+    /// Keep database state and the session allocator, but start a new cluster's identity.
+    pub(crate) fn reset_cluster_identity(&mut self) {
+        self.sessions.clear();
+        self.peers.clear();
+        self.clients.clear();
+        self.incarnations.clear();
+    }
     pub(crate) fn read_store(&self) -> ReadStore {
         self.runs.as_ref().map_or_else(
             || ReadStore::Memory(self.store.clone()),

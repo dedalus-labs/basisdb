@@ -53,6 +53,8 @@ pub struct NodeConfig {
     pub encryption: Option<basisdb_crypto::ClusterKey>,
     /// Dedicated filesystem directory shared by all replicas of this cluster.
     pub run_store_dir: Option<PathBuf>,
+    /// S3 repository dedicated to this cluster's backups.
+    pub backup_store: Option<String>,
     /// Expiration policies for time-ordered prefixes.
     pub retention: Vec<RetentionPolicy>,
     /// Raft state-machine configuration; the runtime sets `id` to the member it boots as.

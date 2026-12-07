@@ -52,6 +52,8 @@ const (
 	AdminServiceRejoinProcedure = "/basisdb.admin.v1.AdminService/Rejoin"
 	// AdminServiceDigestProcedure is the fully-qualified name of the AdminService's Digest RPC.
 	AdminServiceDigestProcedure = "/basisdb.admin.v1.AdminService/Digest"
+	// AdminServiceBackupProcedure is the fully-qualified name of the AdminService's Backup RPC.
+	AdminServiceBackupProcedure = "/basisdb.admin.v1.AdminService/Backup"
 )
 
 // AdminServiceClient is a client for the basisdb.admin.v1.AdminService service.
@@ -77,6 +79,9 @@ type AdminServiceClient interface {
 	// Digest hashes the keys a read at a revision sees on this node, so
 	// replicas can be compared without sending their data.
 	Digest(context.Context, *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error)
+	// Backup captures one range on its leader, or finalizes all captured ranges
+	// when range_id is zero. The node uses its configured backup repository.
+	Backup(context.Context, *connect.Request[v1.BackupRequest]) (*connect.Response[v1.BackupResponse], error)
 }
 
 // NewAdminServiceClient constructs a client for the basisdb.admin.v1.AdminService service. By
@@ -126,6 +131,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("Digest")),
 			connect.WithClientOptions(opts...),
 		),
+		backup: connect.NewClient[v1.BackupRequest, v1.BackupResponse](
+			httpClient,
+			baseURL+AdminServiceBackupProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("Backup")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -137,6 +148,7 @@ type adminServiceClient struct {
 	transferLeadership *connect.Client[v1.TransferLeadershipRequest, v1.TransferLeadershipResponse]
 	rejoin             *connect.Client[v1.RejoinRequest, v1.RejoinResponse]
 	digest             *connect.Client[v1.DigestRequest, v1.DigestResponse]
+	backup             *connect.Client[v1.BackupRequest, v1.BackupResponse]
 }
 
 // Membership calls basisdb.admin.v1.AdminService.Membership.
@@ -169,6 +181,11 @@ func (c *adminServiceClient) Digest(ctx context.Context, req *connect.Request[v1
 	return c.digest.CallUnary(ctx, req)
 }
 
+// Backup calls basisdb.admin.v1.AdminService.Backup.
+func (c *adminServiceClient) Backup(ctx context.Context, req *connect.Request[v1.BackupRequest]) (*connect.Response[v1.BackupResponse], error) {
+	return c.backup.CallUnary(ctx, req)
+}
+
 // AdminServiceHandler is an implementation of the basisdb.admin.v1.AdminService service.
 type AdminServiceHandler interface {
 	// Membership returns the configuration the node currently follows.
@@ -192,6 +209,9 @@ type AdminServiceHandler interface {
 	// Digest hashes the keys a read at a revision sees on this node, so
 	// replicas can be compared without sending their data.
 	Digest(context.Context, *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error)
+	// Backup captures one range on its leader, or finalizes all captured ranges
+	// when range_id is zero. The node uses its configured backup repository.
+	Backup(context.Context, *connect.Request[v1.BackupRequest]) (*connect.Response[v1.BackupResponse], error)
 }
 
 // NewAdminServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -237,6 +257,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("Digest")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceBackupHandler := connect.NewUnaryHandler(
+		AdminServiceBackupProcedure,
+		svc.Backup,
+		connect.WithSchema(adminServiceMethods.ByName("Backup")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/basisdb.admin.v1.AdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AdminServiceMembershipProcedure:
@@ -251,6 +277,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceRejoinHandler.ServeHTTP(w, r)
 		case AdminServiceDigestProcedure:
 			adminServiceDigestHandler.ServeHTTP(w, r)
+		case AdminServiceBackupProcedure:
+			adminServiceBackupHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -282,4 +310,8 @@ func (UnimplementedAdminServiceHandler) Rejoin(context.Context, *connect.Request
 
 func (UnimplementedAdminServiceHandler) Digest(context.Context, *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("basisdb.admin.v1.AdminService.Digest is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) Backup(context.Context, *connect.Request[v1.BackupRequest]) (*connect.Response[v1.BackupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("basisdb.admin.v1.AdminService.Backup is not implemented"))
 }

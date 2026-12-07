@@ -96,6 +96,19 @@ impl Snapshot for ReadPin<'_> {
 }
 
 impl ReadPin<'_> {
+    /// The same ordered live-record hash used for administrative comparisons.
+    pub(crate) async fn digest(&self) -> Result<String, ConnectError> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        self.visit(|record| {
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|error| ConnectError::internal(format!("encoding a version: {error}")))?;
+            hash.update(bytes);
+            Ok(())
+        })
+        .await?;
+        Ok(crate::auth::encode_hex(&hash.finalize()))
+    }
     /// Visit the visible records in key order using the MVCC export shape.
     pub(crate) async fn visit(
         &self,

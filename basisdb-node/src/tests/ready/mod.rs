@@ -130,6 +130,7 @@ impl Io for SimIo {
             ),
             Applying::Install(meta, _) => Effect::Installed(meta.index),
             Applying::Imaged
+            | Applying::Backup(..)
             | Applying::RunWritten(..)
             | Applying::RunsCompacted(..)
             | Applying::Stop => return,

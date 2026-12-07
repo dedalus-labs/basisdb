@@ -48,6 +48,25 @@ enum Command {
         #[arg(long, default_value = "basisdb.toml")]
         config: PathBuf,
     },
+    /// Back up every range of a running cluster to its configured object store.
+    Backup {
+        /// A unique backup ID. Retry with the same ID after an interruption.
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "basisdb.toml")]
+        config: PathBuf,
+        /// File containing the admin token. Defaults to `BASISDB_ADMIN_TOKEN`.
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
+    },
+    /// Prepare a stopped, fresh cluster from a completed backup.
+    Restore {
+        /// Backup ID in the configured object store.
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "basisdb.toml")]
+        config: PathBuf,
+    },
     /// Rebuild a cluster that lost its quorum from this stopped node's state.
     #[command(
         after_help = "Example:\n  bdb recover --force-new-cluster --config examples/three-node/node-1.toml"
@@ -125,7 +144,8 @@ async fn main() -> Result<()> {
     install_diagnostics()?;
 
     let cli = Cli::parse();
-    init_tracing(cli.verbose, !cli.no_color)?;
+    let json_output = matches!(&cli.command, Command::Backup { .. } | Command::Restore { .. });
+    init_tracing(cli.verbose, !cli.no_color, json_output)?;
     if cli.no_progress {
         tracing::debug!("progress disabled for this run");
     }
@@ -142,6 +162,35 @@ async fn main() -> Result<()> {
         Command::CheckConfig { config } => {
             config::load_node_config(&config).context("configuration check failed")?;
             tracing::info!(path = %config.display(), "configuration OK");
+        }
+        Command::Backup { id, config, admin_token_file } => {
+            let token = match admin_token_file {
+                Some(path) => Some(fs::read_to_string(path).into_diagnostic()?),
+                None => match std::env::var("BASISDB_ADMIN_TOKEN") {
+                    Ok(token) => Some(token),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(miette::miette!("BASISDB_ADMIN_TOKEN must be valid UTF-8"));
+                    }
+                },
+            };
+            let token = token
+                .as_deref()
+                .map(|token| basisdb_node::AdminToken::new(token.trim()))
+                .transpose()
+                .into_diagnostic()?;
+            let config = config::load_node_config(&config)?;
+            let result = basisdb_node::backup_cluster(&config, token.as_ref(), &id)
+                .await
+                .map_err(|error| miette::miette!("{error:#}"))?;
+            print_backup_result(&result);
+        }
+        Command::Restore { id, config } => {
+            let config = config::load_node_config(&config)?;
+            let result = basisdb_node::restore_cluster(&config, &id)
+                .await
+                .map_err(|error| miette::miette!("{error:#}"))?;
+            print_backup_result(&result);
         }
         Command::Recover { config, .. } => recover(&config).await?,
         Command::Init {
@@ -170,6 +219,11 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[allow(clippy::print_stdout)]
+fn print_backup_result(result: &str) {
+    println!("{result}");
 }
 
 async fn recover(path: &std::path::Path) -> Result<()> {
@@ -231,7 +285,7 @@ fn write_generated(generate: &Generate) -> Result<()> {
     .with_context(|| format!("writing into `{}`", dir.display()))
 }
 
-fn init_tracing(verbosity: u8, color_enabled: bool) -> Result<()> {
+fn init_tracing(verbosity: u8, color_enabled: bool, json_output: bool) -> Result<()> {
     let default_filter = if verbosity == 0 {
         "info"
     } else if verbosity == 1 {
@@ -249,6 +303,14 @@ fn init_tracing(verbosity: u8, color_enabled: bool) -> Result<()> {
     let fmt_layer = fmt::layer()
         .with_target(verbosity > 0)
         .with_ansi(color_enabled)
+        .with_writer(move || {
+            use fmt::writer::EitherWriter;
+            if json_output {
+                EitherWriter::A(std::io::stderr())
+            } else {
+                EitherWriter::B(std::io::stdout())
+            }
+        })
         .with_timer(fmt::time::UtcTime::rfc_3339());
 
     tracing_subscriber::registry().with(filter).with(fmt_layer).try_init().into_diagnostic()

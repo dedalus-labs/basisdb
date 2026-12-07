@@ -170,6 +170,8 @@ fn start(runtime: &RaftRuntime, parked: Parked) -> Result<Threads, RuntimeError>
         applied: node.last_applied(),
         meta: node.snapshot_meta_at(node.last_applied()),
         waiters: HashMap::new(),
+        pending_backup: None,
+        writing_backup: None,
     };
     let (records, writes) = mpsc::channel();
     let disk = Disk {
@@ -252,6 +254,7 @@ fn write_records(
 
 /// The nice value of the applier and image writer. Under load they run behind the Ready loop
 /// and the WAL writer, so a busy node still ticks and heartbeats inside an election timeout.
+#[cfg(target_os = "linux")]
 const BACKGROUND_NICE: i32 = 5;
 
 /// Lower the calling thread's priority. Linux keeps a nice value per thread, so `None` names
