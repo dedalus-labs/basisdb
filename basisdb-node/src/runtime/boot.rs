@@ -142,6 +142,7 @@ impl RaftRuntime {
             snapshot: Arc::new(snapshot),
             proposals,
             next_rx: AtomicU64::new(0),
+            topology_gate: tokio::sync::Semaphore::new(1),
         })
     }
 }

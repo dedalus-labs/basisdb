@@ -52,18 +52,24 @@ def draw(integer: Draw) -> Knobs:
 def write(node: int, knobs: Knobs) -> None:
     """Write the node's file whole, so a node never starts from half of it."""
     retention = ""
+    topology = os.environ.get("BASISDB_TOPOLOGY") == "1"
     if os.environ.get("BASISDB_RETENTION") == "1":
         retention = (
             'run_store_dir = "/runs"\n'
             '[[storage.prefix_retention]]\nprefix = "retention/"\n'
             'retention = "7d"\nperiod = "1s"\n'
         )
+    elif topology:
+        retention = 'run_store_dir = "/runs"\n'
+    range_settings = "[ranges]\nonline_merges = true\nsplit_bytes = 32768\n" if topology else ""
+    retain_versions = 1_000_000 if topology else knobs.retain_versions
     lines = (
         f"snapshot_entries = {knobs.snapshot_entries}\n"
         f"snapshot_catch_up_entries = {knobs.snapshot_catch_up_entries}\n"
-        f"retain_versions = {knobs.retain_versions}\n"
+        f"retain_versions = {retain_versions}\n"
         f"max_store_bytes = {knobs.max_store_bytes}\n"
         f"{retention}"
+        f"{range_settings}"
         f"[testing]\nwatch_buffer = {knobs.watch_buffer}\n"
     )
     if os.environ.get("BASISDB_TLS") == "1":

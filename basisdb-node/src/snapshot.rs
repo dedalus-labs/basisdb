@@ -33,6 +33,7 @@ const INCOMING_FILE: &str = "incoming";
 const VERSION_TAG: u8 = 1;
 const RUNS_TAG: u8 = 2;
 const FENCE_TAG: u8 = 3;
+const TOPOLOGY_TAG: u8 = 4;
 const END_TAG: u8 = 0;
 const META_LEN_BYTES: usize = 4;
 
@@ -120,6 +121,10 @@ fn write_versions(
     if let Some(fence) = state.write_fence {
         writer.write_all(&[FENCE_TAG])?;
         writer.write_all(&postcard::to_stdvec(&fence).map_err(SnapshotError::Encode)?)?;
+    }
+    if state.topology != crate::topology::Topology::default() {
+        writer.write_all(&[TOPOLOGY_TAG])?;
+        writer.write_all(&postcard::to_stdvec(&state.topology).map_err(SnapshotError::Encode)?)?;
     }
     writer.write_all(&[END_TAG])?;
     Ok(())
@@ -251,6 +256,11 @@ pub(crate) fn read_file(path: &Path) -> Result<(SnapshotMeta, KvState), Snapshot
             Some((&FENCE_TAG, tail)) => {
                 let (fence, tail) = postcard::take_from_bytes(tail).map_err(decode)?;
                 state.write_fence = Some(fence);
+                rest = tail;
+            }
+            Some((&TOPOLOGY_TAG, tail)) => {
+                let (topology, tail) = postcard::take_from_bytes(tail).map_err(decode)?;
+                state.topology = topology;
                 rest = tail;
             }
             Some((&VERSION_TAG, tail)) => {

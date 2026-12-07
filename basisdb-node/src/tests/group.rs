@@ -16,7 +16,7 @@ use crate::command::{KvApplyResult, KvCommand};
 use crate::runtime::RaftRuntime;
 
 /// How often a call follows leadership before the test gives up.
-const MOVES: usize = 20;
+pub(super) const MOVES: usize = 20;
 
 /// Some nodes of one Raft group. Each call goes to whichever of them leads,
 /// and again to each new leader while the reply says leadership moved, as a
@@ -65,7 +65,7 @@ impl Group {
 
 /// The refused node no longer leads, or leadership changed before the call
 /// committed, so the call may still land on the new leader.
-fn moved(error: &ConnectError) -> bool {
+pub(super) fn moved(error: &ConnectError) -> bool {
     error.code == ErrorCode::Unavailable
         || error.message.as_deref().is_some_and(|message| message.starts_with("not leader"))
 }

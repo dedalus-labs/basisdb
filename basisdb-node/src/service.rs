@@ -119,6 +119,15 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
                 }
             },
             async {
+                if let Some(split_bytes) = config.merge_split_bytes {
+                    tokio::select! {
+                        () = crate::merge::run(&ranges, split_bytes) => {}
+                        () = drained(stopping.clone()) => {}
+                    }
+                }
+                Ok(())
+            },
+            async {
                 axum::serve(client_listener, client_app)
                     .with_graceful_shutdown(drained(stopping.clone()))
                     .await
@@ -208,9 +217,10 @@ impl KvService for KvApi {
         let limit = crate::browse::page_limit(request.limit)?;
         crate::browse::validate_namespace_cursor(request.start_after)?;
         let mut pages = Vec::new();
-        for range in self.ranges.iter() {
+        for range in self.ranges.live() {
             range.runtime.read_index().await?;
             let state = range.state.read().await;
+            self.ranges.check_committed_route(&range, &state)?;
             let store = state.read_store();
             let pin = store.pin(store.applied()).map_err(storage_error)?;
             drop(state);
@@ -228,9 +238,10 @@ impl KvService for KvApi {
         crate::browse::validate_list(request.namespace, request.prefix, request.start_after)?;
         let range =
             self.ranges.for_span(&crate::browse::list_range(request.namespace, request.prefix))?;
-        self.ranges.check_route(range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
         range.runtime.read_index().await?;
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
         let store = state.read_store();
         let pin = store.pin(store.applied()).map_err(storage_error)?;
         drop(state);
@@ -252,8 +263,14 @@ impl KvService for KvApi {
         request: ServiceRequest<'_, RegisterSessionRequest>,
     ) -> ServiceResult<RegisterSessionResponse> {
         let range = self.ranges.for_key(request.key)?;
-        self.ranges.check_route(range, RouteHint::parse(ctx.headers())?)?;
-        match range.runtime.propose(KvCommand::RegisterSession).await? {
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
+        let command = if range.runtime.config().merge_split_bytes.is_some() {
+            KvCommand::RegisterRangedSession { range: range.id, key: request.key.to_vec() }
+        } else {
+            KvCommand::RegisterSession
+        };
+        match range.runtime.propose(command).await? {
             KvApplyResult::RegisterSession(response) => Response::ok(response),
             _ => Err(ConnectError::internal("Raft session command mismatch")),
         }
@@ -305,8 +322,9 @@ impl KvService for KvApi {
         let name = KvName::new(request.namespace, request.key)?;
         let store_key = name.store_key();
         let range = self.ranges.for_key(&store_key)?;
-        self.ranges.check_route(range, RouteHint::parse(ctx.headers())?)?;
-        admit_puts(range, store_key.len() + request.body.len()).await?;
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
+        admit_puts(&range, store_key.len() + request.body.len()).await?;
 
         let command = KvCommand::Put {
             client_id: request.client_id,
@@ -333,7 +351,8 @@ impl KvService for KvApi {
         let range =
             self.ranges.for_key(&KvName::new(request.namespace, request.key)?.store_key())?;
 
-        self.ranges.check_route(range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
         let command = KvCommand::Delete {
             client_id: request.client_id,
             sequence: request.sequence,
@@ -412,8 +431,26 @@ impl KvApi {
     /// Every range this node hosts, in key order.
     pub(crate) async fn range_statuses(&self) -> Result<Vec<RangeStatus>, ConnectError> {
         let mut statuses = Vec::new();
-        for range in self.ranges.iter() {
-            statuses.push(range_status(range, self.ranges.generation(range)).await?);
+        let descriptors = self.ranges.descriptors();
+        if descriptors.is_empty() {
+            for range in self.ranges.live() {
+                statuses.push(range_status(&range, None).await?);
+            }
+            return Ok(statuses);
+        }
+        for descriptor in descriptors {
+            if let Some(range) = self.ranges.get(descriptor.id) {
+                statuses.push(range_status(&range, Some(&descriptor)).await?);
+            } else {
+                statuses.push(RangeStatus {
+                    range_id: descriptor.id.0,
+                    generation: descriptor.generation,
+                    start_key: descriptor.span.start,
+                    end_key: descriptor.span.end.unwrap_or_default(),
+                    mode: "unavailable".into(),
+                    ..Default::default()
+                });
+            }
         }
         Ok(statuses)
     }
@@ -421,9 +458,10 @@ impl KvApi {
     /// The newest record of `name`, read linearizably.
     async fn read(&self, name: &KvName, hint: Option<RouteHint>) -> Result<KvRecord, ConnectError> {
         let range = self.ranges.for_key(&name.store_key())?;
-        self.ranges.check_route(range, hint)?;
+        self.ranges.check_route(&range, hint)?;
         range.runtime.read_index().await?;
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
         let store = state.read_store();
         let pin = store.pin(store.applied()).map_err(storage_error)?;
         drop(state);
@@ -436,17 +474,21 @@ impl KvApi {
     }
 }
 
-async fn range_status(range: &Range, generation: u64) -> Result<RangeStatus, ConnectError> {
+async fn range_status(
+    range: &Range,
+    descriptor: Option<&crate::directory::Descriptor>,
+) -> Result<RangeStatus, ConnectError> {
     let mode = range.runtime.mode();
     let leader_slot = range.runtime.progress().leader_slot.unwrap_or(0);
     let state = range.state.read().await;
     let store = state.read_store();
     let pin = store.pin(store.applied()).map_err(storage_error)?;
+    let span = descriptor.map_or(&range.span, |d| &d.span);
     let mut status = RangeStatus {
         range_id: range.id.0,
-        generation,
-        start_key: range.span.start.clone(),
-        end_key: range.span.end.clone().unwrap_or_default(),
+        generation: descriptor.map_or(0, |d| d.generation),
+        start_key: span.start.clone(),
+        end_key: span.end.clone().unwrap_or_default(),
         mode,
         leader_slot,
         store_bytes: store.bytes(),

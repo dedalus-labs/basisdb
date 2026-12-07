@@ -80,7 +80,10 @@ impl Run {
         let footer = fetch(&*self.store, path, footer_at..self.file.bytes).await?;
         let layout = Layout::decode(&footer).map_err(|reason| Error::corrupt(path, reason))?;
         let meta = fetch(&*self.store, path, layout.meta_offset..footer_at).await?;
-        layout.decode_parts(&meta).map_err(|reason| Error::corrupt(path, reason))
+        let mut parts =
+            layout.decode_parts(&meta).map_err(|reason| Error::corrupt(path, reason))?;
+        parts.fragments.restrict_to(&self.file.keys);
+        Ok(parts)
     }
 
     pub(crate) fn location(&self) -> &Path {
@@ -162,9 +165,17 @@ impl Run {
         Ok(out)
     }
 
-    /// Every block in order, read in large chunks past the cache.
+    /// Every block in order, keeping only entries covered by this reference.
     pub(crate) fn sequential(self: &Arc<Self>) -> Sequential {
-        Sequential { run: self.clone(), next: 0, pending: VecDeque::new(), digest: Sha256::new() }
+        let (start, end) = self.file.keys.to_stored();
+        Sequential {
+            run: self.clone(),
+            next: 0,
+            pending: VecDeque::new(),
+            digest: Sha256::new(),
+            start,
+            end,
+        }
     }
 }
 
@@ -189,6 +200,8 @@ pub(crate) struct Sequential {
     next: usize,
     pending: VecDeque<Block>,
     digest: Sha256,
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
 }
 
 impl Sequential {
@@ -213,7 +226,13 @@ impl Sequential {
             let raw = chunk.get(at..at.saturating_add(len)).ok_or_else(|| {
                 Error::corrupt(&run.path, Corruption::Truncated { what: "data block" })
             })?;
-            let block = Block::decode(raw).map_err(|reason| Error::corrupt(&run.path, reason))?;
+            let mut block =
+                Block::decode(raw).map_err(|reason| Error::corrupt(&run.path, reason))?;
+            if let Some(end) = &self.end {
+                block.entries.truncate(block.entries.partition_point(|(stored, _)| stored < end));
+            }
+            let start = block.entries.partition_point(|(stored, _)| stored < &self.start);
+            drop(block.entries.drain(..start));
             self.pending.push_back(block);
         }
         self.next = blocks.end;

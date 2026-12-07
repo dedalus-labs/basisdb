@@ -41,6 +41,26 @@ fn invariant_log_overwrite_cannot_complete_a_different_proposal() {
     assert!(matches!(answer(1, 2, applied), Err(Refusal::Superseded)));
 }
 
+#[test]
+fn topology_configuration_keeps_sorted_runs_out_of_range_zero() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut config = test_config(root.path());
+    config.durability = Durability::Stable;
+    config.merge_split_bytes = Some(4096);
+    assert!(matches!(config.for_range(RangeId(1)).validate(), Err(ConfigError::InvalidMergeStore)));
+
+    config.run_store_dir = Some(root.path().join("runs"));
+    let data = config.for_range(RangeId(1));
+    data.validate()?;
+    assert_eq!(data.merge_split_bytes, Some(4096));
+
+    let meta = config.for_range(crate::range::META_RANGE);
+    meta.validate()?;
+    assert!(meta.merge_split_bytes.is_none());
+    assert!(meta.run_store_dir.is_none());
+    Ok(())
+}
+
 /// The invariant: a runtime has one identity and one Ready loop. The witness is a config whose
 /// peers miss this node's own Raft address, one that names an address twice, and a second start
 /// of a running runtime, each refused at once.
@@ -277,6 +297,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         durability: Durability::Stable,
         join: false,
         split_keys: Vec::new(),
+        merge_split_bytes: None,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,

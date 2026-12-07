@@ -244,6 +244,7 @@ fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<N
         durability: Durability::Stable,
         join: false,
         split_keys: Vec::new(),
+        merge_split_bytes: None,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,

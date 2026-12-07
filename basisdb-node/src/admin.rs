@@ -142,7 +142,9 @@ impl AdminService for KvApi {
             if request.range_id != 0 {
                 return Err(ConnectError::invalid_argument("metadata rejoin must name range zero"));
             }
-            self.ranges.meta().ok_or_else(|| ConnectError::not_found("metadata range is absent"))?
+            self.ranges
+                .get(crate::range::META_RANGE)
+                .ok_or_else(|| ConnectError::not_found("metadata range is absent"))?
         } else {
             self.ranges.select(request.range_id)?
         };
@@ -196,7 +198,7 @@ impl AdminService for KvApi {
             ));
         }
         let range = self.ranges.select(request.range_id)?;
-        if self.ranges.generation(range) != request.generation {
+        if self.ranges.generation(&range) != request.generation {
             return Err(ConnectError::aborted("the data range generation changed"));
         }
         match range
@@ -216,7 +218,8 @@ impl AdminService for KvApi {
         _ctx: RequestContext,
         request: ServiceRequest<'_, DigestRequest>,
     ) -> ServiceResult<DigestResponse> {
-        let state = self.ranges.select(request.range_id)?.state.read().await;
+        let range = self.ranges.select(request.range_id)?;
+        let state = range.state.read().await;
         let at = state.readable(request.revision)?;
         let store = state.read_store();
         let pin = store.pin(at).map_err(storage_error)?;

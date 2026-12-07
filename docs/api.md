@@ -134,9 +134,26 @@ its span, leader and size.
 The metadata Raft group is range 0. It stores the user range descriptors under
 `meta/`, ordered by exclusive end key. The last descriptor has no upper bound.
 The first leader seeds the directory from the configured split keys, and nodes
-load their routing cache from committed descriptors. The current implementation
-requires descriptor bounds to match the data ranges opened from configuration.
-Wait for `/readyz` before routing requests to a newly opened node.
+load their routing cache from committed descriptors. Wait for `/readyz` before
+routing requests to a newly opened node.
+
+To enable online topology changes on a cluster with stable disks and a shared
+`storage.run_store_dir`, deploy the same binaries and configuration to each
+replica before setting the range options.
+
+```toml
+[ranges]
+online_merges = true
+split_bytes = 536870912
+```
+
+A range splits after exceeding the configured size in live keys and values.
+Two adjacent ranges with the same membership and watermark may merge when
+their combined live size is less than half the threshold. A merge retains the
+left range. The directory publishes the widened span in a single metadata
+transaction. During handoff a current read or mutation can receive a
+retryable refusal. Refresh the route before retrying and preserve the session
+and sequence of a mutation whose outcome is unknown.
 
 `Status` includes the cached `generation` for each data range. A client can
 send `basisdb-range: <range-id>/<generation>` on a keyed request. If the route

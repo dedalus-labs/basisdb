@@ -14,11 +14,13 @@ mod calls;
 mod identity;
 mod inputs;
 mod io;
+mod merge;
 mod ready;
 mod retention;
-mod runs;
+pub(crate) mod runs;
 mod snapshot;
 pub(crate) mod snapshot_gc;
+pub(crate) mod split;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -68,6 +70,8 @@ pub(crate) enum RuntimeError {
     RunObjects(#[source] object_store::Error),
     #[error("encoding or decoding the run checkpoint state failed")]
     RunCheckpointCodec(#[source] postcard::Error),
+    #[error("cannot decode a committed Raft command")]
+    CommittedCommand(#[source] postcard::Error),
     #[error("the durable run checkpoint does not cover the expected Raft position")]
     MissingRunCheckpoint,
     #[error("the store cannot pin its watermark for a snapshot")]
@@ -120,6 +124,7 @@ pub(crate) struct RaftRuntime {
     proposals: Histogram,
     /// Names each snapshot receive's own file.
     next_rx: AtomicU64,
+    topology_gate: tokio::sync::Semaphore,
 }
 
 impl RaftRuntime {

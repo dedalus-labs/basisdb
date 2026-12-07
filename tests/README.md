@@ -47,6 +47,22 @@ Both scripts remove their containers and volumes on exit. Run one instance
 per Docker engine because the cluster uses a fixed subnet and fixed container
 names.
 
+Run the Jepsen history alongside a delete-heavy topology workload with a
+32 KiB split threshold and a shared run store.
+
+```sh
+BASISDB_TOPOLOGY=1 tests/cluster/jepsen.sh 60
+```
+
+The driver requires a split followed by a merge and checks that acknowledged
+values survive the handoff. Its keys are separate from the keys in Jepsen's
+history. The Rust cluster tests also remove the right leader after a committed
+fence and exercise a split child followed by a merge.
+
+In the hosted fault-injection harness, use the `topology` template with
+`docker-compose.topology.yaml` alongside the base Compose file. It draws
+the topology storage limits before running the same split and merge driver.
+
 Each node also serves `basisdb.admin.v1.AdminService` on its client port, and
 the leader answers every change once it commits:
 

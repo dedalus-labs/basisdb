@@ -61,6 +61,8 @@ pub struct NodeConfig {
     pub join: bool,
     /// Keys where one range ends and the next begins; none serves one range.
     pub split_keys: Vec<Vec<u8>>,
+    /// When set, enable automatic merge candidates below half this byte limit.
+    pub merge_split_bytes: Option<u64>,
     /// Applied entries past the last snapshot that trigger the next one.
     pub snapshot_entries: u64,
     /// Log entries kept behind each snapshot, so a follower that lags by fewer catches up from
@@ -122,6 +124,10 @@ pub(crate) enum ConfigError {
     InvalidRetention,
     #[error("retention policy prefixes must not overlap")]
     OverlappingRetention,
+    #[error(
+        "online range changes require a positive split threshold, a shared run store, and stable disks"
+    )]
+    InvalidMergeStore,
 }
 
 impl NodeConfig {
@@ -129,6 +135,13 @@ impl NodeConfig {
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         if self.snapshot_entries == 0 {
             return Err(ConfigError::ZeroSnapshotEntries);
+        }
+        if self.merge_split_bytes.is_some_and(|bytes| {
+            bytes == 0
+                || self.run_store_dir.is_none()
+                || !matches!(self.durability, Durability::Stable)
+        }) {
+            return Err(ConfigError::InvalidMergeStore);
         }
         if !self.retention.is_empty() && self.run_store_dir.is_none() {
             return Err(ConfigError::RetentionRequiresRuns);
@@ -177,6 +190,7 @@ impl NodeConfig {
         if range == crate::range::META_RANGE {
             config.retention.clear();
             config.run_store_dir = None;
+            config.merge_split_bytes = None;
         }
         config
     }

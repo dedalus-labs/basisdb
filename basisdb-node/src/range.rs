@@ -10,6 +10,7 @@
 //! node's identity and peer transport. A call is served by the one range
 //! holding all of its keys.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Bound;
 use std::path::Path;
@@ -41,6 +42,7 @@ const CROSS_RANGE_TYPE: &str = "basisdb.kv.v1.CrossRange";
 pub(crate) struct RangeId(pub(crate) u64);
 
 pub(crate) const META_RANGE: RangeId = RangeId(0);
+pub(crate) const CHILD_DESCRIPTOR: &str = "child-descriptor";
 
 impl fmt::Display for RangeId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,7 +59,7 @@ pub(crate) struct Span {
 
 impl Span {
     /// Whether every key of `range` is in this span.
-    fn covers(&self, range: &KeyRange) -> bool {
+    pub(crate) fn covers(&self, range: &KeyRange) -> bool {
         let starts_inside = match &range.0 {
             Bound::Included(start) | Bound::Excluded(start) => start >= &self.start,
             Bound::Unbounded => self.start.is_empty(),
@@ -99,13 +101,15 @@ pub(crate) struct Range {
 
 /// Every range this node hosts, in key order, covering the whole keyspace.
 pub(crate) struct Ranges {
-    /// In key order, the first starting at the empty key.
-    hosted: Vec<Range>,
+    hosted: SyncRwLock<BTreeMap<RangeId, Arc<Range>>>,
+    first: Arc<Range>,
     bootstrap: Directory,
     directory: SyncRwLock<Option<Directory>>,
-    meta: Option<Range>,
+    meta: Option<Arc<Range>>,
     transport: Arc<PeerTransport>,
     metrics: Arc<Metrics>,
+    config: NodeConfig,
+    boot: crate::incarnation::Boot,
 }
 
 impl Ranges {
@@ -117,7 +121,8 @@ impl Ranges {
     }
 
     async fn open_ranges(config: &NodeConfig, with_meta: bool) -> Result<Self, RangeError> {
-        let spans = spans(&config.split_keys)?;
+        let mut spans = spans(&config.split_keys)?;
+        let last_static_id = spans.last().map_or(META_RANGE, |(id, _)| *id);
         let bootstrap = Directory::new(spans.iter().map(|(id, span)| Descriptor {
             id: *id,
             generation: 1,
@@ -127,6 +132,11 @@ impl Ranges {
         if data_dir.join(RAFT_DIR).exists() {
             return Err(RangeError::LegacyLayout { data_dir: data_dir.to_path_buf() });
         }
+        if with_meta {
+            let children = child_descriptors(config)?;
+            spans.extend(children.into_iter().map(|d| (d.id, d.span)));
+            spans.sort_by_key(|(id, _)| *id);
+        }
         let transport = Arc::new(PeerTransport::new(
             config.raft_key.clone(),
             config.raft_addr,
@@ -134,9 +144,16 @@ impl Ranges {
             config.tls.as_ref().map(|tls| tls.node_client.clone()),
         ));
         let metrics = Arc::new(Metrics::new());
+        let range_config = |id| {
+            let mut range = config.for_range(id);
+            if id > last_static_id {
+                range.join = true;
+            }
+            range
+        };
         let mut states = spans
             .iter()
-            .map(|(id, _)| RaftRuntime::stored_state(&config.for_range(*id)))
+            .map(|(id, _)| RaftRuntime::stored_state(&range_config(*id)))
             .collect::<Result<Vec<_>, _>>()?;
         let meta_config = with_meta.then(|| config.for_range(META_RANGE));
         // A disk predating the metadata group vouched for just its data ranges.
@@ -147,13 +164,14 @@ impl Ranges {
         }
         let boot =
             config.durability.boot(config.slot, &states).await.map_err(RuntimeError::from)?;
-        let mut ranges = Vec::with_capacity(spans.len());
+        let mut hosted = BTreeMap::new();
         for (id, span) in spans {
-            let range_config = config.for_range(id);
-            ranges.push(open_range(range_config, id, span, &transport, &metrics, boot).await?);
+            let range = open_range(range_config(id), id, span, &transport, &metrics, boot).await?;
+            hosted.insert(id, Arc::new(range));
         }
+        let first = hosted[&RangeId(1)].clone();
         let meta = match meta_config {
-            Some(config) => Some(
+            Some(config) => Some(Arc::new(
                 open_range(
                     config,
                     META_RANGE,
@@ -163,15 +181,73 @@ impl Ranges {
                     boot,
                 )
                 .await?,
-            ),
+            )),
             None => None,
         };
         let directory = SyncRwLock::new(meta.is_none().then(|| bootstrap.clone()));
-        Ok(Self { hosted: ranges, bootstrap, directory, meta, transport, metrics })
+        Ok(Self {
+            hosted: SyncRwLock::new(hosted),
+            first,
+            bootstrap,
+            directory,
+            meta,
+            transport,
+            metrics,
+            config: config.clone(),
+            boot,
+        })
+    }
+
+    /// Open newly materialized local children after the parent has applied
+    /// its split. The same child markers are included in boot discovery.
+    pub(crate) async fn start_children(&self) -> Result<(), RangeError> {
+        let mut children = child_descriptors(&self.config)?
+            .into_iter()
+            .map(|descriptor| (descriptor.id, (descriptor, false)))
+            .collect::<BTreeMap<_, _>>();
+        for descriptor in self.descriptors() {
+            if self.get(descriptor.id).is_none() {
+                children.entry(descriptor.id).or_insert((descriptor, true));
+            }
+        }
+        for (_, (descriptor, uninitialized)) in children {
+            if self.get(descriptor.id).is_some() {
+                continue;
+            }
+            let mut config = self.config.for_range(descriptor.id);
+            if uninitialized {
+                crate::runtime::split::save_descriptor_marker(
+                    Path::new(config.storage.data_dir.as_str()),
+                    &descriptor,
+                )?;
+            }
+            config.join = true;
+            let range = Arc::new(
+                open_range(
+                    config,
+                    descriptor.id,
+                    descriptor.span,
+                    &self.transport,
+                    &self.metrics,
+                    self.boot,
+                )
+                .await?,
+            );
+            self.hosted
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(descriptor.id, range.clone());
+            tokio::spawn(async move {
+                if let Err(error) = range.runtime.clone().run().await {
+                    tracing::error!(%error, range = %range.id, "child range runtime failed");
+                }
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn meta(&self) -> Option<&Range> {
-        self.meta.as_ref()
+        self.meta.as_deref()
     }
 
     pub(crate) fn bootstrap(&self) -> &Directory {
@@ -179,15 +255,6 @@ impl Ranges {
     }
 
     pub(crate) fn install_directory(&self, directory: Directory) -> Result<(), ConnectError> {
-        if !directory
-            .descriptors()
-            .map(|d| (d.id, &d.span))
-            .eq(self.hosted.iter().map(|range| (range.id, &range.span)))
-        {
-            return Err(ConnectError::failed_precondition(
-                "local data ranges differ from the committed range directory",
-            ));
-        }
         *self
             .directory
             .write()
@@ -195,14 +262,14 @@ impl Ranges {
         Ok(())
     }
 
-    pub(crate) fn all(&self) -> impl Iterator<Item = &Range> {
-        self.iter().chain(self.meta.iter())
+    pub(crate) fn all(&self) -> impl Iterator<Item = Arc<Range>> + use<> {
+        self.iter().chain(self.meta.clone())
     }
 
     /// Persist every range's Raft state and vouch for all of it at once in the
     /// incarnation counter, so the next boot resumes every range or none.
     pub(crate) async fn shutdown(&self, config: &NodeConfig) -> Result<(), RuntimeError> {
-        let mut states = Vec::with_capacity(self.hosted.len());
+        let mut states = Vec::new();
         for range in self.all() {
             states.push(range.runtime.flush().await?);
         }
@@ -220,29 +287,45 @@ impl Ranges {
         &self.transport
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Range> {
-        self.hosted.iter()
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Arc<Range>> + use<> {
+        let ranges = self.hosted.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ranges.values().cloned().collect::<Vec<_>>().into_iter()
+    }
+
+    pub(crate) fn live(&self) -> impl Iterator<Item = Arc<Range>> + use<> {
+        let directory = self.directory.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*directory {
+            Some(directory) => directory
+                .descriptors()
+                .filter_map(|descriptor| self.get(descriptor.id))
+                .collect::<Vec<_>>(),
+            None => self.iter().collect(),
+        }
+        .into_iter()
     }
 
     /// The range holding the empty key, which serves calls that name no key.
     pub(crate) fn first(&self) -> &Range {
-        &self.hosted[0]
+        &self.first
     }
 
-    pub(crate) fn get(&self, id: RangeId) -> Option<&Range> {
-        self.all().find(|range| range.id == id)
+    pub(crate) fn get(&self, id: RangeId) -> Option<Arc<Range>> {
+        if id == META_RANGE {
+            return self.meta.clone();
+        }
+        self.hosted.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id).cloned()
     }
 
     /// The range a call names by id, where 0, protobuf's default, is the first.
-    pub(crate) fn select(&self, id: u64) -> Result<&Range, ConnectError> {
+    pub(crate) fn select(&self, id: u64) -> Result<Arc<Range>, ConnectError> {
         if id == 0 {
-            return Ok(self.first());
+            return Ok(self.first.clone());
         }
         self.get(RangeId(id))
             .ok_or_else(|| ConnectError::not_found(format!("this node hosts no range {id}")))
     }
 
-    pub(crate) fn for_key(&self, key: &[u8]) -> Result<&Range, ConnectError> {
+    pub(crate) fn for_key(&self, key: &[u8]) -> Result<Arc<Range>, ConnectError> {
         let id = self.with_descriptor(key, |descriptor| Ok(descriptor.id))?;
         self.get(id)
             .ok_or_else(|| ConnectError::unavailable("this node does not host the owning range"))
@@ -277,41 +360,112 @@ impl Ranges {
         }
     }
 
+    /// A directory follower can learn a publication before its local data
+    /// follower applies the handoff. The directory alone cannot grant reads.
+    pub(crate) fn check_committed_route(
+        &self,
+        range: &Range,
+        state: &KvState,
+    ) -> Result<(), ConnectError> {
+        self.with_descriptor(&range.span.start, |current| {
+            let owns = state.topology.owner.as_ref().map_or_else(
+                || current.id == range.id && current.span == range.span,
+                |owner| owner == current,
+            );
+            if owns && state.topology.retired.is_none() {
+                Ok(())
+            } else {
+                Err(ConnectError::unavailable("range ownership is changing"))
+            }
+        })
+    }
+
     pub(crate) fn generation(&self, range: &Range) -> u64 {
-        self.with_descriptor(&range.span.start, |d| Ok(d.generation)).unwrap_or(0)
+        self.with_descriptor(&range.span.start, |d| {
+            Ok(if d.id == range.id { d.generation } else { 0 })
+        })
+        .unwrap_or(0)
+    }
+
+    pub(crate) fn descriptors(&self) -> Vec<Descriptor> {
+        self.directory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(Vec::new, |dir| dir.descriptors().cloned().collect())
+    }
+
+    pub(crate) fn descriptor(&self, range: &Range) -> Option<Descriptor> {
+        self.with_descriptor(&range.span.start, |d| Ok(d.clone())).ok().filter(|d| d.id == range.id)
     }
 
     /// The one range holding every key of `range`, or a typed refusal naming the ranges it spans.
-    pub(crate) fn for_span(&self, range: &KeyRange) -> Result<&Range, ConnectError> {
+    pub(crate) fn for_span(&self, range: &KeyRange) -> Result<Arc<Range>, ConnectError> {
         let start: &[u8] = match &range.0 {
             Bound::Included(key) | Bound::Excluded(key) => key,
             Bound::Unbounded => &[],
         };
         let holder = self.for_key(start)?;
-        if holder.span.covers(range) {
+        if self.with_descriptor(start, |descriptor| Ok(descriptor.span.covers(range)))? {
             return Ok(holder);
         }
-        let spanned = self.hosted.iter().filter(|candidate| overlaps(&candidate.span, range));
-        Err(cross_range(spanned.map(|candidate| candidate.id)))
+        let directory = self
+            .directory
+            .read()
+            .map_err(|_| ConnectError::internal("range directory lock failed"))?;
+        let directory = directory
+            .as_ref()
+            .ok_or_else(|| ConnectError::unavailable("range directory is not ready"))?;
+        Err(cross_range(directory.descriptors().filter(|d| overlaps(&d.span, range)).map(|d| d.id)))
     }
 
     /// The one range holding every key in `keys`; the first range when there are none.
     pub(crate) fn for_keys<'a>(
         &self,
         keys: impl IntoIterator<Item = &'a KeyRange>,
-    ) -> Result<&Range, ConnectError> {
-        let mut held: Option<&Range> = None;
+    ) -> Result<Arc<Range>, ConnectError> {
+        let mut held: Option<Arc<Range>> = None;
         for keys in keys {
             let range = self.for_span(keys)?;
-            match held {
+            match &held {
                 Some(holder) if holder.id != range.id => {
                     return Err(cross_range([holder.id, range.id].into_iter()));
                 }
                 _ => held = Some(range),
             }
         }
-        Ok(held.unwrap_or_else(|| self.first()))
+        Ok(held.unwrap_or_else(|| self.first.clone()))
     }
+}
+
+fn child_descriptors(config: &NodeConfig) -> Result<Vec<Descriptor>, RangeError> {
+    let home = Path::new(config.storage.data_dir.as_str()).join(RANGES_DIR);
+    let entries = match fs_err::read_dir(home) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(RuntimeError::Snapshot(crate::snapshot::SnapshotError::Io(error)).into());
+        }
+    };
+    let mut descriptors = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(crate::snapshot::SnapshotError::Io)
+            .map_err(RuntimeError::from)?
+            .path()
+            .join(CHILD_DESCRIPTOR);
+        let bytes = match fs_err::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(
+                    RuntimeError::Snapshot(crate::snapshot::SnapshotError::Io(error)).into()
+                );
+            }
+        };
+        descriptors.push(postcard::from_bytes(&bytes).map_err(RuntimeError::RunCheckpointCodec)?);
+    }
+    Ok(descriptors)
 }
 
 async fn open_range(

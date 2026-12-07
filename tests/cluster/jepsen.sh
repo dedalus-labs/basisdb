@@ -12,6 +12,8 @@
 #
 #   $1         Seconds of workload, default 60.
 #   BASISDB_TLS   Set to 1 to exercise mutual TLS on both node ports.
+#   BASISDB_TOPOLOGY   Set to 1 to run a delete-heavy split and merge workload
+#                      alongside Jepsen and require both topology changes.
 #   WORKLOAD   register (default) or append, as singleton_driver_jepsen takes.
 set -euo pipefail
 
@@ -26,6 +28,10 @@ COMPOSE=(docker compose -p "basisdb-jepsen-$$" -f "$HERE/config/docker-compose.y
 # Enable mutual TLS on both node ports when this run requests it.
 if [[ "${BASISDB_TLS:-0}" == 1 ]]; then
   COMPOSE+=(-f "$HERE/config/docker-compose.tls.yaml")
+fi
+# Mount the shared run store and request small topology thresholds.
+if [[ "${BASISDB_TOPOLOGY:-0}" == 1 ]]; then
+  COMPOSE+=(-f "$HERE/config/docker-compose.topology.yaml")
 fi
 readonly -a COMPOSE
 
@@ -57,6 +63,9 @@ cleanup() {
   if [[ -n "${KILLER:-}" ]]; then
     kill "$KILLER" 2>/dev/null || true
   fi
+  if [[ -n "${TOPOLOGY_PID:-}" ]]; then
+    kill "$TOPOLOGY_PID" 2>/dev/null || true
+  fi
   if (( status != 0 )); then
     "${COMPOSE[@]}" logs "${REPLICAS[@]}" >&2
   fi
@@ -69,12 +78,27 @@ trap cleanup EXIT
 "$HERE/build.sh"
 "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint python driver knobs.py
 "${COMPOSE[@]}" up -d --no-build "${REPLICAS[@]}" jepsen
+if [[ "${BASISDB_TOPOLOGY:-0}" == 1 ]]; then
+  "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint python driver workload.py ready
+fi
 
 # Disrupt the cluster in the background while Jepsen runs.
 kill_replicas &
 KILLER=$!
 
+# Check split and merge coverage in a disjoint keyspace during the history.
+if [[ "${BASISDB_TOPOLOGY:-0}" == 1 ]]; then
+  "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint python driver \
+    topology.py "$SECONDS_OF_WORKLOAD" &
+  readonly TOPOLOGY_PID=$!
+fi
+
 # Run the same command the fault-injection harness runs.
 "${COMPOSE[@]}" exec -T -e JEPSEN_TIME_LIMIT="$SECONDS_OF_WORKLOAD" \
   -e WORKLOAD="${WORKLOAD:-register}" jepsen \
   /opt/harness/test/v1/jepsen/singleton_driver_jepsen
+
+# Require progress from the companion workload as well as a valid Jepsen history.
+if [[ -n "${TOPOLOGY_PID:-}" ]]; then
+  wait "$TOPOLOGY_PID"
+fi

@@ -42,7 +42,7 @@ impl RaftRuntime {
     }
 
     pub(super) fn send(&self, input: Input) -> Result<(), RuntimeError> {
-        if self.failed() {
+        if self.failed() || *self.shared.ended.borrow() {
             return Err(RuntimeError::Failed);
         }
         self.inputs.send(input).map_err(|_| RuntimeError::Failed)
@@ -67,6 +67,30 @@ impl RaftRuntime {
 
     /// Propose a command and wait for the result of the entry that applied it.
     pub(crate) async fn propose(&self, command: KvCommand) -> Result<KvApplyResult, ConnectError> {
+        if self.config.merge_split_bytes.is_some() && command.changes_data() {
+            let state = self.state.read().await;
+            if state.topology.blocks_changes() || state.topology.preparing.is_some() {
+                return Err(ConnectError::unavailable("range is draining writes for a merge"));
+            }
+        }
+        let _fence = if matches!(
+            command,
+            KvCommand::FenceMerge { .. } | KvCommand::PrepareMerge(_) | KvCommand::SplitRange(_)
+        ) {
+            let guard = self
+                .topology_gate
+                .acquire()
+                .await
+                .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
+            self.topology_barrier().await?;
+            let status = self.status();
+            if status.borrow().configuration.is_joint() {
+                return Err(ConnectError::aborted("range membership is changing"));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let started = tokio::time::Instant::now();
         let command = encode(command)?;
         // An entry no message can carry would stall replication at its index for good.
@@ -88,6 +112,14 @@ impl RaftRuntime {
     /// leadership after the read began, and the state machine has applied everything committed
     /// then. The caller runs the query.
     pub(crate) async fn read_index(&self) -> Result<(), ConnectError> {
+        self.topology_barrier().await?;
+        if self.state.read().await.topology.blocks_changes() {
+            return Err(ConnectError::unavailable("range is fenced for a merge"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn topology_barrier(&self) -> Result<(), ConnectError> {
         self.call(Input::ReadIndex, PROPOSAL_TIMEOUT, "read index timed out").await
     }
 
@@ -96,6 +128,22 @@ impl RaftRuntime {
         &self,
         change: ConfigChange,
     ) -> Result<LogIndex, ConnectError> {
+        let _topology = self
+            .topology_gate
+            .acquire()
+            .await
+            .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
+        if self.config.merge_split_bytes.is_some() {
+            self.topology_barrier().await?;
+            let state = self.state.read().await;
+            if state.topology.blocks_changes()
+                || state.topology.preparing.is_some()
+                || state.topology.unpublished.is_some()
+                || state.topology.split.is_some()
+            {
+                return Err(ConnectError::unavailable("range is changing ownership"));
+            }
+        }
         let configure = |reply| Input::Configure(change, reply);
         self.call(configure, PROPOSAL_TIMEOUT, "membership change timed out").await
     }

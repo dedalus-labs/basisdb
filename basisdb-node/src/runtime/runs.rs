@@ -20,8 +20,42 @@ use crate::incarnation::MemberId;
 use crate::range::RangeId;
 use crate::snapshot::{self, Image, SnapshotError};
 use crate::store::sync_dir;
+use crate::topology::Topology;
 
 pub(super) const FLUSH_BYTES: u64 = 4 << 20;
+
+// Older checkpoints have no suffix or begin with a nonzero WriteFence
+// generation. A zero byte identifies the envelope carrying topology state.
+const TOPOLOGY_CHECKPOINT: u8 = 0;
+
+pub(super) fn encode_checkpoint(
+    meta: &SnapshotMeta,
+    state: &KvState,
+) -> Result<Vec<u8>, RuntimeError> {
+    let mut bytes =
+        postcard::to_stdvec(&(meta, state)).map_err(RuntimeError::RunCheckpointCodec)?;
+    if state.topology != Topology::default() {
+        bytes.push(TOPOLOGY_CHECKPOINT);
+        bytes = postcard::to_extend(&(state.write_fence, &state.topology), bytes)
+            .map_err(RuntimeError::RunCheckpointCodec)?;
+    } else if let Some(fence) = state.write_fence {
+        bytes = postcard::to_extend(&fence, bytes).map_err(RuntimeError::RunCheckpointCodec)?;
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_checkpoint(bytes: &[u8]) -> Result<(SnapshotMeta, KvState), RuntimeError> {
+    let ((meta, mut state), extra): ((SnapshotMeta, KvState), &[u8]) =
+        postcard::take_from_bytes(bytes).map_err(RuntimeError::RunCheckpointCodec)?;
+    if let Some((&TOPOLOGY_CHECKPOINT, rest)) = extra.split_first() {
+        (state.write_fence, state.topology) =
+            postcard::from_bytes(rest).map_err(RuntimeError::RunCheckpointCodec)?;
+    } else if !extra.is_empty() {
+        state.write_fence =
+            Some(postcard::from_bytes(extra).map_err(RuntimeError::RunCheckpointCodec)?);
+    }
+    Ok((meta, state))
+}
 
 pub(super) struct RunStore {
     pub(super) engine: Engine,
@@ -29,6 +63,23 @@ pub(super) struct RunStore {
 }
 
 impl RunStore {
+    pub(super) async fn flush_at(
+        &mut self,
+        meta: &SnapshotMeta,
+        state: &KvState,
+    ) -> Result<(), RuntimeError> {
+        let reader = self.engine.reader();
+        let revision = reader.applied();
+        if self.engine.manifest().applied != revision
+            || self.engine.manifest().watermark != reader.watermark()
+        {
+            let checkpoint = encode_checkpoint(meta, state)?;
+            let frozen = self.engine.freeze_checkpoint(revision, checkpoint)?;
+            installed(self.engine.install_flush(frozen.write().await?).await)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn open(
         config: &NodeConfig,
         range: RangeId,
@@ -101,13 +152,10 @@ impl RunStore {
             }
             return Err(RuntimeError::MissingRunCheckpoint);
         }
-        let ((meta, mut state), extra): ((SnapshotMeta, KvState), &[u8]) =
-            postcard::take_from_bytes(payload).map_err(RuntimeError::RunCheckpointCodec)?;
-        if !extra.is_empty() {
-            state.write_fence =
-                Some(postcard::from_bytes(extra).map_err(RuntimeError::RunCheckpointCodec)?);
-        }
-        if state.applied > meta.index || self.engine.manifest().applied > state.applied {
+        let (meta, mut state) = decode_checkpoint(payload)?;
+        if state.applied > meta.index
+            || self.engine.manifest().applied > state.applied.max(state.topology.revision)
+        {
             return Err(RuntimeError::MissingRunCheckpoint);
         }
         state.runs = Some(self.engine.reader().clone());
@@ -126,6 +174,31 @@ impl RunStore {
         }
         Ok(state)
     }
+}
+
+pub(crate) async fn persisted_merge(
+    directory: &std::path::Path,
+    range: RangeId,
+    deciding_range: RangeId,
+    member: dedalus_raft::NodeId,
+    id: crate::topology::MergeId,
+    index: u64,
+) -> Result<bool, RuntimeError> {
+    let directory = std::path::absolute(directory).map_err(SnapshotError::Io)?;
+    let store = LocalFileSystem::new_with_prefix(directory).map_err(RuntimeError::RunObjects)?;
+    let root =
+        Path::from("ranges").join(range.to_string()).join("replicas").join(member.0.to_string());
+    let engine = Engine::open(Arc::new(store), root, EngineOptions::default()).await?;
+    let checkpoint = &engine.manifest().checkpoint;
+    if checkpoint.is_empty() {
+        return Ok(false);
+    }
+    let (meta, state) = decode_checkpoint(checkpoint)?;
+    Ok((range != deciding_range || meta.index >= index)
+        && matches!(
+            state.topology.decisions.get(&id),
+            Some(crate::topology::MergeDecision::Committed { index: applied, .. }) if *applied == index
+        ))
 }
 
 pub(super) fn installed(result: Result<(), basisdb_storage::Error>) -> Result<(), RuntimeError> {

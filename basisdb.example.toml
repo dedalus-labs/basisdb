@@ -19,6 +19,12 @@ data_dir = "./basisdb-data"
 # retention = "30d"
 # period = "1h"
 
+# Optional online range splits and merges. Enable on every replica after
+# upgrading the cluster. Requires stable disks and the shared sorted-run store.
+# [ranges]
+# online_merges = true
+# split_bytes = 536870912
+
 [durability]
 disk = "stable"
 

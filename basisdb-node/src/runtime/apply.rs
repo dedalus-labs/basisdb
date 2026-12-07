@@ -6,7 +6,7 @@
 //! The applier, which owns writes to the key-value state, and the image writer, which owns the
 //! snapshot file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -50,7 +50,26 @@ pub(super) struct Applier {
 impl Applier {
     /// Apply what the Ready loop hands over, in order, until it says stop.
     pub(super) fn run(&mut self, applies: &Receiver<Applying>) -> Result<(), RuntimeError> {
-        while let Ok(applying) = applies.recv() {
+        let mut deferred = VecDeque::new();
+        loop {
+            let applying = if self.imaging.load(Ordering::Acquire) {
+                applies.recv().ok()
+            } else {
+                deferred.pop_front().or_else(|| applies.recv().ok())
+            };
+            let Some(applying) = applying else { break };
+            if self.imaging.load(Ordering::Acquire)
+                && match &applying {
+                    Applying::Apply(batch) => {
+                        !deferred.is_empty() || !batch.topology_positions.is_empty()
+                    }
+                    Applying::Install(..) | Applying::Stop => !deferred.is_empty(),
+                    _ => false,
+                }
+            {
+                deferred.push_back(applying);
+                continue;
+            }
             match applying {
                 Applying::Wait(index, term, reply) => {
                     self.waiters.insert(index, (term, reply));
@@ -102,12 +121,23 @@ impl Applier {
 
     /// Apply each entry past `applied` once, in log order, completing its waiter.
     fn apply(&mut self, batch: Batch) -> Result<(), RuntimeError> {
-        let Batch { entries, through, meta, leading } = batch;
+        let Batch { entries, through, meta, leading, mut topology_positions } = batch;
         for (index, term, command) in entries {
             if index <= self.applied {
                 continue;
             }
-            let result = self.apply_one(index, &command, leading)?;
+            let result = if let Some((before, at)) = topology_positions.remove(&index) {
+                let entry = postcard::from_bytes::<KvEntry>(&command.0)
+                    .map_err(RuntimeError::RunCheckpointCodec)?;
+                match entry.command {
+                    KvCommand::InstallMerge(merge) => self.install_merge(&before, &at, &merge)?,
+                    KvCommand::RetireMerge { id } => self.install_retirement(&before, &at, id)?,
+                    KvCommand::SplitRange(split) => self.install_split(&before, &at, split)?,
+                    _ => return Err(RuntimeError::MissingRunCheckpoint),
+                }
+            } else {
+                self.apply_one(index, &command, leading)?
+            };
             if let Some((waited, reply)) = self.waiters.remove(&index) {
                 let _ = reply.send(answer(waited, term, result));
             }
@@ -123,13 +153,27 @@ impl Applier {
     /// Image the state once enough entries applied past the last image and no write is in
     /// flight. A write finishing wakes this again, so the tail is imaged without a new entry.
     fn image(&mut self) -> Result<(), RuntimeError> {
+        let state = self.state.blocking_read();
+        if state.topology.split.is_some() {
+            return Ok(());
+        }
+        let boundary = (state.topology.retired_at != 0)
+            .then_some(state.topology.retired_at)
+            .or_else(|| state.topology.fence.as_ref().map(|fence| fence.id.fence_index));
+        drop(state);
+        let needs_fence_image = boundary.is_some_and(|index| index > self.imaged);
+        if boundary.is_some() && !needs_fence_image {
+            return Ok(());
+        }
         let full = self.runs.as_ref().is_some_and(|runs| {
             runs.engine.memtable_bytes() >= runs::FLUSH_BYTES
                 || (!self.config.retention.is_empty()
                     && runs.engine.reader().watermark() > runs.engine.manifest().watermark)
         });
         if self.applied <= self.imaged
-            || (!full && self.applied - self.imaged < self.config.snapshot_entries)
+            || (!full
+                && !needs_fence_image
+                && self.applied - self.imaged < self.config.snapshot_entries)
             || self.imaging.swap(true, Ordering::AcqRel)
         {
             return Ok(());
@@ -137,12 +181,7 @@ impl Applier {
         self.imaged = self.applied;
         let state = self.state.blocking_read();
         if let Some(runs) = &mut self.runs {
-            let mut checkpoint = postcard::to_stdvec(&(&self.meta, &*state))
-                .map_err(RuntimeError::RunCheckpointCodec)?;
-            if let Some(fence) = state.write_fence {
-                checkpoint = postcard::to_extend(&fence, checkpoint)
-                    .map_err(RuntimeError::RunCheckpointCodec)?;
-            }
+            let checkpoint = runs::encode_checkpoint(&self.meta, &state)?;
             let frozen =
                 runs.engine.freeze_checkpoint(runs.engine.reader().applied(), checkpoint)?;
             let (meta, inputs) = (self.meta.clone(), self.inputs.clone());
@@ -219,7 +258,7 @@ impl Applier {
             index,
             command,
             self.runs.as_mut().map(|runs| &mut runs.engine),
-        ));
+        ))?;
         if let Err(error) = &applied.result
             && error.source_arc().is_some_and(|source| source.is::<basisdb_storage::Error>())
         {
@@ -327,12 +366,10 @@ async fn apply_entry(
     index: LogIndex,
     command: &Command,
     engine: Option<&mut basisdb_storage::Engine>,
-) -> Applied {
+) -> Result<Applied, RuntimeError> {
     let before = state.read_store().applied();
-    let Ok(entry) = postcard::from_bytes::<KvEntry>(&command.0) else {
-        let result = Err(ConnectError::internal("invalid Raft command payload"));
-        return Applied { before, after: before, route: None, result };
-    };
+    let entry =
+        postcard::from_bytes::<KvEntry>(&command.0).map_err(RuntimeError::CommittedCommand)?;
     let route = match &entry.command {
         KvCommand::SetPeer { slot, raft_addr, client_addr, .. } => {
             Some((*slot, *raft_addr, *client_addr))
@@ -340,5 +377,5 @@ async fn apply_entry(
         _ => None,
     };
     let result = state.apply_command(index, entry, engine).await;
-    Applied { before, after: state.read_store().applied(), route, result }
+    Ok(Applied { before, after: state.read_store().applied(), route, result })
 }

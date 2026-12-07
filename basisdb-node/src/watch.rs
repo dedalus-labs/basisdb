@@ -45,6 +45,7 @@ const CATCH_UP_REVISIONS: Version = 4096;
 enum Changed {
     Events(Arc<Vec<Event>>),
     Deletes { revision: Version, span: Arc<Span> },
+    Topology,
 }
 
 /// The applier's feed of writes. Installing a snapshot replaces the state
@@ -74,6 +75,10 @@ impl Changes {
 
     pub(crate) fn replay_deletes(&self, revision: Version, span: Span) {
         let _ = self.0.send(Changed::Deletes { revision, span: Arc::new(span) });
+    }
+
+    pub(crate) fn topology_changed(&self) {
+        let _ = self.0.send(Changed::Topology);
     }
 
     /// What the applier collects. A watcher subscribes under the state lock
@@ -115,8 +120,12 @@ impl KvApi {
     ) -> Result<ServiceStream<WatchResponse>, ConnectError> {
         let keys = key_range(&request.key, &request.range_end)?;
         let range = self.ranges.for_span(&keys)?;
-        self.ranges.check_route(range, hint)?;
+        self.ranges.check_route(&range, hint)?;
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
+        if state.topology.blocks_changes() {
+            return Err(ConnectError::unavailable("range is fenced for a merge"));
+        }
         let changes = state.changes.subscribe();
         let last = match request.start_revision {
             0 => state.read_store().applied(),
@@ -169,6 +178,9 @@ impl Following {
                     }
                 }
                 Ok(Changed::Deletes { .. }) => {}
+                Ok(Changed::Topology) => {
+                    return Err(ConnectError::unavailable("range topology changed"));
+                }
                 // The receiver resumes at the oldest entry it still holds.
                 Err(RecvError::Lagged(_)) => self.behind = true,
                 Err(RecvError::Closed) => {
@@ -183,6 +195,9 @@ impl Following {
     /// once the page reaches the applied revision.
     async fn catch_up(&mut self) -> Result<(), ConnectError> {
         let state = self.state.read().await;
+        if state.topology.blocks_changes() {
+            return Err(ConnectError::unavailable("range is fenced for a merge"));
+        }
         let store = state.read_store();
         let applied = store.applied();
         let end = applied.min(self.last.saturating_add(CATCH_UP_REVISIONS));

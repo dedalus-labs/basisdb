@@ -53,7 +53,7 @@ pub struct FileRef {
     pub bytes: u64,
     pub sha256: [u8; 32],
     pub level: u8,
-    /// Every key the file holds a version or range tombstone of.
+    /// The keys this reference covers. The underlying file may hold more.
     pub keys: Span,
     /// The least and greatest revision of any version or range tombstone.
     pub timestamps: (Revision, Revision),

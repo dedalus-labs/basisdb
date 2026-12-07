@@ -113,7 +113,7 @@ fn gauge(value: u64) -> i64 {
 /// `GET /metrics`: every range's progress, read at scrape time.
 pub(crate) async fn metrics(State(api): State<Arc<KvApi>>) -> Result<String, StatusCode> {
     let metrics = api.ranges.metrics();
-    for range in api.ranges.all() {
+    for range in api.ranges.live() {
         metrics.record(range.id, &range.runtime.progress());
     }
     let mut text = String::new();
@@ -129,7 +129,12 @@ pub(crate) async fn readyz(State(api): State<Arc<KvApi>>) -> (StatusCode, String
     if api.ranges.generation(api.ranges.first()) == 0 {
         let _ = writeln!(waiting, "range directory is not ready");
     }
-    for range in api.ranges.all() {
+    for descriptor in api.ranges.descriptors() {
+        if api.ranges.get(descriptor.id).is_none() {
+            let _ = writeln!(waiting, "range {}: the local runtime is not ready", descriptor.id);
+        }
+    }
+    for range in api.ranges.live() {
         let progress = range.runtime.progress();
         if progress.leader_slot.is_none() {
             let _ = writeln!(waiting, "range {}: no leader is known", range.id);
@@ -139,6 +144,12 @@ pub(crate) async fn readyz(State(api): State<Arc<KvApi>>) -> (StatusCode, String
                 "range {}: applied {} of {} committed",
                 range.id, progress.applied, progress.commit
             );
+        }
+    }
+    if let Some(meta) = api.ranges.meta() {
+        let progress = meta.runtime.progress();
+        if progress.leader_slot.is_none() || progress.applied < progress.commit {
+            let _ = writeln!(waiting, "range zero: metadata is not ready");
         }
     }
     if waiting.is_empty() {
