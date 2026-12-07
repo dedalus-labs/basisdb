@@ -79,6 +79,7 @@ pub(crate) fn write_cluster(cluster: &NewCluster, out: &Path) -> Result<Vec<Path
     for (id, host) in ids.zip(&cluster.hosts) {
         let file = ConfigFile {
             tls: None,
+            time: Default::default(),
             node: NodeSection {
                 id,
                 host: host.to_string(),

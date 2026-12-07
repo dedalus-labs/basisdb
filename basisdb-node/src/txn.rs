@@ -46,37 +46,18 @@ pub(crate) const MAX_TXN_BYTES: usize = 256 * 1024;
 
 /// A transaction as the log carries it: the store's transaction, and what
 /// each op's result reports beyond the store's answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TxnCommand {
     pub(crate) txn: Txn,
     pub(crate) success: Vec<Report>,
     pub(crate) failure: Vec<Report>,
 }
 
-impl TxnCommand {
-    /// Every key the transaction compares, reads or writes, as ranges.
-    fn key_ranges(&self) -> Vec<KeyRange> {
-        let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {
-            Op::Put { key, .. }
-            | Op::Atomic { key, .. }
-            | Op::CounterAdd { key, .. }
-            | Op::JsonUpdate { key, .. } => {
-                (Bound::Included(key.clone()), Bound::Included(key.clone()))
-            }
-            Op::PutRef { key, .. } | Op::PutRefPatched { key, .. } => {
-                (Bound::Included(key.encode(0)), Bound::Included(key.encode(u64::MAX)))
-            }
-            Op::DeleteRange { keys } | Op::Range { keys, .. } => keys.clone(),
-        });
-        self.txn.compares.iter().map(|compare| compare.keys.clone()).chain(ops).collect()
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Report {
-    prev_kv: bool,
-    keys_only: bool,
-    count_only: bool,
+    pub(crate) prev_kv: bool,
+    pub(crate) keys_only: bool,
+    pub(crate) count_only: bool,
 }
 
 /// Convert a request and check its limits. Also returns the bytes its puts
@@ -353,7 +334,45 @@ impl KvApi {
             validate_mutation_request(request.client_id, request.sequence)?;
         }
         let (txn, put_bytes) = admit(&request)?;
-        let range = self.ranges.for_keys(&txn.key_ranges())?;
+        if request.client_id == 0
+            && txn.txn.compares.is_empty()
+            && txn.txn.failure.is_empty()
+            && txn.txn.success.iter().all(|op| matches!(op, Op::Range { .. }))
+            && let Some(clock) = self.ranges.first().runtime.clock.as_ref()
+        {
+            let revision = clock.snapshot().map_err(|error| error.connect_error())?;
+            let mut responses = Vec::with_capacity(txn.txn.success.len());
+            for (op, report) in txn.txn.success.iter().zip(txn.success) {
+                let Op::Range { keys, limit } = op else {
+                    return Err(ConnectError::internal("expected a snapshot read"));
+                };
+                let (page, count) =
+                    self.snapshot_range(keys, revision, *limit, report.count_only).await?;
+                let count = if report.count_only { count.min(*limit) } else { page.kvs.len() };
+                let response =
+                    range_response(revision, page, count, report.keys_only, report.count_only);
+                responses.push(OpResult {
+                    response: Some(WireResponse::from(response)),
+                    ..Default::default()
+                });
+            }
+            clock.acknowledge(revision).await.map_err(|error| error.connect_error())?;
+            return Ok(TxnResponse { revision, succeeded: true, responses, ..Default::default() });
+        }
+        let range = match self.ranges.for_keys(&txn.txn.key_ranges()) {
+            Ok(range)
+                if self.ranges.first().runtime.clock.is_some()
+                    && request.client_id >> 32 != 0
+                    && request.client_id >> 32 != range.id.0 =>
+            {
+                return self.cross_txn(txn, request.client_id, request.sequence).await;
+            }
+            Ok(range) => range,
+            Err(error) if self.ranges.first().runtime.clock.is_none() => return Err(error),
+            Err(_) => {
+                return self.cross_txn(txn, request.client_id, request.sequence).await;
+            }
+        };
         admit_puts(range, put_bytes).await?;
         let command =
             KvCommand::Txn { client_id: request.client_id, sequence: request.sequence, txn };
@@ -386,7 +405,11 @@ impl KvState {
         }
         let TxnCommand { txn, success, failure } = command;
         let store = self.read_store();
-        let before = store.applied();
+        let before = if self.closed == 0 {
+            store.applied()
+        } else {
+            crate::cross_range::before(index, store.applied())
+        };
         let previous =
             [previous_keys(&txn.success, &success), previous_keys(&txn.failure, &failure)];
         let outcome = self.apply_operations(index, txn, engine).await?;

@@ -17,6 +17,21 @@ service RaftService {
   // Snapshots travel on their own connection so a large transfer never delays
   // heartbeats.
   rpc InstallSnapshot(stream SnapshotChunk) returns (Ack);
+
+  // An authenticated transaction or snapshot operation on a range.
+  rpc RangeCall(RangeCallRequest) returns (RangeCallResponse);
+}
+
+message RangeCallRequest {
+  uint64 range_id = 1;
+  bytes nonce = 2;
+  bytes payload = 3;
+  string signature = 4;
+}
+
+message RangeCallResponse {
+  bytes payload = 1;
+  string signature = 2;
 }
 
 // Envelope carries one or more Raft messages from one sender.

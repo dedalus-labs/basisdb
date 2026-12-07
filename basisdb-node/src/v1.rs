@@ -117,8 +117,12 @@ pub(crate) fn value_bytes(value: Value) -> Result<Vec<u8>, ConnectError> {
 impl KvState {
     /// The newest record of `name`.
     pub(crate) async fn record(&self, name: &KvName) -> Result<Option<KvRecord>, ConnectError> {
+        self.record_at(name, self.current_version()).await
+    }
+
+    async fn record_at(&self, name: &KvName, at: u64) -> Result<Option<KvRecord>, ConnectError> {
         let store = self.read_store();
-        let pin = store.pin(store.applied()).map_err(storage_error)?;
+        let pin = store.pin(at).map_err(storage_error)?;
         let found = pin.get(&name.store_key()).await;
         found.map_err(storage_error)?.map(KvRecord::new).transpose()
     }
@@ -199,7 +203,12 @@ impl KvState {
         let Some(compares) = preconditions(&name, if_match, false) else {
             return self.reject(client_id, sequence, request, MutationRejection::EtagMismatch);
         };
-        let previous = self.record(&name).await?;
+        let previous = if self.closed == 0 {
+            self.record(&name).await?
+        } else {
+            self.record_at(&name, crate::cross_range::before(index, self.read_store().applied()))
+                .await?
+        };
         let key = name.store_key();
         let delete = Op::DeleteRange { keys: (Bound::Included(key.clone()), Bound::Included(key)) };
         let txn = Txn { compares, success: vec![delete], failure: Vec::new() };

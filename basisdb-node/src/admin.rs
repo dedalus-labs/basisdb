@@ -140,7 +140,18 @@ impl AdminService for KvApi {
         request: ServiceRequest<'_, DigestRequest>,
     ) -> ServiceResult<DigestResponse> {
         let state = self.ranges.select(request.range_id)?.state.read().await;
-        let at = state.readable(request.revision)?;
+        let at = if request.revision == 0 {
+            state.current_version()
+        } else {
+            if state.closed != 0 && request.revision > state.resolved_through() {
+                return Err(ConnectError::out_of_range(format!(
+                    "revision {} is ahead of applied {}",
+                    request.revision,
+                    state.resolved_through()
+                )));
+            }
+            state.readable(request.revision)?
+        };
         let store = state.read_store();
         let pin = store.pin(at).map_err(storage_error)?;
         let applied = state.applied;

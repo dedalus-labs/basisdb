@@ -13,11 +13,11 @@
 
 use std::ops::Bound;
 
-use basisdb_mvcc::{KeyRange, KeyValue, Page, Value};
+use basisdb_mvcc::{KeyRange, KeyValue, Page, Value, Version};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactRequest, CompactResponse, KeyValue as WireKeyValue, RangeRequest, RangeResponse,
 };
-use basisdb_storage::{Engine, Snapshot};
+use basisdb_storage::{Engine, Snapshot, Span};
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 
@@ -102,12 +102,34 @@ pub(crate) fn page_limit(limit: u64) -> usize {
     }
 }
 
+pub(crate) fn fragment_keys(span: Span) -> KeyRange {
+    (Bound::Included(span.start), span.end.map_or(Bound::Unbounded, Bound::Excluded))
+}
+
 impl KvApi {
     pub(crate) async fn range_at(
         &self,
         request: RangeRequest,
     ) -> Result<RangeResponse, ConnectError> {
         let keys = key_range(&request.key, &request.range_end)?;
+        if let Some(clock) = self.ranges.first().runtime.clock.as_ref() {
+            let revision = if request.revision == 0 {
+                clock.snapshot().map_err(|error| error.connect_error())?
+            } else {
+                request.revision
+            };
+            let (page, count) = self
+                .snapshot_range(&keys, revision, page_limit(request.limit), request.count_only)
+                .await?;
+            clock.acknowledge(revision).await.map_err(|error| error.connect_error())?;
+            return Ok(range_response(
+                revision,
+                page,
+                count,
+                request.keys_only,
+                request.count_only,
+            ));
+        }
         let range = self.ranges.for_span(&keys)?;
         if request.revision == 0 {
             range.runtime.read_index().await?;
@@ -121,6 +143,41 @@ impl KvApi {
         let page = read_page(&pin, &keys, &request).await?;
         let count = Snapshot::count(&pin, &keys).await.map_err(storage_error)?;
         Ok(range_response(revision, page, count, request.keys_only, request.count_only))
+    }
+
+    pub(crate) async fn snapshot_range(
+        &self,
+        keys: &KeyRange,
+        revision: Version,
+        limit: usize,
+        count_only: bool,
+    ) -> Result<(Page, usize), ConnectError> {
+        let fragments = self.ranges.fragments(keys).map(|(range, span)| async move {
+            let keys = fragment_keys(span);
+            self.ranges.close_snapshot(range, revision).await?;
+            range.runtime.wait_resolved(revision, std::slice::from_ref(&keys)).await?;
+            let state = range.state.read().await;
+            let at = state.readable(revision)?;
+            let store = state.read_store();
+            let pin = store.pin(at).map_err(storage_error)?;
+            drop(state);
+            let page = if count_only {
+                Page::default()
+            } else {
+                pin.scan(&keys, limit).await.map_err(storage_error)?
+            };
+            let count = pin.count(&keys).await.map_err(storage_error)?;
+            Ok::<_, ConnectError>((page, count))
+        });
+        let mut page = Page::default();
+        let mut count = 0_usize;
+        for (fragment, size) in futures_util::future::try_join_all(fragments).await? {
+            count = count.saturating_add(size);
+            let remaining = limit.saturating_sub(page.kvs.len());
+            page.more |= fragment.more || fragment.kvs.len() > remaining;
+            page.kvs.extend(fragment.kvs.into_iter().take(remaining));
+        }
+        Ok((page, count))
     }
 
     pub(crate) async fn compact_below(
@@ -148,12 +205,17 @@ async fn read_page(
 }
 
 impl KvState {
+    pub(crate) fn current_version(&self) -> Version {
+        let materialized = self.read_store().applied();
+        if self.closed == 0 { materialized } else { materialized.min(self.resolved_through()) }
+    }
+
     /// The store revision that serves a read at `revision`, zero meaning the latest.
-    pub(crate) fn readable(&self, revision: LogIndex) -> Result<LogIndex, ConnectError> {
-        if revision > self.applied {
+    pub(crate) fn readable(&self, revision: Version) -> Result<Version, ConnectError> {
+        let through = if self.closed == 0 { self.applied } else { self.closed };
+        if revision > through {
             return Err(ConnectError::out_of_range(format!(
-                "revision {revision} is ahead of applied {}",
-                self.applied
+                "revision {revision} is ahead of applied {through}"
             )));
         }
         let latest = self.read_store().applied();
@@ -168,14 +230,18 @@ impl KvState {
         engine: Option<&mut Engine>,
     ) -> Result<KvApplyResult, ConnectError> {
         let store = self.read_store();
-        let below = below.min(store.applied());
+        let below = below.min(self.current_version()).min(
+            self.cross
+                .admitted
+                .protected_revision()
+                .map_or(Version::MAX, |at| at.saturating_sub(1)),
+        );
         match engine {
             Some(engine) => engine.compact(below).map_err(storage_error)?,
             None => self.store.compact(below).map_err(version_error)?,
         }
-        Ok(KvApplyResult::Compact(CompactResponse {
-            revision: store.watermark(),
-            ..Default::default()
-        }))
+        let watermark = store.watermark();
+        self.retire_decisions(watermark)?;
+        Ok(KvApplyResult::Compact(CompactResponse { revision: watermark, ..Default::default() }))
     }
 }
