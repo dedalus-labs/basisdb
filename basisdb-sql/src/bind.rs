@@ -28,6 +28,7 @@ pub fn bind(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlErr
     match statement {
         Statement::Query(query) => query::bind(query, lookup).map(Command::Query),
         Statement::CreateTable(create) => ddl::create(create),
+        Statement::AlterTable(alter) => ddl::alter(alter),
         Statement::Drop { .. } => ddl::drop(statement),
         Statement::Insert(insert) => dml::insert(insert, lookup),
         Statement::Update(update) => dml::update(update, lookup),
@@ -47,7 +48,7 @@ fn table(name: &ObjectName, lookup: Lookup<'_>) -> Result<(String, TableSchema),
 fn row_table(name: &ObjectName, lookup: Lookup<'_>) -> Result<crate::catalog::TableDesc, SqlError> {
     match table(name, lookup)? {
         (_, TableSchema::Rows(desc)) => Ok(desc),
-        (table, TableSchema::Documents) => {
+        (table, TableSchema::Documents(_)) => {
             Err(unsupported(format!("writes to the document table {table}")))
         }
     }

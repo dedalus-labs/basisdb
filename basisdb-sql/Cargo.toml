@@ -18,9 +18,13 @@ name = "bdb-sql"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = { workspace = true }
+getrandom = { version = "0.4", features = ["std"] }
+basisdb-core = { workspace = true }
 async-trait = "0.1"
 basisdb-columnar = { workspace = true }
 basisdb-mvcc = { workspace = true }
+basisdb-storage = { workspace = true }
 clap = { workspace = true }
 futures = "0.3"
 miette = { workspace = true }

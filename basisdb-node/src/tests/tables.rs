@@ -4,34 +4,28 @@
 //===----------------------------------------------------------------------===//
 
 use anyhow::{Result, bail};
-use basisdb_columnar::segment::Segment;
+use basisdb_core::catalog;
 use basisdb_mvcc::Value;
-use basisdb_sql::catalog::TableSchema;
 use basisdb_sql::kv::Kv;
+use basisdb_sql::parse;
 use basisdb_sql::serve::Catalog;
 use basisdb_sql::session::{Output, execute};
-use basisdb_sql::{SqlError, bind, parse};
-use tokio::sync::RwLock;
+use basisdb_storage::Snapshot;
 
 use super::cluster::Cluster;
+use super::sql::run;
 use super::{request, until, wait_for_cluster_leader};
 use crate::ingest::MAX_INGEST_BYTES;
 use crate::range::RangeId;
-use crate::tables::{SEAL_ROWS, SegmentCache};
 
 /// Documents whose shape drifts: a number becomes a string, an object, an
 /// array and a null, and a new field appears.
 const DRIFTING: &str =
     "{\"i\":\"a\"}\n{\"i\":{\"n\":1}}\n{\"i\":[1,2]}\n{\"j\":true}\n{\"i\":null}\n";
-/// One more numbered row than a sealed segment holds, then the drifting ones.
-const ROWS: usize = SEAL_ROWS + 1 + 5;
+const NUMBERED_ROWS: usize = 2_048;
+const ROWS: usize = NUMBERED_ROWS + 5;
 
-/// The invariant: ingested rows are replicated state. Every replica holds and
-/// seals the same rows, a new leader serves them after the old one dies, and
-/// a snapshot carries them all. The witness is one full sealed segment plus a
-/// tail of drifting shapes, counted on the leader through SQL, on a follower
-/// after the leader's read index, on the replacement leader, and from a
-/// snapshot file over the segment files the follower sealed.
+/// Verify the authoritative rows on the leader, a follower, and a snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariant_ingested_rows_replicate_and_survive_snapshots() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -40,8 +34,9 @@ async fn invariant_ingested_rows_replicate_and_survive_snapshots() -> Result<()>
     let client_id = register_session(&cluster, &all).await?;
 
     // Small requests keep each entry quick to replicate in a debug build.
-    let numbered: Vec<String> = (0..=SEAL_ROWS).map(|i| format!("{{\"i\":{i}}}\n")).collect();
-    let mut bodies: Vec<String> = numbered.chunks(SEAL_ROWS / 8).map(<[String]>::concat).collect();
+    let numbered: Vec<String> = (0..NUMBERED_ROWS).map(|i| format!("{{\"i\":{i}}}\n")).collect();
+    let mut bodies: Vec<String> =
+        numbered.chunks(NUMBERED_ROWS / 8).map(<[String]>::concat).collect();
     bodies.push(DRIFTING.to_owned());
     for (sequence, body) in (1..).zip(&bodies) {
         let path = ingest_path(client_id, sequence);
@@ -63,40 +58,29 @@ async fn invariant_ingested_rows_replicate_and_survive_snapshots() -> Result<()>
     assert_eq!((200, format!("{{\"rows\":{ROWS}}}")), (status, reply));
     assert_eq!(ROWS, sql_count(&*cluster.apis[leader], "docs").await?);
     let missing = parse("SELECT count(*) FROM missing")?;
-    let tables = cluster.apis[leader].tables().await?;
-    let unknown =
-        bind(&missing[0], &|table| tables.contains(table).then_some(TableSchema::Documents))
-            .unwrap_err();
-    assert_eq!(("42P01", SqlError::UnknownTable("missing".into())), (unknown.sqlstate(), unknown));
+    assert_eq!("42P01", execute(&*cluster.apis[leader], &missing[0]).await.unwrap_err().sqlstate());
 
     let follower = (0..3).find(|node| *node != leader).unwrap_or_default();
     cluster.runtimes[leader].read_index().await?;
-    wait_for_rows(&cluster, follower).await?;
-    assert_eq!(ROWS, rows(&cluster.apis[follower].table_range().tables, &cluster, follower).await?);
-    let segment = |node: usize| {
-        fs_err::read(
-            cluster.configs[node]
-                .for_range(RangeId(1))
-                .tables_dir()
-                .join("docs/segment-000000.arrow"),
-        )
-    };
-    assert_eq!(segment(leader)?, segment(follower)?, "replicas sealed different segments");
-
+    until(&[&cluster.runtimes[follower]], || async {
+        Ok(stored_rows(&*cluster.apis[follower].table_range().state.read().await).await? == ROWS)
+    })
+    .await?;
     cluster.kill(leader);
     let survivors = (0..3).filter(|node| *node != leader).collect::<Vec<_>>();
     let (_, status, reply) = deliver(&cluster, &survivors, "GET", COUNT, "").await?;
     assert_eq!((200, format!("{{\"rows\":{ROWS}}}")), (status, reply));
 
     let snapshot = cluster.configs[follower].for_range(RangeId(1)).snapshot_dir();
-    let Some((_, restored)) = crate::snapshot::read(&snapshot)? else {
-        bail!("the follower took no snapshot");
-    };
-    assert_eq!(Some(ROWS), restored.tables.get("docs").map(Vec::len));
-    let restored = std::sync::Arc::new(RwLock::new(restored));
-    let reopened = SegmentCache::new(cluster.configs[follower].for_range(RangeId(1)).tables_dir());
-    let segments = reopened.scan("docs", &restored).await?;
-    assert_eq!(ROWS, segments.iter().map(Segment::rows).sum::<usize>());
+    until(&[&cluster.runtimes[follower]], || async {
+        let Some((_, restored)) = crate::snapshot::read(&snapshot)? else { return Ok(false) };
+        if stored_rows(&restored).await? != ROWS {
+            return Ok(false);
+        }
+        assert!(!restored.tables.contains_key("docs"));
+        Ok(true)
+    })
+    .await?;
     Ok(())
 }
 
@@ -149,7 +133,10 @@ async fn invariant_retried_ingest_applies_once() -> Result<()> {
 /// `SELECT count(*)` on `table`, run as the node's SQL listener runs it.
 async fn sql_count(db: &(impl Catalog + Kv), table: &str) -> Result<usize> {
     let statement = parse(&format!("SELECT count(*) FROM {table}"))?;
-    let output = execute(db, &statement[0]).await?;
+    count_output(execute(db, &statement[0]).await?)
+}
+
+fn count_output(output: Output) -> Result<usize> {
     let Output::Rows { rows, .. } = output else { bail!("count(*) returned {output:?}") };
     match rows.as_slice() {
         [row] => match row.as_slice() {
@@ -197,15 +184,135 @@ async fn deliver(
     bail!("leadership kept moving")
 }
 
-/// The rows of `docs` that `cache` scans from `node`'s state.
-async fn rows(cache: &SegmentCache, cluster: &Cluster, node: usize) -> Result<usize> {
-    let segments = cache.scan("docs", &cluster.states[node]).await?;
-    Ok(segments.iter().map(Segment::rows).sum())
+/// Count the authoritative document rows on this replica.
+async fn stored_rows(state: &crate::command::KvState) -> Result<usize> {
+    let store = state.read_store();
+    let pin = store.pin(store.applied())?;
+    let Some(entry) = pin.get(&catalog::name("docs")).await? else { return Ok(0) };
+    let id = catalog::dataset_id(&entry.record.value)?;
+    Ok(pin.count(&catalog::rows(id)).await?)
 }
 
-async fn wait_for_rows(cluster: &Cluster, node: usize) -> Result<()> {
-    until(&[&cluster.runtimes[node]], || async {
-        Ok(cluster.states[node].read().await.tables.get("docs").map_or(0, Vec::len) == ROWS)
-    })
-    .await
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_and_ingest_share_one_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start(dir.path(), 8192).await?;
+    let all = [0, 1, 2];
+    let client_id = register_session(&cluster, &all).await?;
+    let leader = wait_for_cluster_leader(&cluster.runtimes, &all).await?;
+    let db = &*cluster.apis[leader];
+    let create = parse("CREATE TABLE docs (id BIGINT PRIMARY KEY)")?;
+    let path = ingest_path(client_id, 1);
+    let (created, ingested) =
+        tokio::join!(execute(db, &create[0]), deliver(&cluster, &all, "POST", &path, "{}\n"),);
+    let (_, status, body) = ingested?;
+    if created.is_ok() {
+        assert_eq!(409, status, "{body}");
+        assert!(body.contains("already_exists"), "{body}");
+        assert_eq!(0, sql_count(db, "docs").await?);
+    } else {
+        assert_eq!("42P07", created.unwrap_err().sqlstate());
+        assert_eq!(200, status, "{body}");
+        assert_eq!(1, sql_count(db, "docs").await?);
+    }
+    let other = parse("CREATE TABLE second_table (id BIGINT PRIMARY KEY)")?;
+    execute(db, &other[0]).await?;
+    let (_, status, body) = deliver(
+        &cluster,
+        &all,
+        "POST",
+        &format!("/v1/tables/second_table/ingest?client_id={client_id}&sequence=2"),
+        "{}\n",
+    )
+    .await?;
+    assert_eq!(409, status, "{body}");
+    assert_eq!(0, sql_count(db, "second_table").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_legacy_documents_preserves_rows_and_receipts() -> Result<()> {
+    use crate::command::{KvApplyResult, KvCommand, KvEntry, KvState};
+    use crate::incarnation::{MemberId, Slot};
+    use crate::ingest::CatalogIngest;
+    use crate::snapshot::{self, Image};
+    use dedalus_raft::RaftNode;
+
+    let mut state = KvState::new();
+    let apply = |index, command| KvEntry { at_ms: index, command };
+    state.apply_command(1, apply(1, KvCommand::RegisterSession), None).await?;
+    let lines: Vec<_> = ["{\"value\":null}", "{\"value\":[1,2]}"]
+        .into_iter()
+        .cycle()
+        .take(1026)
+        .map(str::to_owned)
+        .collect();
+    let count = lines.len();
+    state
+        .apply_command(
+            2,
+            apply(
+                2,
+                KvCommand::Ingest {
+                    client_id: 1,
+                    sequence: 1,
+                    table: "docs".into(),
+                    lines: lines.clone(),
+                },
+            ),
+            None,
+        )
+        .await?;
+
+    // Replay from the legacy metadata shape, which holds both the documents and the receipt.
+    let snapshot = postcard::to_stdvec(&state)?;
+    let mut state: KvState = postcard::from_bytes(&snapshot)?;
+    state.apply_command(3, apply(3, KvCommand::MigrateCatalog), None).await?;
+    state.apply_command(4, apply(4, KvCommand::MigrateCatalog), None).await?;
+    assert_eq!(0, stored_rows(&state).await?, "a partially copied dataset is named");
+    let dir = tempfile::tempdir()?;
+    let voter = MemberId::first(Slot(0)).node();
+    let raft = RaftNode::new(crate::raft_config(Slot(0)), &[voter]);
+    let image = Image::new(raft.snapshot_meta().clone(), &state)?;
+    let path = snapshot::write_temp(dir.path(), &image)?;
+    let (_, mut state) = snapshot::read_file(&path)?;
+    state.apply_command(5, apply(5, KvCommand::MigrateCatalog), None).await?;
+    assert_eq!(count, stored_rows(&state).await?);
+    let retry = KvCommand::CatalogIngest(CatalogIngest {
+        client_id: 1,
+        sequence: 1,
+        table: "docs".into(),
+        lines,
+        seed: [1; 16],
+        limit: 1,
+    });
+    let result = state.apply_command(6, apply(6, retry), None).await?;
+    assert!(matches!(result, KvApplyResult::Ingest { index: 2, rows } if rows == count));
+    assert_eq!(count, stored_rows(&state).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_reads_sql_and_documents_from_sorted_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_runs(dir.path(), &[]).await?;
+    let all = [0, 1, 2];
+    let client_id = register_session(&cluster, &all).await?;
+    for sequence in 1..=10 {
+        let path = ingest_path(client_id, sequence);
+        let (_, status, reply) =
+            deliver(&cluster, &all, "POST", &path, "{\"marker\":true}\n").await?;
+        assert_eq!(200, status, "{reply}");
+    }
+    run(&cluster, &all, "CREATE TABLE row_data (id BIGINT PRIMARY KEY)").await?;
+    run(&cluster, &all, "INSERT INTO row_data VALUES (3)").await?;
+    assert_eq!(1, count_output(run(&cluster, &all, "SELECT count(*) FROM row_data").await?)?);
+    assert_eq!(10, count_output(run(&cluster, &all, "SELECT count(*) FROM docs").await?)?);
+
+    let leader = wait_for_cluster_leader(&cluster.runtimes, &all).await?;
+    cluster.kill(leader);
+    let survivors = all.into_iter().filter(|slot| *slot != leader).collect::<Vec<_>>();
+    assert_eq!(1, count_output(run(&cluster, &survivors, "SELECT count(*) FROM row_data").await?)?);
+    assert_eq!(10, count_output(run(&cluster, &survivors, "SELECT count(*) FROM docs").await?)?);
+    Ok(())
 }

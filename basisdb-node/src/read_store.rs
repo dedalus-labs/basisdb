@@ -8,7 +8,7 @@
 use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use basisdb_mvcc::{Event, Exported, KeyRange, KeyValue, Page, Pin, Store, Version};
+use basisdb_mvcc::{Event, Exported, KeyRange, KeyValue, Page, SharedPin, Store, Version};
 use basisdb_storage::{EnginePin, Error, Reader, Snapshot, Span};
 use connectrpc::ConnectError;
 
@@ -19,8 +19,8 @@ pub(crate) enum ReadStore {
     Runs(Reader),
 }
 
-pub(crate) enum ReadPin<'a> {
-    Memory(Pin<'a>),
+pub(crate) enum ReadPin {
+    Memory(SharedPin),
     Runs(EnginePin),
 }
 
@@ -46,9 +46,9 @@ impl ReadStore {
         }
     }
 
-    pub(crate) fn pin(&self, at: Version) -> Result<ReadPin<'_>, Error> {
+    pub(crate) fn pin(&self, at: Version) -> Result<ReadPin, Error> {
         Ok(match self {
-            Self::Memory(store) => ReadPin::Memory(store.pin(at)?),
+            Self::Memory(store) => ReadPin::Memory(store.pin_shared(at)?),
             Self::Runs(store) => ReadPin::Runs(store.pin(at)?),
         })
     }
@@ -65,7 +65,7 @@ impl ReadStore {
     }
 }
 
-impl Snapshot for ReadPin<'_> {
+impl Snapshot for ReadPin {
     fn version(&self) -> Version {
         match self {
             Self::Memory(pin) => pin.version(),
@@ -95,7 +95,7 @@ impl Snapshot for ReadPin<'_> {
     }
 }
 
-impl ReadPin<'_> {
+impl ReadPin {
     /// Visit the visible records in key order using the MVCC export shape.
     pub(crate) async fn visit(
         &self,

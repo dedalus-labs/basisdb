@@ -15,7 +15,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use basisdb_columnar::exec::ExecError;
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::Value;
+use basisdb_core::Value;
 use futures::{Sink, stream};
 use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
 use pgwire::api::auth::{
@@ -41,10 +41,16 @@ use crate::session::{self, Output};
 pub trait Catalog: Send + Sync + 'static {
     /// The table names, as of a read that sees every write acknowledged
     /// before the call.
-    fn tables(&self) -> impl Future<Output = Result<BTreeSet<String>, CatalogError>> + Send;
+    fn tables(&self) -> impl Future<Output = Result<BTreeSet<String>, CatalogError>> + Send {
+        std::future::ready(Ok(BTreeSet::new()))
+    }
 
     /// Every row of `table`, as segments.
-    fn scan(&self, table: &str) -> impl Future<Output = Result<Vec<Segment>, CatalogError>> + Send;
+    fn scan(&self, table: &str) -> impl Future<Output = Result<Vec<Segment>, CatalogError>> + Send {
+        std::future::ready(Err(CatalogError::Internal(format!(
+            "{table} is not an external document table"
+        ))))
+    }
 }
 
 /// A catalog that cannot answer.
@@ -138,7 +144,9 @@ impl<D: Catalog + Kv> Handler<D> {
                     session::Tag::Insert => Tag::new("INSERT").with_oid(0),
                     session::Tag::Update => Tag::new("UPDATE"),
                     session::Tag::Delete => Tag::new("DELETE"),
-                    session::Tag::CreateTable | session::Tag::DropTable => {
+                    session::Tag::CreateTable
+                    | session::Tag::DropTable
+                    | session::Tag::AlterTable => {
                         return Err(ServeError::Rows(RowError::Unsupported(
                             "a row count for DDL".into(),
                         )));
@@ -149,6 +157,7 @@ impl<D: Catalog + Kv> Handler<D> {
             Output::Done { tag } => Ok(Response::Execution(Tag::new(match tag {
                 session::Tag::CreateTable => "CREATE TABLE",
                 session::Tag::DropTable => "DROP TABLE",
+                session::Tag::AlterTable => "ALTER TABLE",
                 session::Tag::Insert => "INSERT",
                 session::Tag::Update => "UPDATE",
                 session::Tag::Delete => "DELETE",

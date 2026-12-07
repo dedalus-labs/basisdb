@@ -46,6 +46,7 @@ use crate::v1::{
 pub(crate) struct KvApi {
     pub(crate) ranges: Arc<Ranges>,
     pub(crate) ingests: Arc<Semaphore>,
+    pub(crate) catalog_migration: Arc<Semaphore>,
     /// When this process started serving, which `Status` reports as its uptime.
     pub(crate) started: Instant,
 }
@@ -53,7 +54,12 @@ pub(crate) struct KvApi {
 impl KvApi {
     pub(crate) fn new(ranges: Arc<Ranges>) -> Self {
         let ingests = Arc::new(Semaphore::new(MAX_INGESTS_IN_FLIGHT));
-        Self { ranges, ingests, started: Instant::now() }
+        Self {
+            ranges,
+            ingests,
+            catalog_migration: Arc::new(Semaphore::new(1)),
+            started: Instant::now(),
+        }
     }
 
     /// The range serving tables; tables are not split across ranges.
@@ -295,6 +301,7 @@ impl KvService for KvApi {
         validate_value(request.body)?;
         let name = KvName::new(request.namespace, request.key)?;
         let store_key = name.store_key();
+        crate::txn::reject_managed_range(&basisdb_core::keys::single(store_key.clone()))?;
         let range = self.ranges.for_key(&store_key);
         admit_puts(range, store_key.len() + request.body.len()).await?;
 
@@ -320,7 +327,9 @@ impl KvService for KvApi {
     ) -> ServiceResult<DeleteResponse> {
         validate_mutation_request(request.client_id, request.sequence)?;
         validate_etag(request.if_match)?;
-        let range = self.ranges.for_key(&KvName::new(request.namespace, request.key)?.store_key());
+        let key = KvName::new(request.namespace, request.key)?.store_key();
+        crate::txn::reject_managed_range(&basisdb_core::keys::single(key.clone()))?;
+        let range = self.ranges.for_key(&key);
 
         let command = KvCommand::Delete {
             client_id: request.client_id,

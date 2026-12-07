@@ -349,10 +349,21 @@ fn json_update(
 
 impl KvApi {
     pub(crate) async fn txn_apply(&self, request: TxnRequest) -> Result<TxnResponse, ConnectError> {
+        self.submit_txn(request, false).await
+    }
+
+    pub(crate) async fn submit_txn(
+        &self,
+        request: TxnRequest,
+        dataset_write: bool,
+    ) -> Result<TxnResponse, ConnectError> {
         if request.client_id != 0 || request.sequence != 0 {
             validate_mutation_request(request.client_id, request.sequence)?;
         }
         let (txn, put_bytes) = admit(&request)?;
+        if !dataset_write {
+            reject_managed_writes(&txn.txn)?;
+        }
         let range = self.ranges.for_keys(&txn.key_ranges())?;
         admit_puts(range, put_bytes).await?;
         let command =
@@ -486,4 +497,34 @@ fn op_result(
         }
     };
     OpResult { response: Some(response), ..Default::default() }
+}
+
+pub(crate) fn reject_managed_range(keys: &KeyRange) -> Result<(), ConnectError> {
+    if basisdb_core::keys::overlaps(keys, &basisdb_core::catalog::tenant_span()) {
+        return Err(ConnectError::permission_denied(
+            "raw writes cannot overlap the tenant catalog",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_managed_writes(txn: &Txn) -> Result<(), ConnectError> {
+    use basisdb_core::keys::single;
+    for op in txn.success.iter().chain(&txn.failure) {
+        match op {
+            Op::Range { .. } => {}
+            Op::DeleteRange { keys } => reject_managed_range(keys)?,
+            Op::Put { key, .. }
+            | Op::Atomic { key, .. }
+            | Op::CounterAdd { key, .. }
+            | Op::JsonUpdate { key, .. } => reject_managed_range(&single(key.clone()))?,
+            Op::PutRef { key, .. } | Op::PutRefPatched { key, .. } => {
+                reject_managed_range(&(
+                    Bound::Included(key.encode(0)),
+                    Bound::Included(key.encode(u64::MAX)),
+                ))?;
+            }
+        }
+    }
+    Ok(())
 }

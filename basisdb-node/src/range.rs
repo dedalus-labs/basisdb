@@ -28,7 +28,6 @@ use crate::config::{NodeConfig, RAFT_DIR, RANGES_DIR};
 use crate::incarnation::digest;
 use crate::metrics::Metrics;
 use crate::runtime::{RaftRuntime, RuntimeError};
-use crate::tables::SegmentCache;
 use crate::transport::PeerTransport;
 
 /// The Connect type name of the detail on every cross-range refusal.
@@ -89,7 +88,6 @@ pub(crate) struct Range {
     pub(crate) span: Span,
     pub(crate) runtime: Arc<RaftRuntime>,
     pub(crate) state: Arc<RwLock<KvState>>,
-    pub(crate) tables: Arc<SegmentCache>,
 }
 
 /// Every range this node hosts, in key order, covering the whole keyspace.
@@ -136,8 +134,7 @@ impl Ranges {
                 boot,
             )
             .await?;
-            let tables = Arc::new(SegmentCache::new(runtime.config().tables_dir()));
-            ranges.push(Range { id, span, runtime: Arc::new(runtime), state, tables });
+            ranges.push(Range { id, span, runtime: Arc::new(runtime), state });
         }
         Ok(Self { hosted: ranges, transport, metrics })
     }

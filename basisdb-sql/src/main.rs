@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use basisdb_columnar::segment::Segment;
 use basisdb_columnar::store::read_table;
-use basisdb_mvcc::{SharedPin, Txn};
+use basisdb_core::txn::Txn;
+use basisdb_mvcc::SharedPin;
 use basisdb_sql::JSONBENCH_TABLE;
 use basisdb_sql::kv::{Kv, KvError, Memory};
 use basisdb_sql::serve::{Catalog, CatalogError, Login, serve};
@@ -50,6 +51,7 @@ struct Directory {
 }
 
 impl Kv for Directory {
+    type Snapshot = SharedPin;
     fn snapshot(&self) -> impl Future<Output = Result<SharedPin, KvError>> + Send {
         self.tables.snapshot()
     }

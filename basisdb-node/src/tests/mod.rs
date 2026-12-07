@@ -50,7 +50,6 @@ mod snapshot;
 mod sql;
 mod store_model;
 mod streams;
-mod table_cache;
 mod tables;
 mod tls;
 mod txn_refs;

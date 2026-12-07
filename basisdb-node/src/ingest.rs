@@ -17,12 +17,14 @@ use axum::body::Body;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use basisdb_columnar::segment::{InvalidLines, Segment};
+use basisdb_core::catalog::{self, Description, Kind};
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde::{Deserialize, Serialize};
 
-use crate::command::{KvApplyResult, KvCommand};
+use crate::command::{KvApplyResult, KvCommand, storage_error};
 use crate::service::KvApi;
 use crate::tables::validate_table_name;
 use crate::v1::validate_mutation_request;
@@ -33,6 +35,17 @@ pub(crate) const MAX_INGEST_BYTES: usize = 1 << 20;
 /// Ingests in flight per node. One proposal batch is one WAL record, which
 /// must fit a 64 MiB WAL segment.
 pub(crate) const MAX_INGESTS_IN_FLIGHT: usize = 4;
+
+/// A catalog append, with stable IDs derived from the leader's random seed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CatalogIngest {
+    pub(crate) client_id: u64,
+    pub(crate) sequence: u64,
+    pub(crate) table: String,
+    pub(crate) lines: Vec<String>,
+    pub(crate) seed: [u8; 16],
+    pub(crate) limit: u64,
+}
 
 /// The query parameters of an ingest.
 #[derive(Deserialize)]
@@ -74,8 +87,13 @@ pub(crate) async fn ingest(
         ))
     })?;
     let lines = read_lines(body).await?;
-    let command = KvCommand::Ingest { client_id, sequence, table, lines };
-    match api.table_range().runtime.propose(command).await? {
+    let range = api.catalog_range().await?;
+    let mut seed = [0; 16];
+    getrandom::fill(&mut seed).map_err(|error| ConnectError::internal(error.to_string()))?;
+    let limit = range.runtime.config().store.max_bytes;
+    let command =
+        KvCommand::CatalogIngest(CatalogIngest { client_id, sequence, table, lines, seed, limit });
+    match range.runtime.propose(command).await? {
         KvApplyResult::Ingest { index, rows } => Ok(Json(Ingested { index, rows })),
         _ => Err(ConnectError::internal("Raft ingest command mismatch")),
     }
@@ -87,10 +105,25 @@ pub(crate) async fn count(
     Path(table): Path<String>,
 ) -> Result<Json<Count>, ConnectError> {
     validate_table_name(&table)?;
-    let range = api.table_range();
-    range.runtime.read_index().await?;
-    let segments = range.tables.scan(&table, &range.state).await?;
-    Ok(Json(Count { rows: segments.iter().map(Segment::rows).sum() }))
+    let range = api.catalog_range().await?;
+    let store = range.state.read().await.read_store();
+    let pin = store.pin(store.applied()).map_err(storage_error)?;
+    let missing = || ConnectError::not_found(format!("Table {table} does not exist."));
+    let name = pin.get(&catalog::name(&table)).await.map_err(storage_error)?.ok_or_else(missing)?;
+    let id = catalog::dataset_id(&name.record.value)
+        .map_err(|error| ConnectError::internal(error.to_string()))?;
+    let description = pin
+        .get(&catalog::description(id))
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| ConnectError::internal("dataset description missing"))?;
+    let description = Description::decode(&description.record.value)
+        .map_err(|error| ConnectError::internal(error.to_string()))?;
+    if description.kind != Kind::Documents {
+        return Err(ConnectError::failed_precondition(format!("Table {table} is a SQL table.")));
+    }
+    let rows = pin.count(&catalog::rows(id)).await.map_err(storage_error)?;
+    Ok(Json(Count { rows }))
 }
 
 /// The body's lines, each checked to shred as a JSON object.

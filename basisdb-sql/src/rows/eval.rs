@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 
-use basisdb_mvcc::Value;
+use basisdb_core::Value;
 
 use super::RowError;
 use crate::logical::{ArithOp, CmpOp, LExpr, Literal};

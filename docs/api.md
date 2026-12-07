@@ -842,6 +842,15 @@ $ perl -e 'print pack("CN/a*", 0, $ARGV[0])' '{"key":"cy9yLw==","rangeEnd":"cy9y
 
 ## Tables
 
+SQL tables and ingested document tables share the default database's public
+catalog. Each name resolves to one dataset. SQL reports `42P07` when a
+create takes a name held by either kind. Ingest appends only to document
+datasets. SQL can query those documents through the `data` column.
+
+Raw KV reads can inspect the typed metadata and rows. Raw KV mutations
+whose key or range crosses the tenant catalog or its data return
+`permission_denied`. Use SQL or ingest for writes to their datasets.
+
 The table routes are plain HTTP on the same `client_port`, with the client token. A table holds
 JSON documents with no schema. [JSON in, SQL out](quickstart.md#json-in-sql-out) shows how to query
 one.
@@ -879,7 +888,8 @@ $ curl -sS http://127.0.0.1:19090/v1/tables/events/ingest \
 | `invalid_argument` | `client_id` or `sequence` is missing or 0, the session is unknown (`unknown client session`), the table name does not match, a line is not a JSON object, or the body is over 1 MiB or encodes to a log entry over the limit. |
 | `failed_precondition` | The node is not the leader. |
 | `aborted` | `sequence` is older than the session's latest (`stale client sequence`), or reuses it for a different body. |
-| `resource_exhausted` | Four ingests are already in flight on this node. |
+| `resource_exhausted` | Four ingests are already in flight on this node, or the store is full. |
+| `already_exists` | A SQL table holds the name. |
 | `unavailable` | The proposal did not commit in time. Retry with the same `client_id` and `sequence`. |
 
 ### Count
@@ -897,6 +907,21 @@ $ curl -sS http://127.0.0.1:19090/v1/tables/missing/count -H "Authorization: Bea
 | Code | When |
 |---|---|
 | `invalid_argument` | The table name does not match. |
-| `failed_precondition` | The node is not the leader. |
+| `failed_precondition` | The node is not the catalog leader or the name resolves to a SQL table. |
 | `not_found` | The table does not exist. |
 | `unavailable` | The read index was not confirmed in time. |
+
+### Upgrading the catalog
+
+Stop the cluster, back up its data, and upgrade every replica before
+starting it again. The first SQL or table request may wait while the
+leader imports older ingested documents into the catalog. Clients may
+retry a timed-out ingest with the same session and sequence. Restore the
+pre-upgrade backup to go back to a previous binary after catalog activation.
+
+The tenant 0 keyspace must fit in the first range. Activation refuses
+existing raw keys in that span. Move those keys to an application prefix
+using the prior binary before retrying the upgrade. Export SQL tables
+from development builds that used the provisional `sql/` keys before
+upgrading, then reload them through SQL. The old Arrow segments remain on
+disk as rebuildable cache files from the earlier layout.

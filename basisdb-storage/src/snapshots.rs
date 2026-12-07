@@ -211,3 +211,25 @@ impl Snapshot for EnginePin {
         EnginePin::count(self, &Span::of(keys)).await
     }
 }
+
+impl Snapshot for basisdb_mvcc::SharedPin {
+    fn version(&self) -> Version {
+        self.version()
+    }
+
+    fn get(&self, key: &[u8]) -> impl Future<Output = Result<Option<KeyValue>, Error>> + Send {
+        ready(Ok(self.get(key)))
+    }
+
+    fn scan(
+        &self,
+        keys: &KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Page, Error>> + Send {
+        ready(Ok(self.scan(keys, limit)))
+    }
+
+    fn count(&self, keys: &KeyRange) -> impl Future<Output = Result<usize, Error>> + Send {
+        ready(Ok(self.count(keys)))
+    }
+}

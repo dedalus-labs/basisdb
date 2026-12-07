@@ -513,14 +513,14 @@ test that names it.
 | Contract 1 | A row written in one dialect reads the same in every dialect | cluster driver | checked |
 | Contract 1 | SQL stores rows as typed maps | `basisdb-sqltest` property | checked |
 | Contract 2 | One name names one dataset | cluster driver | pending |
-| Catalog | A renamed column keeps its values | `basisdb-sqltest` property | pending |
+| Catalog | A renamed column keeps its values | `basisdb-sqltest` property | checked |
 | Contract 3 | A refused SQL statement writes nothing | cluster driver | checked |
 | Contract 4 | A concurrent predicate update conflicts | cluster driver | checked |
 | Contract 4 | A primary key holds at most one row | cluster driver | checked |
 | Contract 5 | Replicas agree on the store at a revision | cluster driver | checked |
 | Contract 6 | A write to a table from any dialect honors its constraints or is refused | cluster driver | pending |
 | Embedding | Each dialect's type embedding is injective given its catalog metadata (outside documented collisions), and order-preserving for key types that lower to core range scans | per-dialect property suites | pending |
-| Key order | Within each tag, the key encoding is strictly monotone over value-order equivalence classes | `basisdb-sql` property | pending |
+| Key order | Within each tag, the key encoding is strictly monotone over value-order equivalence classes | `basisdb-core` property | pending |
 | Schemas | Each operation class's schema matches its dialect's reference system | differential tests | pending |
 | Classification | Every supported operation has a class, and one with none is refused | dialect operations tables | pending |
 

@@ -188,7 +188,7 @@ pub(super) fn update(update: &Update, lookup: Lookup<'_>) -> Result<Command, Sql
         };
         let name = object_name(name)?;
         let index = find_column(&desc, &name)?;
-        if index == desc.primary_key {
+        if desc.primary_key.contains(&index) {
             return Err(unsupported("updating a primary key"));
         }
         if sets.iter().any(|(i, _)| *i == index) {

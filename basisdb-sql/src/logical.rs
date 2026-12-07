@@ -22,6 +22,15 @@ use crate::catalog::TableDesc;
 pub enum Command {
     Query(Logical),
     CreateTable(TableDesc),
+    RenameTable {
+        name: String,
+        new: String,
+    },
+    RenameColumn {
+        name: String,
+        old: String,
+        new: String,
+    },
     DropTable {
         name: String,
     },

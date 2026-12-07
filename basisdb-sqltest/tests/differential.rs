@@ -38,3 +38,46 @@ fn sql_matches_sqlite(tc: TestCase) {
         verdict => panic!("{verdict:#?}"),
     }
 }
+
+#[test]
+fn composite_and_keyless_tables_match_sqlite() {
+    use basisdb_sqltest::engine::{Engine, agree};
+    use basisdb_sqltest::generate::{Column, Kind, Stmt, Table, Ty};
+
+    let mut basisdb = InProcess::new().expect("a runtime starts");
+    let mut sqlite = Sqlite::new().expect("SQLite opens in memory");
+    let column = |name: &str, ty, not_null| Column { name: name.into(), ty, not_null };
+    for (sql, kind) in [
+        (
+            "CREATE TABLE pairs (a BIGINT, b TEXT, PRIMARY KEY(a, b))",
+            Kind::Create(Table {
+                name: "pairs".into(),
+                columns: vec![column("a", Ty::Int, true), column("b", Ty::Text, true)],
+            }),
+        ),
+        ("INSERT INTO pairs VALUES (1, 'x'), (1, 'y')", Kind::Write),
+        ("INSERT INTO pairs VALUES (1, 'x')", Kind::Write),
+        (
+            "SELECT a, b FROM pairs WHERE a = 1 ORDER BY b",
+            Kind::Query { types: vec![Ty::Int, Ty::Text], ordered: true },
+        ),
+        (
+            "CREATE TABLE keyless (a BIGINT)",
+            Kind::Create(Table {
+                name: "keyless".into(),
+                columns: vec![column("a", Ty::Int, false)],
+            }),
+        ),
+        ("INSERT INTO keyless VALUES (1), (1), (NULL)", Kind::Write),
+        ("UPDATE keyless SET a = 2 WHERE a = 1", Kind::Write),
+        (
+            "SELECT a FROM keyless ORDER BY a NULLS LAST",
+            Kind::Query { types: vec![Ty::Int], ordered: true },
+        ),
+    ] {
+        let stmt = Stmt { postgres: sql.to_owned(), sqlite: sql.to_owned(), kind };
+        let expected = sqlite.run(&stmt);
+        let actual = basisdb.run(&stmt);
+        assert!(agree(&actual, &expected, true), "{sql}: got {actual:?}, expected {expected:?}");
+    }
+}

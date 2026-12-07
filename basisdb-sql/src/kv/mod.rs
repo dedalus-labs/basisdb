@@ -10,14 +10,16 @@
 pub mod keys;
 mod memory;
 
-use basisdb_mvcc::{SharedPin, Txn};
+use basisdb_core::txn::Txn;
+use basisdb_storage::Snapshot;
 
 pub use memory::Memory;
 
 /// The store a SQL statement reads and writes.
 pub trait Kv: Send + Sync + 'static {
+    type Snapshot: Snapshot;
     /// A snapshot that sees every write acknowledged before the call.
-    fn snapshot(&self) -> impl Future<Output = Result<SharedPin, KvError>> + Send;
+    fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, KvError>> + Send;
 
     /// Commits `txn` atomically. `Ok(false)` means a compare failed and
     /// nothing was written.

@@ -103,6 +103,11 @@ impl SharedPin {
         self.store.scan_at(keys, self.version, limit)
     }
 
+    /// Count live keys at this snapshot without copying their values.
+    pub fn count(&self, keys: &impl RangeBounds<Vec<u8>>) -> usize {
+        self.store.count_at(keys, self.version)
+    }
+
     /// What `Pin::export` returns for a pin at the same version.
     pub fn export(&self, through: Version) -> impl Iterator<Item = Exported> + '_ {
         self.store.export(self.version, through)
