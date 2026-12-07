@@ -9,7 +9,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod authenticated;
-pub use authenticated::{AuthenticatedCipher, TAG_LEN};
 mod framed;
 mod reader;
 mod writer;
@@ -18,10 +17,11 @@ pub use writer::Writer;
 
 pub use reader::Reader;
 
-pub use framed::{Encoder, FRAME, Layout, TRAILER};
+use authenticated::{AuthenticatedCipher, TAG_LEN};
+use framed::{Encoder, Layout, TRAILER};
 
 /// A sector-sized header preserves WAL sector alignment.
-pub const HEADER_LEN: usize = 512;
+const HEADER_LEN: usize = 512;
 
 use std::path::Path;
 

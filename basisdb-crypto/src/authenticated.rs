@@ -11,13 +11,13 @@ use zeroize::Zeroizing;
 use crate::{ClusterKey, Error, FileIdentity, FileKind, HEADER_LEN};
 
 /// Authentication bytes appended to every encrypted unit.
-pub const TAG_LEN: usize = 16;
+pub(crate) const TAG_LEN: usize = 16;
 const MAGIC: &[u8; 8] = b"BDBCRYPT";
 const SUITE: &[u8; 8] = b"AESGCM\0\x01";
 
 /// A fresh file key with authenticated identity and domain-separated unit nonces.
-#[derive(Clone)]
-pub struct AuthenticatedCipher {
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct AuthenticatedCipher {
     key: Zeroizing<[u8; 32]>,
     identity: FileIdentity,
     key_id: [u8; 32],
@@ -31,7 +31,10 @@ impl std::fmt::Debug for AuthenticatedCipher {
 
 impl AuthenticatedCipher {
     /// Generate a file key and authenticate every byte of its sector-sized header.
-    pub fn create(cluster: &ClusterKey, kind: FileKind) -> Result<(Self, [u8; HEADER_LEN]), Error> {
+    pub(crate) fn create(
+        cluster: &ClusterKey,
+        kind: FileKind,
+    ) -> Result<(Self, [u8; HEADER_LEN]), Error> {
         let mut header = [0; HEADER_LEN];
         header[..8].copy_from_slice(MAGIC);
         header[8..16].copy_from_slice(SUITE);
@@ -53,7 +56,7 @@ impl AuthenticatedCipher {
     }
 
     /// Reject unauthenticated headers, including the previous CTR representation.
-    pub fn open(
+    pub(crate) fn open(
         cluster: &ClusterKey,
         header: &[u8],
         expected: FileIdentity,
@@ -80,12 +83,12 @@ impl AuthenticatedCipher {
     }
 
     /// Identity authenticated by the wrapped key and every encrypted unit.
-    pub fn identity(&self) -> FileIdentity {
+    pub(crate) fn identity(&self) -> FileIdentity {
         self.identity
     }
 
     /// Seal one unit exactly once for this file key, domain and sequence number.
-    pub fn seal(
+    pub(crate) fn seal(
         &self,
         domain: u32,
         sequence: u64,
@@ -99,7 +102,7 @@ impl AuthenticatedCipher {
     }
 
     /// Authenticate before exposing plaintext, clearing the buffer on failure.
-    pub fn unseal(
+    pub(crate) fn unseal(
         &self,
         domain: u32,
         sequence: u64,

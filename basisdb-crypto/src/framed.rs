@@ -8,21 +8,21 @@ use std::ops::Range;
 use crate::{AuthenticatedCipher, Error, HEADER_LEN, TAG_LEN};
 
 /// Plaintext bytes protected by each independent authentication tag.
-pub const FRAME: u64 = 4096;
+const FRAME: u64 = 4096;
 /// Authenticated logical length at the end of an immutable file.
-pub const TRAILER: u64 = 8 + TAG_LEN as u64;
+pub(crate) const TRAILER: u64 = 8 + TAG_LEN as u64;
 const STRIDE: u64 = FRAME + TAG_LEN as u64;
 
 /// Logical layout of an immutable encrypted file.
 #[derive(Debug, Clone, Copy)]
-pub struct Layout {
+pub(crate) struct Layout {
     /// Length before framing and encryption.
-    pub len: u64,
+    pub(crate) len: u64,
 }
 
 impl Layout {
     /// Validate the encrypted trailer against the physical file length.
-    pub fn open(
+    pub(crate) fn open(
         cipher: &AuthenticatedCipher,
         physical: u64,
         trailer: &[u8],
@@ -39,7 +39,7 @@ impl Layout {
     }
 
     /// Length including the file header, authentication tags, and trailer.
-    pub fn physical_len(self) -> Result<u64, Error> {
+    fn physical_len(self) -> Result<u64, Error> {
         self.len
             .checked_add(self.len.div_ceil(FRAME).checked_mul(TAG_LEN as u64).ok_or(Error::Offset)?)
             .and_then(|n| n.checked_add(HEADER_LEN as u64 + TRAILER))
@@ -47,7 +47,7 @@ impl Layout {
     }
 
     /// Physical frames required to serve a logical range.
-    pub fn range(self, range: &Range<u64>) -> Result<Range<u64>, Error> {
+    pub(crate) fn range(self, range: &Range<u64>) -> Result<Range<u64>, Error> {
         self.physical_len()?;
         if range.start > range.end || range.end > self.len {
             return Err(Error::Offset);
@@ -62,7 +62,7 @@ impl Layout {
     }
 
     /// Decrypt complete frames and return only the requested plaintext bytes.
-    pub fn decode(
+    pub(crate) fn decode(
         self,
         cipher: &AuthenticatedCipher,
         range: Range<u64>,
@@ -89,7 +89,7 @@ impl Layout {
 
 /// Streaming immutable-file encoder, retaining at most one incomplete frame.
 #[derive(Debug)]
-pub struct Encoder {
+pub(crate) struct Encoder {
     cipher: AuthenticatedCipher,
     pending: Vec<u8>,
     len: u64,
@@ -98,12 +98,12 @@ pub struct Encoder {
 
 impl Encoder {
     /// Start encoding after the caller has written the cipher's file header.
-    pub fn new(cipher: AuthenticatedCipher) -> Self {
+    pub(crate) fn new(cipher: AuthenticatedCipher) -> Self {
         Self { cipher, pending: Vec::new(), len: 0, sequence: 0 }
     }
 
     /// Consume plaintext, returning every complete encrypted frame.
-    pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<u8>, Error> {
         self.len = self.len.checked_add(bytes.len() as u64).ok_or(Error::Offset)?;
         let mut out = Vec::new();
         while !bytes.is_empty() {
@@ -118,7 +118,7 @@ impl Encoder {
     }
 
     /// Seal the last frame and append the encrypted length trailer.
-    pub fn finish(mut self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         if !self.pending.is_empty() {
             self.flush(&mut out)?;

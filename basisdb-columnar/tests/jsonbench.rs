@@ -27,12 +27,17 @@
 
 mod common;
 
+use common::{COLLECTIONS, KINDS, OPERATIONS, Rng, START_MICROS};
+
 use basisdb_columnar::exec;
 use basisdb_columnar::jsonbench::jsonbench_plans;
 use basisdb_columnar::plan::{Agg, Expr, Out, Plan, Scalar, Table};
 use basisdb_columnar::reference;
 use basisdb_columnar::segment::{InvalidLines, Segment};
-use basisdb_columnar::store::{Catalog, SegmentEntry, read_table, write_catalog, write_segment};
+use basisdb_columnar::store::{
+    Catalog, ClusterKey, SegmentEntry, read_segment, read_segment_with_key, read_table,
+    write_catalog, write_segment, write_segment_with_key,
+};
 
 const SEGMENT_LINES: usize = 70_000;
 
@@ -141,15 +146,19 @@ fn projections() -> Vec<Plan> {
 }
 
 /// Writes the corpus as a table of segment files.
-fn write_table(lines: &[String], dir: &std::path::Path) {
+fn write_table(lines: &[String], dir: &std::path::Path) -> Vec<Segment> {
     let mut catalog = Catalog::default();
+    let mut segments = Vec::new();
     for (index, chunk) in lines.chunks(SEGMENT_LINES).enumerate() {
         let built = Segment::build(chunk, index * SEGMENT_LINES + 1, InvalidLines::Reject);
+        let segment = built.expect("shreds").segment;
         let file = format!("segment-{index:06}.bdb");
-        write_segment(&built.expect("shreds").segment, &dir.join(&file)).expect("writes");
+        write_segment(&segment, &dir.join(&file)).expect("writes");
         catalog.segments.push(SegmentEntry { file, rows: chunk.len() });
+        segments.push(segment);
     }
     write_catalog(dir, &catalog).expect("writes the catalog");
+    segments
 }
 
 /// Rows in a total order, for comparing results that promise none.
@@ -161,22 +170,31 @@ fn sorted(mut rows: Vec<Vec<Scalar>>) -> Vec<Vec<Scalar>> {
     rows
 }
 
-/// Asserts that `actual` is a result `plan` may return over `lines`.
-fn assert_allowed(plan: &Plan, lines: &[String], actual: &Table, label: &str) {
+/// The reference result, including every eligible row for an unordered projection.
+fn expected(plan: &Plan, lines: &[String]) -> Table {
+    let unlimited;
+    let plan = if plan.is_projection() && plan.order_by.is_empty() {
+        unlimited = Plan { limit: None, ..plan.clone() };
+        &unlimited
+    } else {
+        plan
+    };
+    reference::execute(plan, lines).expect("the reference runs")
+}
+
+/// Asserts that `actual` is a result `plan` may return.
+fn assert_allowed(plan: &Plan, expected: &Table, actual: &Table, label: &str) {
     if !plan.is_projection() || !plan.order_by.is_empty() {
-        let expected = reference::execute(plan, lines).expect("the reference runs");
-        assert_eq!(actual, &expected, "{label}");
+        assert_eq!(actual, expected, "{label}");
         return;
     }
-    let unlimited = Plan { limit: None, ..plan.clone() };
-    let all = reference::execute(&unlimited, lines).expect("the reference runs");
-    assert_eq!(actual.columns, all.columns, "{label}");
-    let Some(limit) = plan.limit.filter(|&limit| limit < all.rows.len()) else {
-        assert_eq!(sorted(actual.rows.clone()), sorted(all.rows), "{label}");
+    assert_eq!(actual.columns, expected.columns, "{label}");
+    let Some(limit) = plan.limit.filter(|&limit| limit < expected.rows.len()) else {
+        assert_eq!(sorted(actual.rows.clone()), sorted(expected.rows.clone()), "{label}");
         return;
     };
     assert_eq!(actual.rows.len(), limit, "{label}");
-    let mut remaining = sorted(all.rows);
+    let mut remaining = expected.rows.clone();
     for row in &actual.rows {
         let index = remaining.iter().position(|candidate| candidate == row);
         remaining
@@ -188,15 +206,103 @@ fn assert_allowed(plan: &Plan, lines: &[String], actual: &Table, label: &str) {
 fn matches_reference() {
     let lines = common::corpus();
     let dir = tempfile::tempdir().expect("a temporary directory");
-    write_table(&lines, dir.path());
+    let built = write_table(&lines, dir.path());
     let plans = jsonbench_plans();
     let extra = plans.len()..plans.len() + extra_plans().len();
     for (index, plan) in plans.into_iter().chain(extra_plans()).chain(projections()).enumerate() {
         let segments = read_table(dir.path(), plan.paths().as_deref()).expect("reads the table");
         let actual = exec::execute(&plan, &segments).expect("the executor runs");
         let scanned = exec::execute_table(&plan, dir.path()).expect("the executor scans");
+        let whole = exec::execute(&plan, &built).expect("the executor runs across morsels");
         assert!(extra.contains(&index) || !actual.rows.is_empty(), "plan {index} returns rows");
-        assert_allowed(&plan, &lines, &actual, &format!("plan {index}"));
-        assert_allowed(&plan, &lines, &scanned, &format!("plan {index} scanned from files"));
+        let expected = expected(&plan, &lines);
+        assert_allowed(&plan, &expected, &actual, &format!("plan {index}"));
+        assert_allowed(&plan, &expected, &scanned, &format!("plan {index} scanned from files"));
+        assert_allowed(&plan, &expected, &whole, &format!("plan {index} across morsels"));
     }
+}
+
+#[test]
+fn randomized_sorted_segments_match_reference_before_and_after_round_trip() {
+    let kind = path(&["kind"]);
+    let collection = path(&["commit", "collection"]);
+    let time = path(&["time_us"]);
+    let did = path(&["did"]);
+    let grouped_runs = grouped(
+        vec![kind.clone(), collection.clone()],
+        vec![
+            Agg::CountStar,
+            Agg::CountDistinct(did.clone()),
+            Agg::Min(time.clone()),
+            Agg::Max(time),
+        ],
+        Some(Expr::In(Box::new(kind), vec![Scalar::Str("commit".into()), Scalar::Null])),
+    );
+    let grouped_hours = grouped(
+        vec![Expr::HourOfMicros(Box::new(Expr::CastInt(Box::new(value())))), collection.clone()],
+        vec![Agg::CountStar],
+        None,
+    );
+    let projected = projected(
+        vec![("did", Out::Expr(did)), ("collection", Out::Expr(collection.clone()))],
+        Some(eq(collection, Scalar::Str("app.bsky.feed.post".into()))),
+    );
+    let plans: Vec<_> = jsonbench_plans()
+        .into_iter()
+        .chain(extra_plans())
+        .chain([grouped_runs, grouped_hours, projected])
+        .collect();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let plain = dir.path().join("plain.bdb");
+    let encrypted = dir.path().join("encrypted.bdb");
+    let key = ClusterKey::from_bytes(&[0x42; 32]).expect("a cluster key");
+    for seed in 1..=8 {
+        let lines = run_corpus(seed, 3500 + usize::try_from(seed).expect("a small seed") * 199);
+        let built = Segment::build(&lines, 1, InvalidLines::Reject).expect("shreds").segment;
+        assert!(built.order().key().iter().any(|(path, _)| path == &["commit", "collection"]));
+        assert!(built.order().ends().len() < lines.len() / 16);
+        write_segment(&built, &plain).expect("writes plaintext");
+        let (_, identity) =
+            write_segment_with_key(&built, &encrypted, &key).expect("writes authenticated frames");
+        assert!(read_segment(&encrypted, None).is_err());
+        for (index, plan) in plans.iter().enumerate() {
+            let paths = plan.paths();
+            let plain = read_segment(&plain, paths.as_deref()).expect("reads plaintext");
+            let encrypted = read_segment_with_key(&encrypted, paths.as_deref(), &key, identity)
+                .expect("reads authenticated frames");
+            let expected = expected(plan, &lines);
+            for (source, segment) in
+                [("memory", &built), ("disk", &plain), ("encrypted", &encrypted)]
+            {
+                assert_eq!(segment.order(), built.order());
+                let actual = exec::execute(plan, std::slice::from_ref(segment)).expect("executes");
+                assert_allowed(
+                    plan,
+                    &expected,
+                    &actual,
+                    &format!("seed {seed}, plan {index}, {source}"),
+                );
+            }
+        }
+    }
+}
+
+/// Randomized low-cardinality events that form runs, with high-cardinality
+/// inputs to the remaining aggregates and some missing sort values.
+pub(crate) fn run_corpus(seed: u64, rows: usize) -> Vec<String> {
+    let mut rng = Rng(seed);
+    (0..rows).map(|row| {
+        let kind = rng.pick(&KINDS);
+        let did = format!("did:plc:{}", rng.below(1400));
+        let micros = START_MICROS + row as u64 * 10_000_000_000;
+        let mut event = serde_json::json!({ "kind": kind, "did": did, "time_us": micros });
+        if kind == "commit" && rng.below(12) > 0 {
+            event["commit"] = serde_json::json!({
+                "operation": rng.pick(&OPERATIONS),
+                "collection": rng.pick(&COLLECTIONS),
+                "record": { "value": if rng.below(2) == 0 { Some(rng.below(7)) } else { None } },
+            });
+        }
+        event.to_string()
+    }).collect()
 }
