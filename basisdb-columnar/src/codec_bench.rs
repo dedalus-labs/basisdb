@@ -37,7 +37,7 @@ fn compare_zstd_q5() {
     let dir = tempfile::tempdir().unwrap();
     let packed = dir.path().join("packed.bdb");
     let legacy = dir.path().join("zstd.arrow");
-    let packed_bytes = ipc::write_segment(&segment, &packed).unwrap();
+    let (packed_bytes, _) = ipc::write_segment(&segment, &packed, None).unwrap();
     let fields: Vec<_> = segment
         .columns()
         .iter()
@@ -92,10 +92,14 @@ fn compare_zstd_q5() {
             .collect::<Vec<_>>()
     };
     let load_packed = || {
-        let reader = ipc::BatchReader::open(&packed, |field| {
-            let (path, _) = parse_column_name(field.name()).unwrap();
-            paths.contains(&path)
-        })
+        let reader = ipc::BatchReader::open(
+            &packed,
+            |field| {
+                let (path, _) = parse_column_name(field.name()).unwrap();
+                paths.contains(&path)
+            },
+            None,
+        )
         .unwrap();
         (0..reader.batches())
             .map(|index| {

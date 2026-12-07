@@ -16,6 +16,8 @@
 //! are the runs: maximal ranges of rows equal on every key column. Stability
 //! keeps arrival order within a run.
 
+use std::ops::Range;
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{Array, ArrayRef};
@@ -45,6 +47,19 @@ pub struct Order {
 }
 
 impl Order {
+    /// Builds an order from a key and its run ends, or `None` unless the
+    /// ends rise strictly to `rows` and are empty exactly when the key is.
+    pub(crate) fn new(key: Vec<(Path, ScalarType)>, ends: Vec<u32>, rows: usize) -> Option<Self> {
+        let rising = ends.windows(2).all(|pair| pair[0] < pair[1]);
+        let last = ends.last().map(|&end| end as usize);
+        let valid = match (key.is_empty(), last) {
+            (true, None) => true,
+            (false, Some(last)) => rising && ends[0] > 0 && last == rows,
+            _ => false,
+        };
+        valid.then_some(Self { key, ends })
+    }
+
     pub fn key(&self) -> &[(Path, ScalarType)] {
         &self.key
     }
@@ -52,6 +67,38 @@ impl Order {
     pub fn ends(&self) -> &[u32] {
         &self.ends
     }
+
+    /// Whether `(path, ty)` is a key column.
+    pub(crate) fn contains(&self, path: &[String], ty: ScalarType) -> bool {
+        self.key.iter().any(|(key, key_ty)| key == path && *key_ty == ty)
+    }
+
+    /// The runs of `rows`, counted from its start: a run that crosses either
+    /// end of the range is cut there.
+    pub(crate) fn slice(&self, rows: &Range<usize>) -> Self {
+        if self.key.is_empty() || rows.is_empty() {
+            return Self::default();
+        }
+        let ends = runs_within(&self.ends, rows)
+            .map(|run| u32::try_from(run.end - rows.start).unwrap_or(u32::MAX))
+            .collect();
+        Self { key: self.key.clone(), ends }
+    }
+}
+
+/// The runs that overlap `rows`, each cut to the range.
+pub(crate) fn runs_within<'a>(
+    ends: &'a [u32],
+    rows: &Range<usize>,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    let (start, end) = (rows.start, rows.end);
+    let first = ends.partition_point(|&run_end| run_end as usize <= start);
+    let mut run_start = first.checked_sub(1).map_or(0, |index| ends[index] as usize);
+    ends[first..].iter().map_while(move |&run_end| {
+        let run = run_start.max(start)..(run_end as usize).min(end);
+        run_start = run_end as usize;
+        (run.start < end).then_some(run)
+    })
 }
 
 /// The values a candidate column holds, so each row maps to a dense code.
@@ -351,5 +398,19 @@ mod tests {
         }
         assert_eq!(n.values().to_vec(), expected);
         assert_eq!(segment.order().ends(), [21, 42, 53, 64]);
+    }
+
+    #[test]
+    fn slices_runs_to_a_range() {
+        let order =
+            Order::new(vec![(vec!["k".into()], ScalarType::Str)], vec![3, 10, 12], 12).unwrap();
+        assert_eq!(order.slice(&(2..11)).ends(), [1, 8, 9]);
+        assert_eq!(order.slice(&(3..10)).ends(), [7]);
+        assert_eq!(order.slice(&(5..5)), Order::default());
+        let runs: Vec<_> = runs_within(order.ends(), &(0..12)).collect();
+        assert_eq!(runs, [0..3, 3..10, 10..12]);
+        assert!(Order::new(vec![], vec![4], 4).is_none());
+        assert!(Order::new(order.key.clone(), vec![3, 3, 12], 12).is_none());
+        assert!(Order::new(order.key.clone(), vec![3, 11], 12).is_none());
     }
 }

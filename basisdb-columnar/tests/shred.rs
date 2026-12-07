@@ -143,6 +143,7 @@ fn round_trips_every_leaf() {
         expected.sort();
         assert!(rows_of(&built.segment) == expected, "segment {index}");
         assert!(rows_of(&read) == expected, "segment {index} from disk");
+        assert_eq!(read.order(), built.segment.order(), "segment {index} keeps its runs");
         sorted += usize::from(!built.segment.order().key().is_empty());
         checked += chunk_lines.len();
     }

@@ -143,6 +143,8 @@ pub struct Segment {
     /// Sorted by path, then type.
     pub(crate) columns: Vec<Column>,
     pub(crate) order: Order,
+    /// One row per composite run, in the sort-key columns.
+    run_keys: Option<Box<Segment>>,
 }
 
 impl Segment {
@@ -186,13 +188,44 @@ impl Segment {
     }
 
     /// A segment of `columns` in the given row order, unsorted.
-    pub(crate) fn from_columns(rows: usize, columns: Vec<Column>) -> Self {
-        Self::with_order(rows, columns, Order::default())
+    #[cfg(test)]
+    pub(crate) fn from_columns(rows: usize, mut columns: Vec<Column>) -> Self {
+        columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
+        Self { rows, columns, order: Order::default(), run_keys: None }
     }
 
-    pub(crate) fn with_order(rows: usize, mut columns: Vec<Column>, order: Order) -> Self {
+    pub(crate) fn with_order(
+        rows: usize,
+        mut columns: Vec<Column>,
+        order: Order,
+    ) -> Result<Self, ArrowError> {
         columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
-        Self { rows, columns, order }
+        let run_keys = if let Some((_, previous)) = order.ends().split_last() {
+            let firsts: UInt32Array = std::iter::once(0).chain(previous.iter().copied()).collect();
+            let keys = columns
+                .iter()
+                .filter(|column| order.contains(&column.path, column.ty))
+                .map(|column| {
+                    let array = arrow_select::take::take(&column.array, &firsts, None)?;
+                    Ok(Column { path: column.path.clone(), ty: column.ty, array })
+                })
+                .collect::<Result<_, ArrowError>>()?;
+            Some(Box::new(Self {
+                rows: firsts.len(),
+                columns: keys,
+                order: Order::default(),
+                run_keys: None,
+            }))
+        } else {
+            None
+        };
+        Ok(Self { rows, columns, order, run_keys })
+    }
+
+    /// Key columns with one row per run in `order().ends()`. Key columns
+    /// omitted by a projected read are also absent here.
+    pub fn run_keys(&self) -> Option<&Self> {
+        self.run_keys.as_deref()
     }
 
     pub fn rows(&self) -> usize {
@@ -355,7 +388,7 @@ impl Shredder {
             .collect();
         columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
         let (columns, order) = sort::sort(rows, columns).map_err(ShredError::Sort)?;
-        Ok(Segment { rows, columns, order })
+        Segment::with_order(rows, columns, order).map_err(ShredError::Sort)
     }
 }
 
