@@ -86,6 +86,8 @@ pub(crate) enum KvCommand {
         end: Option<Vec<u8>>,
         retain_ms: u64,
     },
+    MigrateCatalog,
+    CatalogIngest(crate::ingest::CatalogIngest),
 }
 
 pub(crate) enum KvApplyResult {
@@ -97,6 +99,7 @@ pub(crate) enum KvApplyResult {
     Txn(TxnResponse),
     Compact(CompactResponse),
     Expired,
+    CatalogMigrated,
 }
 
 /// A clone shares the store, which a snapshot image reads while the applier goes on.
@@ -125,7 +128,7 @@ pub(crate) struct KvState {
     pub(crate) clients: BTreeMap<Slot, SocketAddr>,
     /// The highest incarnation each slot has been routed to; a lower one is never admitted again.
     pub(crate) incarnations: BTreeMap<Slot, u32>,
-    /// Every line ingested into each table, in log order.
+    /// Documents from legacy snapshots or WAL entries, pending migration.
     #[serde(default)]
     pub(crate) tables: BTreeMap<String, Vec<String>>,
     /// What each applied entry wrote, for watchers.
@@ -216,6 +219,10 @@ impl KvState {
             }
             KvCommand::Txn { client_id, sequence, txn } => {
                 self.apply_txn(index, client_id, sequence, txn, engine).await
+            }
+            KvCommand::MigrateCatalog => self.migrate_catalog(index, engine).await,
+            KvCommand::CatalogIngest(ingest) => {
+                self.apply_catalog_ingest(index, ingest, engine).await
             }
             KvCommand::Compact { below } => self.apply_compact(below, engine),
             KvCommand::ExpirePrefix { mut prefix, start, end, retain_ms } => {

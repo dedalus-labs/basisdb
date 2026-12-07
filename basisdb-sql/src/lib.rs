@@ -57,7 +57,7 @@ pub const JSONBENCH_TABLE: &str = "bluesky";
 /// Plans `statement` over the one benchmark table.
 pub fn plan(statement: &Statement) -> Result<Plan, Error> {
     let lookup =
-        |table: &str| (table == JSONBENCH_TABLE).then_some(catalog::TableSchema::Documents);
+        |table: &str| (table == JSONBENCH_TABLE).then_some(catalog::TableSchema::Documents(0));
     match bind(statement, &lookup)? {
         logical::Command::Query(logical) => Ok(lower(&logical)?),
         _ => Err(SqlError::Unsupported { construct: "statements other than SELECT".into() }.into()),

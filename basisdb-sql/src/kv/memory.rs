@@ -6,15 +6,14 @@
 //! An in-process store with no replication: the node's store type, with each
 //! commit at the next version.
 
-use std::collections::BTreeSet;
 use std::future;
 use std::sync::{Arc, Mutex};
 
-use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Events, SharedPin, Store, Txn};
+use basisdb_core::txn::Txn;
+use basisdb_mvcc::{Events, SharedPin, Store};
 
 use super::{Kv, KvError};
-use crate::serve::{Catalog, CatalogError};
+use crate::serve::Catalog;
 
 #[derive(Debug, Default)]
 pub struct Memory {
@@ -38,6 +37,7 @@ impl Memory {
 }
 
 impl Kv for Memory {
+    type Snapshot = SharedPin;
     fn snapshot(&self) -> impl Future<Output = Result<SharedPin, KvError>> + Send {
         let pin = self.store.pin_shared(self.store.applied());
         future::ready(pin.map_err(|e| KvError::Internal(e.to_string())))
@@ -56,13 +56,4 @@ impl Kv for Memory {
     }
 }
 
-/// An in-process store holds no ingested document tables.
-impl Catalog for Memory {
-    fn tables(&self) -> impl Future<Output = Result<BTreeSet<String>, CatalogError>> + Send {
-        future::ready(Ok(BTreeSet::new()))
-    }
-
-    fn scan(&self, table: &str) -> impl Future<Output = Result<Vec<Segment>, CatalogError>> + Send {
-        future::ready(Err(CatalogError::Internal(format!("{table} is not a document table"))))
-    }
-}
+impl Catalog for Memory {}

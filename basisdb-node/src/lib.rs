@@ -14,6 +14,7 @@ mod auth;
 mod browse;
 mod command;
 mod config;
+mod dataset;
 mod incarnation;
 mod ingest;
 mod listener;

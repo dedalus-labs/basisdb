@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use basisdb_mvcc::Value;
+use basisdb_core::Value;
 
 use super::{RowError, eval};
 use crate::logical::{LAgg, LExpr};

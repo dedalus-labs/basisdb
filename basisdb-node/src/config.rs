@@ -122,6 +122,8 @@ pub(crate) enum ConfigError {
     InvalidRetention,
     #[error("retention policy prefixes must not overlap")]
     OverlappingRetention,
+    #[error("a prefix retention policy overlaps the tenant catalog")]
+    CatalogRetention,
 }
 
 impl NodeConfig {
@@ -141,6 +143,12 @@ impl NodeConfig {
                 || policy.prefix.len() + 8 > crate::versioned::MAX_STORE_KEY_BYTES
             {
                 return Err(ConfigError::InvalidRetention);
+            }
+            if basisdb_core::keys::overlaps(
+                &basisdb_core::keys::prefix(policy.prefix.clone()),
+                &basisdb_core::catalog::tenant_span(),
+            ) {
+                return Err(ConfigError::CatalogRetention);
             }
             prefixes.push(policy.prefix.as_slice());
         }
@@ -191,11 +199,6 @@ impl NodeConfig {
     #[must_use]
     pub(crate) fn stale_dir(&self, incarnation: u32) -> PathBuf {
         Path::new(self.storage.data_dir.as_str()).join(format!("{STALE_PREFIX}{incarnation}"))
-    }
-
-    #[must_use]
-    pub(crate) fn tables_dir(&self) -> PathBuf {
-        Path::new(self.storage.data_dir.as_str()).join("tables")
     }
 }
 

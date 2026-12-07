@@ -7,8 +7,8 @@
 
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, DataType, ObjectName, ObjectType,
-    PrimaryKeyConstraint, Statement,
+    AlterTableOperation, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, DataType,
+    ObjectName, ObjectType, PrimaryKeyConstraint, Statement, TableConstraint,
 };
 
 use super::{ident_name, object_name};
@@ -20,36 +20,68 @@ use crate::logical::{Command, LType};
 const MAX_NAME: usize = 63;
 
 pub(super) fn create(create: &CreateTable) -> Result<Command, SqlError> {
-    // Only the name and columns may differ from a plain CREATE TABLE.
-    let plain =
+    let mut plain =
         CreateTableBuilder::new(create.name.clone()).columns(create.columns.clone()).build();
+    plain.constraints.clone_from(&create.constraints);
     if *create != plain {
-        return Err(unsupported("CREATE TABLE clauses other than a column list"));
+        return Err(unsupported("CREATE TABLE clauses other than columns and a primary key"));
     }
     let name = check_table_name(&create.name)?;
     let mut columns = Vec::with_capacity(create.columns.len());
-    let mut primary_key = None;
+    let mut primary_key = Vec::new();
     for (index, def) in create.columns.iter().enumerate() {
-        let (column, primary) = bind_column(def)?;
+        let (mut column, primary) = bind_column(def)?;
+        column.field = (index + 1).to_string();
         if columns.iter().any(|c: &ColumnDesc| c.name == column.name) {
             return Err(SqlError::DuplicateColumn(column.name));
         }
         if primary {
-            if primary_key.replace(index).is_some() {
+            if !primary_key.is_empty() {
                 return Err(SqlError::InvalidTableDefinition(format!(
                     "Table {name} declares more than one primary key."
                 )));
             }
-            if !matches!(column.ty, LType::Int | LType::Text) {
-                return Err(unsupported(format!("a primary key of type {}", column.ty)));
-            }
+            primary_key.push(index);
         }
         columns.push(column);
     }
-    let Some(primary_key) = primary_key else {
-        return Err(unsupported("a table without a primary key"));
-    };
-    Ok(Command::CreateTable(TableDesc { name, columns, primary_key }))
+    match create.constraints.as_slice() {
+        [] => {}
+        [TableConstraint::PrimaryKey(key)]
+            if primary_key.is_empty()
+                && key.name.is_none()
+                && key.index_name.is_none()
+                && key.index_type.is_none()
+                && key.include.is_empty()
+                && key.index_options.is_empty()
+                && key.characteristics.is_none() =>
+        {
+            for column in &key.columns {
+                if column.operator_class.is_some()
+                    || column.column.options != sqlparser::ast::OrderByOptions::default()
+                    || column.column.with_fill.is_some()
+                {
+                    return Err(unsupported("a primary key ordering or operator class"));
+                }
+                let sqlparser::ast::Expr::Identifier(column) = &column.column.expr else {
+                    return Err(unsupported("a primary key expression"));
+                };
+                let column = ident_name(column);
+                let index = columns
+                    .iter()
+                    .position(|c| c.name == column)
+                    .ok_or_else(|| SqlError::UnknownColumn(column.clone()))?;
+                if primary_key.contains(&index) {
+                    return Err(SqlError::DuplicateColumn(column));
+                }
+                columns[index].not_null = true;
+                primary_key.push(index);
+            }
+        }
+        _ => return Err(unsupported("table constraints other than one plain primary key")),
+    }
+    let next_field = i64::try_from(columns.len()).map_err(|_| unsupported("too many columns"))? + 1;
+    Ok(Command::CreateTable(TableDesc { name, id: 0, next_field, columns, primary_key }))
 }
 
 pub(super) fn drop(statement: &Statement) -> Result<Command, SqlError> {
@@ -129,5 +161,40 @@ fn bind_column(def: &ColumnDef) -> Result<(ColumnDesc, bool), SqlError> {
             other => return Err(unsupported(format!("the column option {other}"))),
         }
     }
-    Ok((ColumnDesc { name: ident_name(&def.name), ty, not_null }, primary))
+    Ok((
+        ColumnDesc {
+            name: ident_name(&def.name),
+            field: String::new(),
+            sql_type: def.data_type.to_string(),
+            ty,
+            not_null,
+        },
+        primary,
+    ))
+}
+
+pub(super) fn alter(alter: &sqlparser::ast::AlterTable) -> Result<Command, SqlError> {
+    use sqlparser::ast::RenameTableNameKind;
+    if alter.if_exists
+        || alter.only
+        || alter.location.is_some()
+        || alter.on_cluster.is_some()
+        || alter.table_type.is_some()
+    {
+        return Err(unsupported("ALTER TABLE modifiers"));
+    }
+    let name = object_name(&alter.name)?;
+    match alter.operations.as_slice() {
+        [AlterTableOperation::RenameTable { table_name: RenameTableNameKind::To(new) }] => {
+            Ok(Command::RenameTable { name, new: check_table_name(new)? })
+        }
+        [AlterTableOperation::RenameColumn { old_column_name, new_column_name }] => {
+            Ok(Command::RenameColumn {
+                name,
+                old: ident_name(old_column_name),
+                new: ident_name(new_column_name),
+            })
+        }
+        _ => Err(unsupported("ALTER TABLE operations other than renaming a table or column")),
+    }
 }

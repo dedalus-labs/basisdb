@@ -10,7 +10,7 @@ mod aggregate;
 mod eval;
 mod order;
 
-use basisdb_mvcc::Value;
+use basisdb_core::Value;
 
 pub(crate) use eval::{eval, to_value};
 
@@ -37,6 +37,10 @@ pub enum RowError {
     Unique { table: String, key: String },
     #[error("Table {0} already exists.")]
     DuplicateTable(String),
+    #[error("Column {0} already exists.")]
+    DuplicateColumn(String),
+    #[error("Column {0} does not exist.")]
+    UndefinedColumn(String),
     #[error("Table {0} does not exist.")]
     UndefinedTable(String),
     #[error("The statement changes {rows} rows. The limit is {limit}.")]
@@ -45,6 +49,8 @@ pub enum RowError {
     Conflict,
     #[error("The row engine cannot compute {0}.")]
     Unsupported(String),
+    #[error("The store could not read the snapshot: {0}")]
+    Read(String),
     #[error("A stored row or table description does not decode: {0}")]
     Corrupt(String),
 }
@@ -59,11 +65,14 @@ impl RowError {
             Self::NotNull { .. } => "23502",
             Self::Unique { .. } => "23505",
             Self::DuplicateTable(_) => "42P07",
+            Self::DuplicateColumn(_) => "42701",
+            Self::UndefinedColumn(_) => "42703",
             Self::UndefinedTable(_) => "42P01",
             Self::TooManyRows { .. } => "54000",
             Self::Conflict => "40001",
             Self::Unsupported(_) => "0A000",
             Self::Corrupt(_) => "XX000",
+            Self::Read(_) => "57P03",
         }
     }
 }

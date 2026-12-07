@@ -3,69 +3,19 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Tables of schemaless JSON documents.
-//!
-//! `KvState` holds every line ingested into a table, so tables snapshot,
-//! transfer and restore with the rest of the state machine. Segments are a
-//! per-node projection of those lines: each run of `SEAL_ROWS` rows seals into
-//! one segment file under `tables/<name>/`, at the same row boundaries on
-//! every replica. A scan reads the sealed segments plus one built from the
-//! unsealed tail, sealing any full run first.
+//! Legacy ingest replay, session fingerprints, and table name validation.
 
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
-
-use basisdb_columnar::segment::{InvalidLines, Segment, ShredError};
-use basisdb_columnar::store::{self, SegmentEntry, StoreError};
-use basisdb_sql::serve::{Catalog, CatalogError};
-use connectrpc::{ConnectError, ErrorCode};
+use basisdb_sql::serve::Catalog;
+use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
 
 use crate::command::{KvApplyResult, KvState};
-use crate::runtime::lock_std;
 use crate::service::KvApi;
 use crate::session::{MutationRequest, MutationResult};
 use crate::v1::validate_mutation_request;
 
-/// Rows per sealed segment.
-pub(crate) const SEAL_ROWS: usize = 65_536;
 const MAX_TABLE_NAME_BYTES: usize = 63;
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TableError {
-    #[error("Table {0} does not exist.")]
-    Unknown(String),
-    #[error(
-        "Table {table} has {applied} applied rows, fewer than the {cached} its segment cache holds."
-    )]
-    CacheAhead { table: String, cached: usize, applied: usize },
-    #[error("Segment {file} of table {table} holds {rows} rows, not {SEAL_ROWS}.")]
-    PartialSegment { table: String, file: String, rows: usize },
-    #[error("Reading or writing the segments of table {table}.")]
-    Store {
-        table: String,
-        #[source]
-        source: StoreError,
-    },
-    #[error(transparent)]
-    Shred(#[from] ShredError),
-    #[error("The segment builder stopped before it finished: {0}")]
-    Join(#[from] tokio::task::JoinError),
-}
-
-impl From<TableError> for ConnectError {
-    fn from(error: TableError) -> Self {
-        match error {
-            TableError::Unknown(_) => Self::not_found(error.to_string()),
-            TableError::CacheAhead { .. } => Self::unavailable(error.to_string()),
-            _ => Self::internal(error.to_string()),
-        }
-    }
-}
 
 /// Checks that `name` matches `^[a-z][a-z0-9_]{0,62}$`, so it is safe as a
 /// directory name and needs no quoting in SQL.
@@ -110,7 +60,7 @@ impl KvState {
 }
 
 /// A line holds no newline, so ending each with one keeps line boundaries in the digest.
-fn lines_sha256(lines: &[String]) -> [u8; 32] {
+pub(crate) fn lines_sha256(lines: &[String]) -> [u8; 32] {
     let mut digest = Sha256::new();
     for line in lines {
         digest.update(line);
@@ -119,134 +69,4 @@ fn lines_sha256(lines: &[String]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// A table's sealed segments, loaded from disk on its first scan.
-type Sealed = Arc<StdMutex<Option<Vec<Segment>>>>;
-
-/// The sealed segments of every table this node has scanned.
-pub(crate) struct SegmentCache {
-    dir: PathBuf,
-    tables: StdMutex<HashMap<String, Sealed>>,
-}
-
-impl SegmentCache {
-    pub(crate) fn new(dir: PathBuf) -> Self {
-        Self { dir, tables: StdMutex::new(HashMap::new()) }
-    }
-
-    /// Every applied row of `table`, as segments. One blocking thread extends the table's
-    /// segments and persists them under its lock, so a cancelled query never leaves half a catalog.
-    pub(crate) async fn scan(
-        &self,
-        table: &str,
-        state: &Arc<RwLock<KvState>>,
-    ) -> Result<Vec<Segment>, TableError> {
-        let sealed = lock_std(&self.tables).entry(table.to_owned()).or_default().clone();
-        let (dir, table, state) = (self.dir.join(table), table.to_owned(), state.clone());
-        tokio::task::spawn_blocking(move || extend(&dir, &table, &state, &sealed)).await?
-    }
-}
-
-fn extend(
-    dir: &Path,
-    table: &str,
-    state: &RwLock<KvState>,
-    sealed: &StdMutex<Option<Vec<Segment>>>,
-) -> Result<Vec<Segment>, TableError> {
-    let mut slot = lock_std(sealed);
-    let sealed = match &mut *slot {
-        Some(sealed) => sealed,
-        None => slot.insert(load(dir, table)?),
-    };
-    loop {
-        let start = sealed.len() * SEAL_ROWS;
-        let lines = rows_from(state, table, start)?;
-        let full = lines.len() == SEAL_ROWS;
-        let segment = Segment::build(&lines, start + 1, InvalidLines::Reject)?.segment;
-        if !full {
-            return Ok(sealed.iter().cloned().chain([segment]).collect());
-        }
-        persist(dir, table, sealed.len(), &segment)?;
-        sealed.push(segment);
-    }
-}
-
-impl Catalog for KvApi {
-    async fn tables(&self) -> Result<BTreeSet<String>, CatalogError> {
-        let range = self.table_range();
-        range.runtime.read_index().await.map_err(|error| match error.code {
-            ErrorCode::Internal => CatalogError::Internal(error.to_string()),
-            _ => CatalogError::Unavailable(error.to_string()),
-        })?;
-        Ok(range.state.read().await.tables.keys().cloned().collect())
-    }
-
-    async fn scan(&self, table: &str) -> Result<Vec<Segment>, CatalogError> {
-        let range = self.table_range();
-        range.tables.scan(table, &range.state).await.map_err(|error| match error {
-            TableError::CacheAhead { .. } => CatalogError::Unavailable(error.to_string()),
-            _ => CatalogError::Internal(error.to_string()),
-        })
-    }
-}
-
-/// Up to `SEAL_ROWS` lines of `table` from row `start`, copied so the state
-/// lock is not held while they shred.
-fn rows_from(
-    state: &RwLock<KvState>,
-    table: &str,
-    start: usize,
-) -> Result<Vec<String>, TableError> {
-    let state = state.blocking_read();
-    let lines = state.tables.get(table).ok_or_else(|| TableError::Unknown(table.to_owned()))?;
-    let end = lines.len().min(start + SEAL_ROWS);
-    let rows = lines.get(start..end).ok_or_else(|| TableError::CacheAhead {
-        table: table.to_owned(),
-        cached: start,
-        applied: lines.len(),
-    })?;
-    Ok(rows.to_vec())
-}
-
-fn segment_file(index: usize) -> String {
-    format!("segment-{index:06}.arrow")
-}
-
-/// The sealed segments in `dir`, or none if the cache was never written.
-fn load(dir: &Path, table: &str) -> Result<Vec<Segment>, TableError> {
-    let store_error = |source| TableError::Store { table: table.to_owned(), source };
-    let catalog = match store::read_catalog(dir) {
-        Ok(catalog) => catalog,
-        Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(error) => return Err(store_error(error)),
-    };
-    catalog
-        .segments
-        .iter()
-        .map(|entry| {
-            if entry.rows != SEAL_ROWS {
-                return Err(TableError::PartialSegment {
-                    table: table.to_owned(),
-                    file: entry.file.clone(),
-                    rows: entry.rows,
-                });
-            }
-            store::read_segment(&dir.join(&entry.file), None).map_err(store_error)
-        })
-        .collect()
-}
-
-/// Writes sealed segment `index`, then a catalog that lists it.
-fn persist(dir: &Path, table: &str, index: usize, segment: &Segment) -> Result<(), TableError> {
-    let store_error = |source| TableError::Store { table: table.to_owned(), source };
-    fs_err::create_dir_all(dir).map_err(|error| store_error(error.into()))?;
-    store::write_segment(segment, &dir.join(segment_file(index))).map_err(store_error)?;
-    let catalog = store::Catalog {
-        segments: (0..=index)
-            .map(|index| SegmentEntry { file: segment_file(index), rows: SEAL_ROWS })
-            .collect(),
-        skipped_lines: 0,
-    };
-    store::write_catalog(dir, &catalog).map_err(store_error)
-}
+impl Catalog for KvApi {}
