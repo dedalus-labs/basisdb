@@ -5,7 +5,7 @@
 
 //! Protocol-level data structures shared between services.
 
-use basisdb_core::SharedString;
+use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
 
 /// Generated ConnectRPC protocol types and clients.
@@ -16,8 +16,8 @@ pub mod generated {
 
 /// Identifies a tenant within the global system.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct TenantId(pub SharedString);
+pub struct TenantId(pub ArcStr);
 
 /// A thin wrapper for user-supplied database names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct DatabaseName(pub SharedString);
+pub struct DatabaseName(pub ArcStr);

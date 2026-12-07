@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use basisdb_core::SharedString;
+use arcstr::ArcStr;
 use basisdb_storage::StorageOptions;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -160,8 +160,8 @@ impl Cluster {
                 run_store_dir: options.runs.clone(),
                 retention: options.retention.clone(),
                 storage: StorageOptions {
-                    name: SharedString::literal("test"),
-                    data_dir: SharedString::from(dir.join(id.to_string()).to_string_lossy()),
+                    name: arcstr::literal!("test"),
+                    data_dir: ArcStr::from(dir.join(id.to_string()).to_string_lossy()),
                 },
                 consensus: crate::raft_config(slot),
                 durability: Durability::Stable,

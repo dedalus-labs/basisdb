@@ -18,7 +18,7 @@ name = "bdb-sqlcheck"
 path = "src/bin/bdb-sqlcheck.rs"
 
 [dependencies]
-basisdb-core = { workspace = true }
+fs-err = { workspace = true }
 basisdb-mvcc = { workspace = true }
 basisdb-sql = { workspace = true }
 clap = { workspace = true }
@@ -33,5 +33,6 @@ tokio = { workspace = true }
 tokio-postgres = "0.7"
 
 [dev-dependencies]
+basisdb-core = { workspace = true }
 hegeltest = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

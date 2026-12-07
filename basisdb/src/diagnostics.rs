@@ -12,7 +12,7 @@ use textwrap::{WordSeparator, WordSplitter};
 ///
 /// This mirrors the approach used by the `uv` toolchain, giving us opinionated defaults while
 /// keeping the hook installable from any binary early in `main`.
-pub fn install_diagnostics() -> Result<()> {
+pub(crate) fn install_diagnostics() -> Result<()> {
     miette::set_hook(Box::new(|_| {
         Box::new(
             miette::MietteHandlerOpts::new()

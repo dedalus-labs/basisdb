@@ -13,18 +13,9 @@ homepage = { workspace = true }
 workspace = true
 
 [dependencies]
-arcstr = { workspace = true }
-fs-err = { workspace = true }
-miette = { workspace = true }
-textwrap = { workspace = true }
-tracing = { workspace = true }
 serde = { workspace = true }
-
-[target.'cfg(loom)'.dependencies]
-loom = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
 
 [dev-dependencies]
-loom = { workspace = true }
-
-[features]
-default = []
+hegeltest = { workspace = true }

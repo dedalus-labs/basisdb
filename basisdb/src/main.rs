@@ -7,10 +7,13 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod config;
+mod diagnostics;
 
 use std::path::PathBuf;
 
-use basisdb_core::{fs, install_diagnostics};
+use fs_err as fs;
+
+use crate::diagnostics::install_diagnostics;
 use clap::{Parser, Subcommand};
 use miette::{Context, IntoDiagnostic, Result};
 use tracing_subscriber::prelude::*;

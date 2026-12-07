@@ -13,6 +13,7 @@ homepage = { workspace = true }
 workspace = true
 
 [dependencies]
+basisdb-core = { workspace = true }
 crossbeam-skiplist = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use basisdb_core::SharedString;
+use arcstr::ArcStr;
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ConsensusConfig;
 use thiserror::Error;
@@ -173,7 +173,7 @@ impl NodeConfig {
         let dir =
             Path::new(self.storage.data_dir.as_str()).join(RANGES_DIR).join(range.to_string());
         let mut config = self.clone();
-        config.storage.data_dir = SharedString::from(dir.to_string_lossy().into_owned());
+        config.storage.data_dir = ArcStr::from(dir.to_string_lossy().into_owned());
         config
     }
 

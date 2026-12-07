@@ -17,51 +17,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crossbeam_skiplist::SkipMap;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::txn::{self, Compare, Conflict, Op, Response, Txn, TxnOutcome};
 use crate::value::Value;
 
-/// On one Raft range this is the applying log index.
-pub type Version = u64;
+pub use basisdb_core::record::{Event, KeyValue, Page, Record, Version};
 
 pub(crate) type Versioned = (Vec<u8>, Reverse<Version>);
 pub(crate) type VersionedRange = (Bound<Versioned>, Bound<Versioned>);
 pub(crate) type Entry<'a> = crossbeam_skiplist::map::Entry<'a, Versioned, Option<Record>>;
-
-/// A key's value and etcd's per-key metadata. The entry's own version is its
-/// mod revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Record {
-    pub value: Value,
-    /// The version of the put that created the key since its last delete.
-    pub create_revision: Version,
-    /// Puts since creation: 1 for the creating put.
-    pub version: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyValue {
-    pub key: Vec<u8>,
-    pub mod_revision: Version,
-    pub record: Record,
-}
-
-/// Live keys in key order, and whether the limit cut off more.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Page {
-    pub kvs: Vec<KeyValue>,
-    pub more: bool,
-}
-
-/// One put, or a delete when `record` is `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub key: Vec<u8>,
-    pub revision: Version,
-    pub record: Option<Record>,
-}
 
 /// Whether `apply` returns the events it wrote. A caller with no reader for
 /// them skips the copies.

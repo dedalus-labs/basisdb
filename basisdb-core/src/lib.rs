@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Shared infrastructure used across BasisDB crates.
+//! The shared data model and pure operations used by BasisDB dialects.
 
-pub mod diagnostics;
-pub mod fs;
-pub mod strings;
-pub mod sync;
+pub mod catalog;
+pub mod json_update;
+pub mod keys;
+pub mod mutation;
+pub mod record;
+pub mod txn;
+pub mod value;
+pub mod write;
 
-pub use diagnostics::install_diagnostics;
-pub use strings::SharedString;
+pub use mutation::{MAX_VALUE_BYTES, Mutation};
+pub use value::{JsonError, OrderedF64, PathError, PathSeg, Value};

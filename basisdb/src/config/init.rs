@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use basisdb_core::fs;
+use fs_err as fs;
 use miette::{Context, IntoDiagnostic, Result};
 use serde::Serialize;
 

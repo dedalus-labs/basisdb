@@ -27,7 +27,7 @@ is `basisdb.toml`.
 | Path | Responsibility |
 | --- | --- |
 | `basisdb/` | `bdb` executable and configuration loading |
-| `basisdb-core/` | Shared filesystem, string, and synchronization utilities |
+| `basisdb-core/` | Core values, transactions, ordered keys, and dataset descriptions |
 | `basisdb-node/` | Replicated KV service, Raft runtime, and peer transport |
 | `basisdb-proto/` | Protobuf definitions and generated Connect RPC types |
 | `basisdb-storage/` | Storage configuration |

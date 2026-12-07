@@ -5,7 +5,7 @@
 
 use std::net::Ipv4Addr;
 
-use basisdb_core::SharedString;
+use arcstr::ArcStr;
 use basisdb_storage::StorageOptions;
 use connectrpc::ErrorCode;
 use connectrpc::client::stream_iter;
@@ -237,8 +237,8 @@ fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<N
         run_store_dir: None,
         retention: Vec::new(),
         storage: StorageOptions {
-            name: SharedString::literal("test"),
-            data_dir: SharedString::from(dir.to_string_lossy()),
+            name: arcstr::literal!("test"),
+            data_dir: ArcStr::from(dir.to_string_lossy()),
         },
         consensus: crate::raft_config(slot),
         durability: Durability::Stable,
