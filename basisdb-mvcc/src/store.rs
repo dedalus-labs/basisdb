@@ -136,6 +136,33 @@ impl Store {
         if version <= last {
             return Err(Conflict::VersionNotIncreasing { version, last });
         }
+        self.apply_from(version, last, txn, events)
+    }
+
+    /// Apply a resolved transaction after all earlier overlapping work. The
+    /// caller must prevent overlapping reads at or after `version` until
+    /// this transaction has materialized.
+    pub fn apply_resolved(
+        &self,
+        version: Version,
+        txn: Txn,
+        events: Events,
+    ) -> Result<TxnOutcome, Conflict> {
+        #[cfg(debug_assertions)]
+        let _applier = Applier::enter(&self.applying);
+        let Some(before) = version.checked_sub(1) else {
+            return Err(Conflict::VersionNotIncreasing { version, last: 0 });
+        };
+        self.apply_from(version, before, txn, events)
+    }
+
+    fn apply_from(
+        &self,
+        version: Version,
+        last: Version,
+        txn: Txn,
+        events: Events,
+    ) -> Result<TxnOutcome, Conflict> {
         txn::check_refs(&txn.success)?;
         txn::check_refs(&txn.failure)?;
         txn::check_writes(&txn.success)?;
@@ -186,7 +213,7 @@ impl Store {
         let mut events = events.unwrap_or_default();
         // Stable, so the keys one op writes keep their order.
         events.sort_by(|a, b| a.key.cmp(&b.key));
-        self.applied.store(version, Ordering::Release);
+        self.applied.fetch_max(version, Ordering::Release);
         self.reclaim();
         Ok(TxnOutcome { succeeded, responses, events })
     }
