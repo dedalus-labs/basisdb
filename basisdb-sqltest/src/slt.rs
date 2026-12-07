@@ -138,7 +138,7 @@ enum Verdict {
 /// Runs every record of `path` on a fresh session, adding each refusal's
 /// reason to `reasons`.
 pub fn run_file(path: &Path, reasons: &mut Reasons) -> Result<FileReport, SltError> {
-    let script = trim_conditions(&basisdb_core::fs::read_to_string(path)?);
+    let script = trim_conditions(&fs_err::read_to_string(path)?);
     let name = path.display().to_string();
     let records = sqllogictest::parse_with_name::<DefaultColumnType>(&script, name)?;
     let mut runner = Runner::new(|| async { Ok(Session(InProcess::new()?)) });

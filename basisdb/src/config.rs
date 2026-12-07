@@ -14,13 +14,14 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use basisdb_core::{SharedString, fs};
+use arcstr::ArcStr;
 use basisdb_node::{
     AdminToken, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey, RetentionPolicy,
     Rollback, Slot, StoreConfig, TokenDigest, raft_config,
 };
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ReadOnly;
+use fs_err as fs;
 use miette::{Context, IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 
@@ -333,8 +334,8 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         run_store_dir: config.storage.run_store_dir,
         retention,
         storage: StorageOptions {
-            name: SharedString::from("default"),
-            data_dir: SharedString::from(config.storage.data_dir),
+            name: ArcStr::from("default"),
+            data_dir: ArcStr::from(config.storage.data_dir),
         },
         consensus: raft_config(slot).with_read_only(config.consensus.read.into()),
         durability,

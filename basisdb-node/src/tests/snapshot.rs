@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use arcstr::ArcStr;
 use axum::Router;
-use basisdb_core::SharedString;
 use basisdb_storage::StorageOptions;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -81,8 +81,8 @@ impl LateCluster {
                 run_store_dir: None,
                 retention: Vec::new(),
                 storage: StorageOptions {
-                    name: SharedString::literal("test"),
-                    data_dir: SharedString::from(
+                    name: arcstr::literal!("test"),
+                    data_dir: ArcStr::from(
                         cluster.dir.path().join(id.to_string()).to_string_lossy(),
                     ),
                 },

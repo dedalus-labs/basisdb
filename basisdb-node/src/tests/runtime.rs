@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use basisdb_core::SharedString;
+use arcstr::ArcStr;
 use basisdb_proto::generated::basisdb::kv::v1::{RegisterSessionResponse, TxnRequest};
 use basisdb_storage::StorageOptions;
 use basisdb_wal::{Corruption, Lsn, RecordKind, Wal, WalError, WalOptions};
@@ -270,8 +270,8 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         run_store_dir: None,
         retention: Vec::new(),
         storage: StorageOptions {
-            name: SharedString::literal("test"),
-            data_dir: SharedString::from(path.to_string_lossy()),
+            name: arcstr::literal!("test"),
+            data_dir: ArcStr::from(path.to_string_lossy()),
         },
         consensus: crate::raft_config(slot),
         durability: Durability::Stable,

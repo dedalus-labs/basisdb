@@ -14,7 +14,7 @@ description = "BasisDB Connect RPC protocol types"
 workspace = true
 
 [dependencies]
-basisdb-core = { workspace = true }
+arcstr = { workspace = true }
 serde = { workspace = true }
 buffa = { workspace = true }
 connectrpc = { workspace = true }

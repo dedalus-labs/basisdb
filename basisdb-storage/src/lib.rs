@@ -35,7 +35,7 @@ mod snapshots;
 mod span;
 mod writer;
 
-use basisdb_core::SharedString;
+use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
 
 pub use checkpoint::RunCheckpoint;
@@ -54,16 +54,13 @@ pub type Revision = basisdb_mvcc::Version;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageOptions {
     /// Human-readable identifier for the backing store.
-    pub name: SharedString,
+    pub name: ArcStr,
     /// Path to the underlying data directory.
-    pub data_dir: SharedString,
+    pub data_dir: ArcStr,
 }
 
 impl Default for StorageOptions {
     fn default() -> Self {
-        Self {
-            name: SharedString::literal("default"),
-            data_dir: SharedString::literal("/var/lib/basisdb"),
-        }
+        Self { name: arcstr::literal!("default"), data_dir: arcstr::literal!("/var/lib/basisdb") }
     }
 }

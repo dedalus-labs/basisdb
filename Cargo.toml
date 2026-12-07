@@ -97,7 +97,6 @@ twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash3_
 quick_cache = "0.7"
 
 # Testing - concurrency
-loom = "0.7.2"
 
 # Testing - property-based & state machine
 hegeltest = "=0.54.2"

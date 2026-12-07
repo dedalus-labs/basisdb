@@ -13,7 +13,7 @@ homepage = { workspace = true }
 workspace = true
 
 [dependencies]
-basisdb-core = { workspace = true }
+arcstr = { workspace = true }
 basisdb-mvcc = { workspace = true }
 crc32fast = { workspace = true }
 crossbeam-skiplist = { workspace = true }
