@@ -191,7 +191,7 @@ class LivenessRules:
         try:
             run(0, lambda url: txn(url, empty_request()), FILL)
             at = run(0, lambda url: progress(url, FILL), FILL)
-            request = {"revision": str(at.applied), "rangeId": str(at.range_id)}
+            request = {"revision": str(at.snapshot), "rangeId": str(at.range_id)}
             run(
                 0,
                 lambda url: rpc(url, "Compact", request, refused=("is compacted",)),
@@ -259,11 +259,11 @@ class LivenessRules:
                 at = run(0, lambda url: progress(url, start), start)
             except Unavailable:
                 return False
-            digests = agree(at.applied, group.range_id)
-            outcome.update(revision=at.applied, digests=digests)
+            digests = agree(at.snapshot, group.range_id)
+            outcome.update(revision=at.snapshot, digests=digests)
             if not set(group.voters + group.learners).issubset(digests):
                 return False
-            check_agreement(at.applied, digests, "Replicas are compared after faults stop")
+            check_agreement(at.snapshot, digests, "Replicas are compared after faults stop")
             return True
 
         properties.always(
