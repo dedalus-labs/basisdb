@@ -213,7 +213,7 @@ impl<I: Io> Ready<I> {
             Input::SnapshotReport(to, outcome) => self.node.report_snapshot(to, outcome),
             Input::ReadIndex(reply) => self.waiting.reads.push(reply),
             Input::Configure(change, reply) => self.configure(&change, reply),
-            Input::Transfer(target, reply) => self.transfer(target, reply),
+            Input::Transfer(target, term, reply) => self.transfer(target, term, reply),
             Input::CaughtUp(learner, reply) => {
                 let commit = self.node.commit_index();
                 self.waiting.catch_ups.push((learner, commit, reply));
@@ -283,7 +283,16 @@ impl<I: Io> Ready<I> {
         }
     }
 
-    fn transfer(&mut self, target: NodeId, reply: Reply<Option<NodeId>>) {
+    fn transfer(&mut self, target: NodeId, term: Option<Term>, reply: Reply<Option<NodeId>>) {
+        if let Some(term) = term {
+            if reply.is_closed() {
+                return;
+            }
+            if let Err(error) = self.transfer_target(target, term) {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
         match self.node.transfer_leadership(target) {
             Ok(effects) => {
                 self.route(effects, true);
@@ -296,6 +305,32 @@ impl<I: Io> Ready<I> {
                 let _ = reply.send(Err(Refusal::Transfer(error)));
             }
         }
+    }
+
+    fn transfer_target(&self, target: NodeId, term: Term) -> Result<(), Refusal> {
+        let node = &self.node;
+        if !node.is_leader() {
+            return Err(Refusal::NotLeader(node.leader()));
+        }
+        if node.term() != term {
+            return Err(Refusal::LeadershipChanged);
+        }
+        let configuration = node.configuration();
+        let log = &node.persistent().log;
+        if configuration.is_joint() || log.pending_config_index(node.commit_index()).is_some() {
+            return Err(Refusal::Applied(connectrpc::ConnectError::aborted(
+                "range membership is changing",
+            )));
+        }
+        if !configuration.is_voter(target) {
+            return Err(Refusal::Transfer(dedalus_raft::TransferError::TargetNotVoter));
+        }
+        if node.match_index(target).is_none_or(|matched| matched < node.commit_index()) {
+            return Err(Refusal::Applied(connectrpc::ConnectError::aborted(
+                "transfer target is behind the committed log",
+            )));
+        }
+        Ok(())
     }
 
     /// A synced snapshot covers `index`, so the log may drop entries through it and the applier

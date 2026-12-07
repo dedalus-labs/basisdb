@@ -11,12 +11,14 @@
 
 mod admin;
 mod auth;
+mod balance;
 mod browse;
 mod command;
 mod config;
 mod incarnation;
 mod ingest;
 mod listener;
+mod load;
 mod metrics;
 mod range;
 mod read_store;
@@ -42,6 +44,7 @@ mod watch;
 pub use auth::RaftKey;
 pub use config::{NodeConfig, RetentionPolicy, STALE_PREFIX, StoreConfig, raft_config};
 pub use incarnation::{Durability, IncarnationError, IncarnationStore, MemberId, Rollback, Slot};
+pub use load::LoadThresholds;
 pub use recover::{Recovered, force_new_cluster};
 pub use tls::TlsConfig;
 pub use token::{

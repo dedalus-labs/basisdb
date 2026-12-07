@@ -67,6 +67,7 @@ data_dir = "{data}"
 disk = "stable"
 
 [cluster]
+observe_load = true
 raft_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 peers = [{peers}]
 
@@ -124,6 +125,7 @@ async fn invariant_readyz_waits_for_a_leader_and_metrics_need_the_token() -> Res
         r#"basisdb_range_applied_index{range="1"}"#,
         r#"basisdb_range_commit_index{range="1"}"#,
         r#"basisdb_range_is_leader{range="1"} 1"#,
+        r#"basisdb_range_load_samples{range="1"} 1"#,
     ] {
         assert!(metrics.contains(series), "{series} missing from:\n{metrics}");
     }
@@ -134,6 +136,13 @@ async fn invariant_readyz_waits_for_a_leader_and_metrics_need_the_token() -> Res
         })
         .ok_or("no proposal count for range 1")?;
     assert!(proposals.parse::<u64>()? >= 1, "the write's proposal was not counted");
+    for prefix in [
+        r#"basisdb_range_load_requests_per_second{range="1"} "#,
+        r#"basisdb_range_load_cpu_seconds_per_second{range="1"} "#,
+    ] {
+        let rate = metrics.lines().find_map(|line| line.strip_prefix(prefix)).ok_or(prefix)?;
+        assert!(rate.parse::<f64>()? > 0.0, "{prefix} did not count the transaction");
+    }
     Ok(())
 }
 

@@ -24,6 +24,7 @@ use super::{Input, RaftRuntime, RuntimeError, Shared, Status};
 use crate::command::KvState;
 use crate::config::{NodeConfig, STALE_PREFIX};
 use crate::incarnation::{Boot, MemberId};
+use crate::load::Load;
 use crate::range::RangeId;
 use crate::store::{RaftStore, RaftWal, Staged, sync_dir};
 use crate::transport::PeerTransport;
@@ -116,6 +117,13 @@ impl RaftRuntime {
             clients: StdRwLock::new(clients),
             failed: AtomicBool::new(false),
             status: watch::Sender::new(Status::of(&node)),
+            load: config.observe_load.then(|| {
+                StdMutex::new(Load::new(
+                    tokio::time::Instant::now(),
+                    getrandom::u64().unwrap_or(1),
+                    config.load_thresholds,
+                ))
+            }),
             ended: watch::Sender::new(false),
             stopped: StdMutex::new(None),
         });

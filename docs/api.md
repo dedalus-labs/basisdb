@@ -194,6 +194,30 @@ token. Every series carries a `range` label:
 | `basisdb_range_is_leader` | 1 while this node leads the range. |
 | `basisdb_range_proposal_duration_seconds` | A histogram of the time from proposing a write to its result. |
 
+Set `observe_load = true` under `[cluster]` to collect advisory leader load
+metrics. Observations cover point reads, versioned range reads, and newly
+applied Put, Delete, Txn and Ingest commands from the current leader. The rates
+decay with a 10-second time constant.
+Set either or both `[cluster.load_thresholds]` limits to track sustained
+overload. A single limit exceeded for ten continuous seconds makes a split
+candidate ready. A drop below all limits or a new leader term resets the timer.
+Set `balance_leaders = true` on the cluster's nodes to allow automatic transfers
+among the current voters. The metadata leader coordinates when a metadata
+group is available. A static-layout cluster uses its first range's leader.
+The coordinator requires fresh coverage from its voters and moves leadership
+only when projected imbalance falls. Enable the same thresholds on every
+participating node.
+
+| Metric | Meaning |
+|---|---|
+| `basisdb_range_load_requests_per_second` | Decaying rate of observed requests. |
+| `basisdb_range_load_cpu_seconds_per_second` | Decaying rate of CPU time on the threads executing observed work. |
+| `basisdb_range_load_samples` | Number of recent requests retained, up to 20. |
+| `basisdb_range_load_hot_key` | 1 if a single point key accounts for more than half of a full sample. |
+| `basisdb_range_load_split_candidate` | 1 if a full sample shows a whole-key boundary with at least one fifth of the work exclusive to each side and has no dominant point key. |
+| `basisdb_range_load_split_ready` | 1 if a split candidate follows ten continuous seconds above a configured load limit. |
+| `basisdb_balanced_leader_transfers_total` | Confirmed automatic transfers on this coordinator since startup. |
+
 ## KvService
 
 Keys live in namespaces. A namespace is 1 to 255 bytes, a key is 1 to 1024 bytes, and a value is at

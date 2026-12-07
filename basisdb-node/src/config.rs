@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::RaftKey;
 use crate::incarnation::{Durability, MemberId, Slot};
+use crate::load::LoadThresholds;
 use crate::range::RangeId;
 use crate::token::ClientAuth;
 use crate::transport::MAX_IN_FLIGHT_PER_PEER;
@@ -61,6 +62,12 @@ pub struct NodeConfig {
     pub join: bool,
     /// Keys where one range ends and the next begins; none serves one range.
     pub split_keys: Vec<Vec<u8>>,
+    /// Collect advisory per-range leader load measurements.
+    pub observe_load: bool,
+    /// Move leadership in response to measured cluster load.
+    pub balance_leaders: bool,
+    /// Optional limits for reporting a sustained range overload.
+    pub load_thresholds: LoadThresholds,
     /// Applied entries past the last snapshot that trigger the next one.
     pub snapshot_entries: u64,
     /// Log entries kept behind each snapshot, so a follower that lags by fewer catches up from
@@ -122,11 +129,21 @@ pub(crate) enum ConfigError {
     InvalidRetention,
     #[error("retention policy prefixes must not overlap")]
     OverlappingRetention,
+    #[error("range load thresholds must be finite and positive")]
+    InvalidLoadThresholds,
+    #[error("leader balancing requires load observation and at least one load threshold")]
+    MissingBalanceObservation,
 }
 
 impl NodeConfig {
     /// Refuse a configuration whose peers miss this node's own address or name one twice.
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if !self.load_thresholds.is_valid() {
+            return Err(ConfigError::InvalidLoadThresholds);
+        }
+        if self.balance_leaders && (!self.observe_load || self.load_thresholds.is_empty()) {
+            return Err(ConfigError::MissingBalanceObservation);
+        }
         if self.snapshot_entries == 0 {
             return Err(ConfigError::ZeroSnapshotEntries);
         }

@@ -29,6 +29,10 @@ impl SessionState {
     pub(crate) fn new(now_ms: u64) -> Self {
         Self { last_active_ms: now_ms, ..Self::default() }
     }
+
+    pub(crate) fn precedes(&self, sequence: u64) -> bool {
+        self.sequence < sequence
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

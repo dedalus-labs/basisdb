@@ -27,7 +27,9 @@ use super::{RuntimeError, Shared};
 use crate::command::{KvApplyResult, KvCommand, KvEntry, KvState};
 use crate::config::NodeConfig;
 use crate::incarnation::Slot;
+use crate::load::{self, Footprint};
 use crate::snapshot::Image;
+use crate::v1::namespace_key;
 
 pub(super) struct Applier {
     pub(super) executor: tokio::runtime::Handle,
@@ -107,7 +109,7 @@ impl Applier {
             if index <= self.applied {
                 continue;
             }
-            let result = self.apply_one(index, &command, leading)?;
+            let result = self.apply_one(index, term, &command, leading)?;
             if let Some((waited, reply)) = self.waiters.remove(&index) {
                 let _ = reply.send(answer(waited, term, result));
             }
@@ -206,16 +208,23 @@ impl Applier {
     fn apply_one(
         &mut self,
         index: LogIndex,
+        term: Term,
         command: &Command,
         leading: bool,
     ) -> Result<Result<KvApplyResult, connectrpc::ConnectError>, RuntimeError> {
         // The apply thread runs each command to completion before releasing the state.
+        let observe = self.shared.load_term() == Some(term)
+            && self.waiters.get(&index).is_some_and(|(waited, _)| *waited == term);
         let applied = self.executor.block_on(apply_entry(
             &mut self.state.blocking_write(),
             index,
             command,
             self.runs.as_mut().map(|runs| &mut runs.engine),
+            observe,
         ));
+        if let Some((cpu, footprint)) = applied.load {
+            self.shared.record_load(term, cpu, footprint);
+        }
         if let Err(error) = &applied.result
             && error.source_arc().is_some_and(|source| source.is::<basisdb_storage::Error>())
         {
@@ -315,6 +324,7 @@ struct Applied {
     before: LogIndex,
     after: LogIndex,
     route: Option<(Slot, SocketAddr, SocketAddr)>,
+    load: Option<(f64, Footprint)>,
     result: Result<KvApplyResult, ConnectError>,
 }
 
@@ -323,11 +333,12 @@ async fn apply_entry(
     index: LogIndex,
     command: &Command,
     engine: Option<&mut basisdb_storage::Engine>,
+    observe: bool,
 ) -> Applied {
     let before = state.read_store().applied();
     let Ok(entry) = postcard::from_bytes::<KvEntry>(&command.0) else {
         let result = Err(ConnectError::internal("invalid Raft command payload"));
-        return Applied { before, after: before, route: None, result };
+        return Applied { before, after: before, route: None, load: None, result };
     };
     let route = match &entry.command {
         KvCommand::SetPeer { slot, raft_addr, client_addr, .. } => {
@@ -335,6 +346,36 @@ async fn apply_entry(
         }
         _ => None,
     };
-    let result = state.apply_command(index, entry, engine).await;
-    Applied { before, after: state.read_store().applied(), route, result }
+    let footprint = observe.then(|| new_request(state, &entry.command)).flatten();
+    let mut cpu = 0.0;
+    let result = load::measure(
+        state.apply_command(index, entry, engine),
+        footprint.as_ref().map(|_| &mut cpu),
+    )
+    .await;
+    let load = if result.is_ok() { footprint.map(|footprint| (cpu, footprint)) } else { None };
+    Applied { before, after: state.read_store().applied(), route, load, result }
+}
+
+fn new_request(state: &KvState, command: &KvCommand) -> Option<Footprint> {
+    let fresh = |client_id, sequence| {
+        state.sessions.get(&client_id).is_some_and(|session| session.precedes(sequence))
+    };
+    match command {
+        KvCommand::Put { client_id, sequence, namespace, key, .. }
+        | KvCommand::Delete { client_id, sequence, namespace, key, .. }
+            if fresh(*client_id, *sequence) =>
+        {
+            Some(Footprint::point(namespace_key(namespace, key)))
+        }
+        KvCommand::Txn { client_id, sequence, txn }
+            if *client_id == 0 || fresh(*client_id, *sequence) =>
+        {
+            Some(txn.load_footprint())
+        }
+        KvCommand::Ingest { client_id, sequence, .. } if fresh(*client_id, *sequence) => {
+            Some(Footprint::Unknown)
+        }
+        _ => None,
+    }
 }

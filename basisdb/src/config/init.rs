@@ -18,8 +18,9 @@ use serde::Serialize;
 
 use super::{
     AuthSection, ClusterSection, ConfigFile, ConsensusSection, DEFAULT_SNAPSHOT_CATCH_UP_ENTRIES,
-    DEFAULT_SNAPSHOT_ENTRIES, Disk, DurabilitySection, NodeSection, PeerSection, StorageSection,
-    TestingSection, default_max_store_bytes, default_retain_versions, parse_node_config,
+    DEFAULT_SNAPSHOT_ENTRIES, Disk, DurabilitySection, LoadThresholds, NodeSection, PeerSection,
+    StorageSection, TestingSection, default_max_store_bytes, default_retain_versions,
+    parse_node_config,
 };
 
 /// The tokens file holds secrets, so only its owner may read the directory.
@@ -103,6 +104,9 @@ pub(crate) fn write_cluster(cluster: &NewCluster, out: &Path) -> Result<Vec<Path
                 peers: peers.iter().map(PeerSection::clone).collect(),
                 join: false,
                 split_keys: Vec::new(),
+                observe_load: false,
+                balance_leaders: false,
+                load_thresholds: LoadThresholds::default(),
             },
             consensus: ConsensusSection::default(),
             durability: DurabilitySection {
