@@ -12,18 +12,20 @@ statements checked against SQLite, and rows that read the same through the
 KV API as through SQL. `sqlcalls` sends every statement and fails the run on
 any refusal no fault explains."""
 
+import json
 import subprocess
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from itertools import count
 from threading import Lock
 from typing import NamedTuple
+from urllib.parse import urlencode
 
 import hegel
 import properties
 import versioned
 from hegel import generators
-from kv import Unavailable
+from kv import Refused, Unavailable, call, leader, rpc
 from sqlcalls import (
     CALL_LIMIT_SECONDS,
     CHECKER,
@@ -93,6 +95,7 @@ class SqlRules:
         self.dropped: deque[int] = deque(maxlen=MAX_REMEMBERED)
         self.stream_ids = count()
         self.skew_groups = count()
+        self.catalog_names = count()
 
     def set_up(self, rule: str, nodes: list[int], create: str, fill: str | None) -> bool:
         """Create a table and its first rows once. A retry of a step whose
@@ -260,50 +263,109 @@ class SqlRules:
             return
         fresh = case.draw(generators.sampled_from(written))
         start = case.draw(generators.integers(0, 3))
-        key = fresh_key(fresh.id)
         try:
+            dataset, fields = describe(start, "fresh")
+            key = row_prefix(dataset) + ordered_int(fresh.id)
             response = versioned.run(start, lambda url: versioned.txn(url, read_key(key)), key)
         except Unavailable:
             return
         with self.sql_lock:
             deleting = fresh.id in self.deleting
         kvs = response["responses"][0]["responseRange"].get("kvs", [])
-        if not kvs or deleting:
+        if deleting:
             return
-        expected = typed_row(fresh.id, fresh.value)
-        details = {"written": fresh._asdict(), "stored": kvs[0]}
+        expected = typed_row(fields, fresh.id, fresh.value)
+        actual = kvs[0].get("typedValue") if kvs else None
+        details = {"written": fresh._asdict(), "stored": actual}
         properties.always(
-            kvs[0].get("typedValue") == expected,
+            actual == expected,
             "A row written in one dialect reads the same in every dialect",
             details,
         )
         properties.reachable("A SQL row is read through the KV API", details)
 
     @hegel.rule(weight=1)
-    def kv_row_through_sql(self, case: hegel.TestCase) -> None:
-        """Write a row of the fresh table through the KV API, then read it
-        through SQL, which must decode what another dialect stored."""
+    def ingested_document_through_sql_and_kv(self, case: hegel.TestCase) -> None:
         nodes = order(case)
-        if not self.fresh_table("kv_row_through_sql", nodes):
-            return
         with self.sql_lock:
-            key = next(self.fresh_ids)
+            name = f"catalog_doc_{next(self.catalog_names)}"
         value = case.draw(generators.integers(0, 1_000_000))
-        put = {"requestPut": {"key": versioned.b64(fresh_key(key)), "typedValue": typed_row(key, value)}}
         try:
-            versioned.run(nodes[0], lambda url: versioned.txn(url, {"success": [put]}), fresh_key(key))
+            ingest(nodes[0], name, {"v": value})
+            dataset, _ = describe(nodes[0], name)
+            prefix = row_prefix(dataset)
+            request = {"success": [{"requestRange": {
+                "key": versioned.b64(prefix),
+                "rangeEnd": versioned.b64(prefix[:-1] + bytes([prefix[-1] + 1])),
+            }}]}
+            kvs = read_values(nodes[0], prefix, request)
         except Unavailable:
             return
-        read = run("kv_row_through_sql", nodes, f"SELECT id, v FROM fresh WHERE id = {key}")
+        read = run("ingested_document_through_sql_and_kv", nodes, f"SELECT data->>'v' FROM {name}")
         if not read.ok:
             return
-        details = {"key": key, "value": value, "read": read.details()}
+        expected = {"mapValue": {"fields": {"v": {"intValue": str(value)}}}}
         properties.always(
-            read.rows == [[str(key), str(value)]],
+            kvs == [expected] and read.rows == [[str(value)]],
             "A row written in one dialect reads the same in every dialect",
-            details,
+            {"value": value, "read": read.details(), "stored": kvs},
         )
-        properties.reachable("A KV row is read through SQL", details)
+        properties.reachable("An ingested document is read through SQL and KV", {"name": name})
+
+    @hegel.rule(weight=1)
+    def catalog_creation_race(self, case: hegel.TestCase) -> None:
+        nodes = order(case)
+        with self.sql_lock:
+            name = f"catalog_race_{next(self.catalog_names)}"
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            sql = workers.submit(run, "catalog_creation_race", nodes,
+                                 f"CREATE TABLE {name} (id BIGINT PRIMARY KEY)", DUPLICATE_TABLE)
+            document = workers.submit(ingest, nodes[0], name, {"v": 1})
+            created = sql.result()
+            try:
+                document.result()
+                appended = True
+            except Refused as error:
+                if error.code != "already_exists":
+                    raise
+                appended = False
+            except Unavailable:
+                return
+        if not created.ok and created.sqlstate != DUPLICATE_TABLE:
+            return
+        read = run("catalog_creation_race", nodes, f"SELECT COUNT(*) FROM {name}")
+        if not read.ok:
+            return
+        properties.always(
+            created.ok != appended and read.rows == [[str(int(appended))]],
+            "One name names one dataset",
+            {"sql": created.details(), "appended": appended, "read": read.details()},
+        )
+        properties.reachable("SQL create races ingest for one name", {"name": name})
+
+    @hegel.rule(weight=1)
+    def raw_table_put_is_refused(self, case: hegel.TestCase) -> None:
+        nodes = order(case)
+        if not self.fresh_table("raw_table_put_is_refused", nodes):
+            return
+        with self.sql_lock:
+            row = next(self.fresh_ids)
+        try:
+            dataset, _ = describe(nodes[0], "fresh")
+            key = row_prefix(dataset) + ordered_int(row)
+            replica = leader(nodes[0], key)
+            rpc(replica.url, "Txn", {"success": [{"requestPut": {
+                "key": versioned.b64(key), "typedValue": {"mapValue": {}},
+            }}]}, refused=("raw writes cannot overlap the tenant catalog",))
+            refused = False
+        except Refused as error:
+            refused = error.code == "permission_denied"
+        except Unavailable:
+            return
+        properties.always(
+            refused, "A write to a table from any dialect honors its constraints or is refused", {"row": row}
+        )
+        properties.reachable("A raw write to a dataset is checked", {"row": row})
 
     @hegel.rule(weight=1)
     def sql_delete_fresh(self, case: hegel.TestCase) -> None:
@@ -466,17 +528,66 @@ class SqlRules:
         run("sql_skew", nodes, f"DELETE FROM skew WHERE grp = {g}")
 
 
-def fresh_key(row: int) -> bytes:
-    """The store key of the fresh table's row `row`: SQL's row prefix, then the
-    integer tag and the value with its sign bit flipped, big-endian. Written
-    here independently of the Rust encoder, so the two must agree."""
-    return b"sql/r/fresh\x00\x01" + ((row + (1 << 63)) % (1 << 64)).to_bytes(8, "big")
+def ordered_int(n: int) -> bytes:
+    if 0 <= n <= 109:
+        return bytes([1, 0x88 + n])
+    magnitude = n if n >= 0 else ~n
+    width = max(1, (magnitude.bit_length() + 7) // 8)
+    return bytes([1, (0xF5 + width) if n >= 0 else (0x88 - width)]) + (
+        n % (1 << (8 * width))
+    ).to_bytes(width, "big")
 
 
-def typed_row(row: int, value: int) -> dict[str, object]:
-    """A fresh row as the KV API carries a typed map."""
-    fields = {"id": {"intValue": str(row)}, "v": {"intValue": str(value)}}
-    return {"mapValue": {"fields": fields}}
+def ordered_text(value: str) -> bytes:
+    return b"\x02" + value.encode().replace(b"\0", b"\0\xff") + b"\0\x01"
+
+
+def dataset_prefix(dataset: int) -> bytes:
+    return ordered_int(0) + ordered_int(2) + ordered_int(dataset)
+
+
+def row_prefix(dataset: int) -> bytes:
+    return dataset_prefix(dataset) + ordered_int(0)
+
+
+def read_values(start: int, key: bytes, request: dict) -> list[dict]:
+    result = versioned.run(start, lambda endpoint: versioned.txn(endpoint, request), key)
+    return [kv.get("typedValue") for kv in result["responses"][0]["responseRange"].get("kvs", [])]
+
+
+def describe(start: int, name: str) -> tuple[int, dict[str, str]]:
+    key = ordered_int(0) + ordered_int(1) + b"".join(map(ordered_text, ("basisdb", "public", name)))
+    values = read_values(start, key, read_key(key))
+    if not values:
+        raise Unavailable("catalog entry is absent")
+    dataset = int(values[0]["mapValue"]["fields"]["id"]["intValue"])
+    key = dataset_prefix(dataset)
+    values = read_values(start, key, read_key(key))
+    if not values:
+        raise Unavailable("dataset description is absent")
+    columns = values[0]["mapValue"]["fields"]["columns"]["listValue"].get("values", [])
+    fields = {}
+    for column in columns:
+        entry = column["mapValue"]["fields"]
+        fields[entry["name"]["stringValue"]] = entry["field"]["stringValue"]
+    return dataset, fields
+
+
+def typed_row(fields: dict[str, str], row: int, value: int) -> dict[str, object]:
+    return {"mapValue": {"fields": {
+        fields["id"]: {"intValue": str(row)}, fields["v"]: {"intValue": str(value)},
+    }}}
+
+
+def ingest(start: int, name: str, document: dict) -> None:
+    replica = leader(start)
+    session = rpc(replica.url, "RegisterSession", {})
+    query = urlencode({"client_id": session["clientId"], "sequence": 1})
+    call(
+        f"{replica.url}/v1/tables/{name}/ingest?{query}",
+        "Ingest", json.dumps(document).encode() + b"\n",
+        refused=(f"Table {name} is a SQL table.",),
+    )
 
 
 def read_key(key: bytes) -> dict[str, object]:
