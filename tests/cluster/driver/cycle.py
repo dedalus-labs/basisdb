@@ -12,6 +12,7 @@ commits keeps one ring of 32, so a check of any revision on any replica
 finds it whole. A Txn that applied without its compares, or applied half
 its puts, breaks it."""
 
+import os
 import time
 from functools import partial
 
@@ -32,6 +33,7 @@ from versioned import (
 
 NODES = 32
 PREFIX = b"cycle/"
+CROSS_RANGE = os.environ.get("BASISDB_CROSS_RANGE") == "1"
 # A swap retries at most this many times after losing its compares.
 MAX_ATTEMPTS = 16
 # A swap may stall this long between its reads and its Txn, so others overlap it.
@@ -124,6 +126,8 @@ class CycleRules:
         request = swap_request(kvs)
         if request is None:
             return False
+        if CROSS_RANGE:
+            details["spanned_ranges"] = len({link(kv)[0] // 16 for kv in kvs}) > 1
         time.sleep(stall_ms / 1000)
         details["txn_url"] = url
         return bool(txn(url, request).get("succeeded"))
@@ -137,6 +141,8 @@ class CycleRules:
         details: dict[str, object] = {"losses": 0, "hot": hot}
         for _ in range(attempts):
             first = case.draw(generators.integers(0, hot - 1))
+            if CROSS_RANGE and case.draw(generators.weighted_booleans(0.5)):
+                first = case.draw(generators.sampled_from([14, 15, 30, 31]))
             stall_ms = case.draw(generators.integers(0, MAX_STALL_MS))
             try:
                 details.pop("txn_url", None)
@@ -147,6 +153,12 @@ class CycleRules:
                 return
             if committed:
                 properties.sometimes(True, "A cycle swap commits", details)
+                if CROSS_RANGE:
+                    properties.sometimes(
+                        bool(details.get("spanned_ranges")),
+                        "A cycle swap commits across ranges",
+                        details,
+                    )
                 properties.sometimes(
                     details["losses"] >= DEEP_RETRY,
                     "A cycle swap commits after ten compare losses",
@@ -188,12 +200,13 @@ class CycleRules:
                 )
                 return
             at = progress(url, PREFIX)
-            if at.applied == 0:
+            through = at.snapshot
+            if through == 0:
                 return
             if at.watermark > 1 and case.draw(generators.weighted_booleans(0.2)):
                 self.check_compacted(url, case.draw(generators.integers(1, at.watermark - 1)), at)
                 return
-            revision = case.draw(generators.integers(max(at.watermark, 1), at.applied))
+            revision = case.draw(generators.integers(max(at.watermark, 1), through))
             ring = self.read_ring(url, revision)
         except (Unavailable, Refused):
             return

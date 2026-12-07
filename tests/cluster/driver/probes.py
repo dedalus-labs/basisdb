@@ -112,7 +112,8 @@ class ProbeRules:
     @staticmethod
     def read_slowly(url: str, prefix: bytes, behind: int, pause_ms: int, seconds: int) -> None:
         before = progress(url, prefix)
-        start = max(before.applied - behind, 1)
+        distance = behind << 11 if before.resolved else behind
+        start = max(before.snapshot - distance, 1)
         revisions: list[int] = []
         ended = None
         deadline = time.monotonic() + seconds
@@ -129,7 +130,7 @@ class ProbeRules:
             "url": url,
             "prefix": prefix.decode(),
             "start": start,
-            "applied_before": before.applied,
+            "applied_before": before.snapshot,
             "first": revisions[:1],
             "last": revisions[-1:],
             "messages": len(revisions),
@@ -144,12 +145,13 @@ class ProbeRules:
             properties.always(expected, "A watch ends only for expected reasons", details)
             if ended.get("code") == "out_of_range" and revisions:
                 properties.reachable("A compaction passes a live watch", details)
-        caught_up = ended is None and bool(revisions) and revisions[-1] > before.applied
-        properties.sometimes(
-            caught_up and before.applied - start >= DEEP_LAG,
-            "A watcher lags 1,000 revisions and catches up",
-            details,
-        )
+        caught_up = ended is None and bool(revisions) and revisions[-1] > before.snapshot
+        if not before.resolved:
+            properties.sometimes(
+                caught_up and before.applied - start >= DEEP_LAG,
+                "A watcher lags 1,000 revisions and catches up",
+                details,
+            )
         if after.installs > before.installs and after.mode != "leader":
             properties.reachable(
                 "A follower installs a snapshot while a watch is open on it", details

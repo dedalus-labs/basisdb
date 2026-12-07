@@ -10,8 +10,7 @@
   touches in one read-only Txn, runs its reads and appends against that
   snapshot, and, if it appends, commits the new lists in a second Txn whose
   compares require every key it read to keep the mod revision it read. That
-  Txn applies at one log position or not at all, so the whole transaction
-  takes effect there."
+  Txn commits at one revision across its participants."
   (:require [basisdb.jepsen :as bj]
             [cheshire.core :as json]
             [clj-commons.slingshot :refer [throw+ try+]]
@@ -31,12 +30,19 @@
   [^String text]
   (String. ^bytes (.decode (Base64/getDecoder) text) StandardCharsets/UTF_8))
 
-;; Every list key starts here, which puts the workload and its sessions in one range.
+;; Sessions register at this prefix. In the timestamped test layout,
+;; odd list keys are in the next range.
 (def key-prefix "append/")
+
+(defn- cross-range?
+  []
+  (= "1" (System/getenv "BASISDB_CROSS_RANGE")))
 
 (defn- list-key
   [k]
-  (b64 (str key-prefix k)))
+  (b64 (if (cross-range?)
+         (str key-prefix (mod k 2) "/" k)
+         (str key-prefix k))))
 
 (defn- snapshot!
   "The list and mod revision of each key, read in one Txn."
@@ -98,10 +104,13 @@
             (assoc op :type :ok :value done)
             (assoc op :type :fail :error :compare-failed)))
         (catch [:type ::bj/no-leader] e
+          (when (cross-range?) (reset! session nil))
           (assoc op :type :info :error e))
         (catch [:type ::bj/rpc-error] e
           (if (bj/recoverable-rpc-error? e)
-            (assoc op :type :info :error e)
+            (do
+              (when (cross-range?) (reset! session nil))
+              (assoc op :type :info :error e))
             (throw+ e))))
       (assoc op :type :fail :error :no-session)))
 
@@ -131,9 +140,23 @@
                            :max-writes-per-key 64
                            :consistency-models [:strict-serializable]})]
     {:client    (AppendClient. nil nil nil)
-     :checker   (checker/compose {:elle       (bj/client-only (:checker elle))
-                                  :exceptions (bj/->NoExceptionsChecker)
-                                  :timeline   (timeline/html)})
+     :checker   (checker/compose
+                 {:elle       (bj/client-only (:checker elle))
+                  :exceptions (bj/->NoExceptionsChecker)
+                  :timeline   (timeline/html)
+                  :spanning   (reify checker/Checker
+                                (check [_ _ history _]
+                                  (let [spanning (count
+                                                  (filter (fn [op]
+                                                            (and (= :ok (:type op))
+                                                                 (seq? (seq (:value op)))
+                                                                 (= #{0 1}
+                                                                    (set (for [[f k] (:value op)
+                                                                               :when (= :append f)]
+                                                                           (mod k 2))))))
+                                                          history))]
+                                    {:valid? (or (not (cross-range?)) (pos? spanning))
+                                     :successful-spanning-writes spanning})))})
      :generator (let [steady (cond->> (:generator elle)
                                 (pos? (:stagger opts)) (gen/stagger (:stagger opts))
                                 (:time-limit opts)     (gen/time-limit (:time-limit opts)))]
