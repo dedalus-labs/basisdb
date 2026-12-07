@@ -102,13 +102,10 @@ removed with the run. These CAs and identities are for isolated tests only.
 
 ## SQL
 
-Each cluster node serves SQL over the Postgres protocol on port 5433, with the
-client token as the password. The range from `s/` holds every SQL key, under
-`sql/`, so its leader serves statements on SQL tables. CREATE TABLE, and a
-statement naming a table that is not a SQL table, also read the list of
-ingested tables, which the first range holds, so they need a node that leads
-both. A node that cannot read what a statement needs refuses with SQLSTATE
-`57P03` before it reads or writes.
+Each cluster node serves SQL over the Postgres protocol on port 5433, with
+the client token as the password. The first range holds tenant 0's catalog,
+SQL rows, and ingested documents. A node that cannot serve that snapshot
+refuses the statement with SQLSTATE `57P03`. The driver follows leadership.
 
 `tests/sql/` compares BasisDB with Postgres and SQLite on one node:
 
@@ -220,6 +217,9 @@ rule cannot stop checking without a failed property.
 | `sql_refused_insert` | Inserts two new ids around one already taken, expects `23505`, then counts the new ids | `A refused SQL statement writes nothing`, `A refused SQL statement is checked` |
 | `sql_drop`, `sql_read_dropped` | Creates, fills and drops a table, then runs a statement on a dropped one | `A dropped table is never readable`, `A dropped SQL table is checked` |
 | `sql_skew` | Inserts a fresh pair of rows, runs two updates whose predicates each read the row the other writes at once on one node, then reads and deletes the pair | `Concurrent predicate updates are serializable`, `Concurrent predicate updates are checked`, `A concurrent predicate update conflicts` |
+| `catalog_creation_race` | Races SQL create with ingest for the same name, then counts the winning dataset | `One name names one dataset` |
+| `sql_row_through_kv`, `ingested_document_through_sql_and_kv` | Resolve the durable dataset and read an acknowledged write through a second surface | `A row written in one dialect reads the same in every dialect` |
+| `raw_table_put_is_refused` | Attempts a raw mutation of a row that belongs to a SQL table | `A write to a table from any dialect honors its constraints or is refused` |
 | `sql_differential` | Runs 30 generated statements on a serving node and on SQLite, until an outcome is unknown | `SQL answers match SQLite`, `SQL answers match SQLite under faults` |
 
 `BASISDB_EVENTUALLY=off` turns the eventually off, as `soak.sh` does, and
