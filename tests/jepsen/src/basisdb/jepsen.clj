@@ -235,6 +235,10 @@
   [k]
   (str "register/" k))
 
+(defn register-route
+  [k]
+  (str kv-prefix (kv-key k)))
+
 (defn register-write
   [_ _]
   {:type  :invoke
@@ -321,11 +325,17 @@
   (and (= 404 (:status e))
        (= "not_found" (:code (:body e)))))
 
+(defn range-mismatch?
+  [e]
+  (and (= "failed_precondition" (:code (:body e)))
+       (some #(= "basisdb.kv.v1.RangeMismatch" (:type %)) (:details (:body e)))))
+
 (defn recoverable-rpc-error?
   [e]
   (or (nil? (:status e))
       (#{408 409 429 500 502 503 504} (:status e))
-      (not-leader? e)))
+      (not-leader? e)
+      (range-mismatch? e)))
 
 (defn expected-cas-failure?
   [e]
@@ -374,7 +384,7 @@
 
 (defn get-value!
   [test leader k]
-  (with-leader-retry! test leader kv-prefix
+  (with-leader-retry! test leader (register-route k)
     (fn [node]
       (rpc! test node "Get" {:namespace kv-namespace
                              :key       (kv-key k)}))))
@@ -391,7 +401,7 @@
 (defn put-value!
   [test leader session sequence k value preconditions]
   (let [op-sequence (next-sequence! sequence)]
-    (with-leader-retry! test leader kv-prefix
+    (with-leader-retry! test leader (register-route k)
       (fn [node]
         (put-value-with-sequence! test node session op-sequence k value preconditions)))))
 
@@ -431,30 +441,45 @@
             (catch [:type ::rpc-error] e
               (if (recoverable-rpc-error? e) nil (throw+ e))))))
 
-(defrecord KvClient [leader session sequence]
+(defn- register-client-state
+  []
+  {:leader (atom nil) :session (atom nil) :sequence (atom 0)})
+
+(defn- register-state!
+  [states k]
+  (or (get @states k)
+      (get (swap! states
+             (fn [entries]
+               ;; Each client keeps only a bounded set of active sessions.
+               (assoc (if (>= (count entries) 1000) {} entries) k (register-client-state))))
+           k)))
+
+(defrecord KvClient [states]
   client/Client
   (open! [this _test _node]
-    (assoc this :leader (atom nil) :session (atom nil) :sequence (atom 0)))
+    (assoc this :states (atom {})))
 
   (setup! [_ _test])
 
   (invoke! [_ test op]
-    (if-let [session (ensure-session! test leader session kv-prefix)]
+    (let [[k value] (:value op)
+          {:keys [leader session sequence]} (register-state! states k)]
       (try+
-        (let [[k value] (:value op)]
-          (case (:f op)
-            :read  (read-op test leader op k)
-            :write (do (put-value! test leader session sequence k value {})
-                       (assoc op :type :ok))
-            :cas   (let [[from to] value]
-                     (cas-op test leader session sequence op k from to))))
+        (if (= :read (:f op))
+          (read-op test leader op k)
+          (if-let [session (ensure-session! test leader session (register-route k))]
+            (case (:f op)
+              :write (do (put-value! test leader session sequence k value {})
+                         (assoc op :type :ok))
+              :cas   (let [[from to] value]
+                       (cas-op test leader session sequence op k from to)))
+            (assoc op :type :fail :error :no-session)))
         (catch [:type ::no-leader] e
           (assoc op :type :info :error e))
         (catch [:type ::rpc-error] e
           (if (recoverable-rpc-error? e)
             (assoc op :type :info :error e)
-            (throw+ e))))
-      (assoc op :type :fail :error :no-session)))
+            (throw+ e))))))
 
   (teardown! [_ _test])
 
@@ -512,7 +537,7 @@
                                        {:model (model/cas-register)})))
                    :exceptions   (NoExceptionsChecker.)
                    :timeline     (timeline/html)})
-     :client    (KvClient. nil nil nil)
+     :client    (KvClient. nil)
      :generator (gen/phases
                   main-gen
                   (when nemesis-gen

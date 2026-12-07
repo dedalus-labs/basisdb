@@ -40,3 +40,22 @@
       (is (= :success (bj/with-leader-retry! cluster cached "append/" invoke)))
       (is (= ["left" "right"] @calls))
       (is (= "right" @cached)))))
+
+(deftest register-retries-a-range-mismatch-with-the-same-sequence
+  (let [calls (atom [])
+        route (bj/register-route "0010")]
+    (with-redefs [bj/current-leader (fn [_ key]
+                                    (is (= route key))
+                                    "right")
+                  bj/rpc! (fn [_ node method request]
+                            (swap! calls conj [node method request])
+                            (when (= node "left")
+                              (throw+ {:type :basisdb.jepsen/rpc-error
+                                       :status 400
+                                       :body {:code "failed_precondition"
+                                              :details [{:type "basisdb.kv.v1.RangeMismatch"}]}}))
+                            :written)]
+      (is (= :written (bj/put-value! cluster (atom "left") "23" (atom 3) "0010" 7 {})))
+      (is (= ["left" "right"] (map first @calls)))
+      (is (= ["4" "4"] (map #(get-in % [2 :sequence]) @calls)))
+      (is (= ["23" "23"] (map #(get-in % [2 :clientId]) @calls))))))
