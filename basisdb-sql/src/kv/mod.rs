@@ -9,6 +9,7 @@
 
 pub mod keys;
 mod memory;
+pub mod numeric_key;
 
 use basisdb_mvcc::{SharedPin, Txn};
 
