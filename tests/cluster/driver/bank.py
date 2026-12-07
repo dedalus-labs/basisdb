@@ -34,11 +34,13 @@ def amount(record: dict[str, object]) -> int:
 def floor(case: hegel.TestCase, transfer: int) -> dict[str, object]:
     """A bound the integer balance must exceed to cover the transfer.
 
-    A float bound between integers holds exactly when the int bound does, so
-    the stores must compare an int field against a float by value.
+    Float and decimal bounds between integers hold exactly when the int bound does.
     """
-    if case.draw(generators.weighted_booleans(0.5)):
+    kind = case.draw(generators.integers(0, 2))
+    if kind == 0:
         return {"floatValue": transfer - 0.5}
+    if kind == 1:
+        return {"decimalValue": {"coefficient": str(transfer * 10 - 5), "scale": "1"}}
     return {"intValue": str(transfer - 1)}
 
 
@@ -59,10 +61,11 @@ class BankRules:
             guards = [{"key": b64(key), "target": "TARGET_MOD",
                        "modRevision": record["modRevision"]}
                       for key, record in zip(ACCOUNTS, before)]
+            bound = floor(case, transfer)
             guards.append({
                 "key": b64(ACCOUNTS[source]), "target": "TARGET_VALUE",
                 "path": [{"key": "balance"}], "result": "RESULT_GREATER",
-                "typedValue": floor(case, transfer),
+                "typedValue": bound,
             })
             response = run(start, lambda url: txn(url, {
                 "compare": guards,
@@ -86,3 +89,5 @@ class BankRules:
         )
         if response.get("succeeded", False):
             properties.reachable("A balance field guards a transfer")
+            if "decimalValue" in bound:
+                properties.reachable("A decimal bound guards a transfer")
