@@ -5,8 +5,10 @@
 
 //! Projections: plans that return each selected row instead of aggregating.
 //!
-//! Without `order_by`, morsels run one after another in document order,
-//! segment then row, and the scan stops once the limit is met. With it, every
+//! Without `order_by`, morsels run one after another in segment then row
+//! order, and the scan stops once the limit is met. A sealed segment sorts
+//! its rows, so this is not document order, which a plan without `order_by`
+//! does not promise. With it, every
 //! morsel keeps its best rows in a buffer of at most twice the limit, pruned
 //! by selection, and the buffers merge in the final sort. A row is built only
 //! when its order keys can still place it. A result holds at most `MAX_ROWS`
@@ -65,7 +67,7 @@ pub(crate) fn execute(plan: &Plan, segments: &[Segment]) -> Result<Table, ExecEr
     Ok(finish_rows(plan, rows))
 }
 
-/// The first `limit` selected rows in document order.
+/// The first `limit` selected rows in segment then row order.
 fn first(morsels: &[(&Projection<'_>, Range<usize>)], limit: usize) -> Result<Vec<Row>, ExecError> {
     let mut found = Vec::new();
     for (projection, rows) in morsels {

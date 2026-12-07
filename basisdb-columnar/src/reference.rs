@@ -66,7 +66,8 @@ where
 }
 
 /// A projection: the output of every document that passes the filter, in
-/// document order, then ordered and limited.
+/// document order, then ordered and limited. Document order is one of the
+/// orders a plan without `order_by` allows.
 fn project<I, S>(plan: &Plan, ndjson_lines: I) -> Result<Table, ReferenceError>
 where
     I: IntoIterator<Item = S>,

@@ -15,17 +15,21 @@
 //! untyped, typed and cast. Comparisons use integer, float and boolean
 //! literals, and `In` mixed items. Plans group by a computed boolean and take
 //! the first groups by a `min` or `max`, over an input with nulls among the
-//! selected rows and without. Projections return rows: fields under a filter
-//! in document order, a mixed-type field ordered with ties across morsels and
-//! segments, and whole and partial documents rebuilt from their columns.
+//! selected rows and without. Projections return rows: fields under a filter,
+//! a mixed-type field ordered with ties across morsels and segments, and
+//! whole and partial documents rebuilt from their columns.
+//!
+//! Sealed segments sort their rows, and a projection without `order_by`
+//! promises no order, so its rows compare as a multiset; under a limit, they
+//! must be that many of the rows the plan returns without one.
 
-#![allow(clippy::expect_used, reason = "a failed expectation is a failed test")]
+#![allow(clippy::expect_used, clippy::panic, reason = "a failed expectation is a failed test")]
 
 mod common;
 
 use basisdb_columnar::exec;
 use basisdb_columnar::jsonbench::jsonbench_plans;
-use basisdb_columnar::plan::{Agg, Expr, Out, Plan, Scalar};
+use basisdb_columnar::plan::{Agg, Expr, Out, Plan, Scalar, Table};
 use basisdb_columnar::reference;
 use basisdb_columnar::segment::{InvalidLines, Segment};
 use basisdb_columnar::store::{Catalog, SegmentEntry, read_table, write_catalog, write_segment};
@@ -148,6 +152,38 @@ fn write_table(lines: &[String], dir: &std::path::Path) {
     write_catalog(dir, &catalog).expect("writes the catalog");
 }
 
+/// Rows in a total order, for comparing results that promise none.
+fn sorted(mut rows: Vec<Vec<Scalar>>) -> Vec<Vec<Scalar>> {
+    rows.sort_by(|a, b| {
+        let mut order = a.iter().zip(b).map(|(a, b)| a.total_cmp(b));
+        order.find(|order| order.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows
+}
+
+/// Asserts that `actual` is a result `plan` may return over `lines`.
+fn assert_allowed(plan: &Plan, lines: &[String], actual: &Table, label: &str) {
+    if !plan.is_projection() || !plan.order_by.is_empty() {
+        let expected = reference::execute(plan, lines).expect("the reference runs");
+        assert_eq!(actual, &expected, "{label}");
+        return;
+    }
+    let unlimited = Plan { limit: None, ..plan.clone() };
+    let all = reference::execute(&unlimited, lines).expect("the reference runs");
+    assert_eq!(actual.columns, all.columns, "{label}");
+    let Some(limit) = plan.limit.filter(|&limit| limit < all.rows.len()) else {
+        assert_eq!(sorted(actual.rows.clone()), sorted(all.rows), "{label}");
+        return;
+    };
+    assert_eq!(actual.rows.len(), limit, "{label}");
+    let mut remaining = sorted(all.rows);
+    for row in &actual.rows {
+        let index = remaining.iter().position(|candidate| candidate == row);
+        remaining
+            .swap_remove(index.unwrap_or_else(|| panic!("{label}: {row:?} is not a result row")));
+    }
+}
+
 #[test]
 fn matches_reference() {
     let lines = common::corpus();
@@ -157,11 +193,10 @@ fn matches_reference() {
     let extra = plans.len()..plans.len() + extra_plans().len();
     for (index, plan) in plans.into_iter().chain(extra_plans()).chain(projections()).enumerate() {
         let segments = read_table(dir.path(), plan.paths().as_deref()).expect("reads the table");
-        let expected = reference::execute(&plan, &lines).expect("the reference runs");
         let actual = exec::execute(&plan, &segments).expect("the executor runs");
         let scanned = exec::execute_table(&plan, dir.path()).expect("the executor scans");
-        assert!(extra.contains(&index) || !expected.rows.is_empty(), "plan {index} returns rows");
-        assert_eq!(actual, expected, "plan {index}");
-        assert_eq!(scanned, expected, "plan {index} scanned from files");
+        assert!(extra.contains(&index) || !actual.rows.is_empty(), "plan {index} returns rows");
+        assert_allowed(&plan, &lines, &actual, &format!("plan {index}"));
+        assert_allowed(&plan, &lines, &scanned, &format!("plan {index} scanned from files"));
     }
 }

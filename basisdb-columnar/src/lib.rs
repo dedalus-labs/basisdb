@@ -24,4 +24,5 @@ pub mod plan;
 pub mod reference;
 mod scalar;
 pub mod segment;
+pub mod sort;
 pub mod store;
