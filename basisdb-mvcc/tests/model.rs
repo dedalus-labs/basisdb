@@ -24,9 +24,9 @@ use hegel::TestCase;
 use hegel::generators as gs;
 
 use basisdb_mvcc::{
-    Compare, CompareResult, Conflict, Event, Events, KeyRange, KeyRef, KeyValue, MAX_VALUE_BYTES,
-    Mutation, Op, OrderedF64, Page, PathSeg, Pin, Record, Response, Store, Target, Txn, TxnOutcome,
-    Value, Version, VersionError,
+    Compare, CompareResult, Conflict, Decimal, Event, Events, KeyRange, KeyRef, KeyValue,
+    MAX_VALUE_BYTES, Mutation, Op, OrderedF64, Page, PathSeg, Pin, Record, Response, Store, Target,
+    Txn, TxnOutcome, Value, Version, VersionError,
 };
 
 // Few keys, so transactions collide on keys and compares often hold.
@@ -205,9 +205,13 @@ fn holds(state: &State, compare: &Compare) -> Result<bool, Conflict> {
                     held = false;
                     continue;
                 };
-                order(selected, value)
+                held &= compare_values(selected, value, compare.result)?;
+                continue;
             }
-            Target::Value(expected) => order(&kv.record.value, expected),
+            Target::Value(expected) => {
+                held &= compare_values(&kv.record.value, expected, compare.result)?;
+                continue;
+            }
             Target::Version(expected) => Ok(kv.record.version.cmp(expected)),
             Target::Create(expected) => Ok(kv.record.create_revision.cmp(expected)),
             Target::Mod(expected) => Ok(kv.mod_revision.cmp(expected)),
@@ -229,19 +233,29 @@ fn select<'a>(value: &'a Value, path: &[PathSeg]) -> Option<&'a Value> {
     Some(selected)
 }
 
-/// Ints and floats order by the exact reference, other kinds only among themselves.
-fn order(stored: &Value, target: &Value) -> Result<std::cmp::Ordering, Conflict> {
-    match (stored, target) {
-        (Value::Int(int), Value::Float(float)) => Ok(reference::order_exact(*int, float.get())),
-        (Value::Float(float), Value::Int(int)) => {
-            Ok(reference::order_exact(*int, float.get()).reverse())
+fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::List(a), Value::List(b)) => {
+            a.len() == b.len() && a.iter().enumerate().all(|(index, value)| equal(value, &b[index]))
         }
-        // Floats compare as numbers, so -0 equals +0, and NaNs keep the total order.
-        (Value::Float(a), Value::Float(b)) => {
-            Ok(a.get().partial_cmp(&b.get()).unwrap_or_else(|| a.get().total_cmp(&b.get())))
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| b.get(key).is_some_and(|b| equal(value, b)))
         }
-        _ if stored.kind() == target.kind() => Ok(stored.cmp(target)),
-        _ => Err(Conflict::Unordered { stored: stored.kind(), target: target.kind() }),
+        _ => reference::compare(a, b).is_some_and(std::cmp::Ordering::is_eq),
+    }
+}
+
+fn compare_values(a: &Value, b: &Value, result: CompareResult) -> Result<bool, Conflict> {
+    match result {
+        CompareResult::Equal => Ok(equal(a, b)),
+        CompareResult::NotEqual => Ok(!equal(a, b)),
+        CompareResult::Greater | CompareResult::Less => passes(
+            result,
+            reference::compare(a, b)
+                .ok_or(Conflict::Unordered { stored: a.kind(), target: b.kind() }),
+        ),
     }
 }
 
@@ -295,7 +309,7 @@ fn draw_version(tc: &TestCase, min: Version, max: Version) -> Version {
 
 /// Few distinct values, so value compares sometimes hold.
 fn draw_value(tc: &TestCase) -> Value {
-    match draw_index(tc, 5) {
+    match draw_index(tc, 6) {
         0 => Value::Null,
         1 => Value::Int(tc.draw(gs::integers::<i64>().min_value(-1).max_value(1))),
         2 => Value::Bytes(vec![draw_index(tc, 1)]),
@@ -309,7 +323,14 @@ fn draw_value(tc: &TestCase) -> Value {
                 Value::Int(i64::from(draw_index(tc, 20))),
             )])),
         )])),
-        _ => Value::List(vec![Value::Str("x".to_owned())]),
+        5 => Value::List(vec![Value::Int(i64::from(draw_index(tc, 2)))]),
+        _ => Value::Decimal(
+            Decimal::new(
+                ["0", "10", "-100", "25"][usize::from(draw_index(tc, 3))].to_owned(),
+                i64::from(draw_index(tc, 3)),
+            )
+            .expect("a generated decimal has valid digits"),
+        ),
     }
 }
 
@@ -694,19 +715,4 @@ impl Model {
 #[hegel::test]
 fn snapshot_reads_match_the_model(tc: TestCase) {
     hegel::stateful::machine(Model::new()).steps(200).run(tc);
-}
-
-/// Invariant: the model orders values as production does, so a run's
-/// outcome never depends on which signed zero the generator drew.
-/// Witness: the drawn floats, signed zeros and NaNs, ordered pairwise.
-#[test]
-fn model_orders_floats_as_production_does() {
-    let edges = [-0.0, 0.0, 0.5, f64::NAN, -f64::NAN];
-    for a in edges {
-        for b in edges {
-            let expected = a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
-            let float = |x: f64| Value::Float(OrderedF64::new(x));
-            assert_eq!(order(&float(a), &float(b)), Ok(expected), "{a} against {b}");
-        }
-    }
 }

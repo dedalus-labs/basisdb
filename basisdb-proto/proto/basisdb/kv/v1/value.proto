@@ -18,6 +18,7 @@ message TypedValue {
     bytes bytes_value = 6;
     ValueList list_value = 7;
     ValueMap map_value = 8;
+    DecimalValue decimal_value = 9;
   }
 }
 
@@ -27,4 +28,12 @@ message ValueList {
 
 message ValueMap {
   map<string, TypedValue> fields = 1;
+}
+
+
+// A finite decimal with value coefficient times 10 raised to minus scale.
+message DecimalValue {
+  // Signed ASCII integer digits, with no leading zeros.
+  string coefficient = 1;
+  sint64 scale = 2;
 }

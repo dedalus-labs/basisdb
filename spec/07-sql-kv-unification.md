@@ -507,7 +507,7 @@ test that names it.
 
 | Invariant | Property | Where | Status |
 |---|---|---|---|
-| Compare rule 1 | Numbers compare by value | `basisdb-mvcc` property | pending |
+| Compare rule 1 | Numbers compare by value | `basisdb-mvcc` property | checked |
 | Compare rule 4 | Ordering across types is refused and writes nothing | `basisdb-mvcc` tests | checked |
 | Compare rule 5 | An absent field fails every compare | `basisdb-mvcc` tests | checked |
 | Contract 1 | A row written in one dialect reads the same in every dialect | cluster driver | checked |

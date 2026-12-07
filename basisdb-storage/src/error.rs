@@ -34,6 +34,8 @@ pub enum Corruption {
     Tag { what: &'static str, found: u8 },
     #[error("A document string is not valid UTF-8.")]
     Utf8,
+    #[error("The document has an invalid decimal coefficient.")]
+    Decimal(#[source] basisdb_mvcc::DecimalError),
     #[error("A document nests deeper than {0} levels.")]
     Depth(usize),
     #[error("A varint is longer than 10 bytes.")]

@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 
 use basisdb_mvcc::txn::{check_refs, check_writes, needs_resolution, resolve_op};
 use basisdb_mvcc::{
-    Compare, Conflict, Event, Events, Mutation, Op, Response, Txn, TxnOutcome, Value,
+    Compare, CompareMode, Conflict, Event, Events, Mutation, Op, Response, Txn, TxnOutcome, Value,
 };
 
 use crate::Revision;
@@ -37,6 +37,17 @@ impl Engine {
         txn: Txn,
         events: Events,
     ) -> Result<TxnOutcome, Error> {
+        self.apply_with_mode(version, txn, events, CompareMode::Spec07).await
+    }
+
+    /// Apply using the comparison rules recorded by the replicated command.
+    pub async fn apply_with_mode(
+        &mut self,
+        version: Revision,
+        txn: Txn,
+        events: Events,
+        mode: CompareMode,
+    ) -> Result<TxnOutcome, Error> {
         let last = self.check_apply_version(version)?;
         check_refs(&txn.success)?;
         check_refs(&txn.failure)?;
@@ -45,7 +56,7 @@ impl Engine {
         let view = self.shared.view();
         let mut succeeded = true;
         for compare in &txn.compares {
-            succeeded &= holds(&view, compare, last).await?;
+            succeeded &= holds(&view, compare, last, mode).await?;
         }
         let ops = if succeeded { txn.success } else { txn.failure };
         let (ops, replies) = if needs_resolution(&ops) {
@@ -112,14 +123,19 @@ impl Engine {
     }
 }
 
-async fn holds(view: &View, compare: &Compare, at: Revision) -> Result<bool, Error> {
+async fn holds(
+    view: &View,
+    compare: &Compare,
+    at: Revision,
+    mode: CompareMode,
+) -> Result<bool, Error> {
     let page = view.scan(&Span::of(&compare.keys), at, usize::MAX).await?;
     if page.kvs.is_empty() {
-        return Ok(compare.holds(None)?);
+        return Ok(compare.holds_with_mode(None, mode)?);
     }
     let mut held = true;
     for kv in &page.kvs {
-        held &= compare.holds(Some((kv.mod_revision, &kv.record)))?;
+        held &= compare.holds_with_mode(Some((kv.mod_revision, &kv.record)), mode)?;
     }
     Ok(held)
 }

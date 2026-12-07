@@ -188,19 +188,39 @@ pub enum Conflict {
     JsonTooLarge { key: Vec<u8> },
 }
 
+/// The comparison rules selected by the replicated transaction command.
+#[derive(Clone, Copy)]
+pub enum CompareMode {
+    /// Replays transactions that predate spec 07 comparison semantics.
+    Legacy,
+    /// Compares values by spec 07.
+    Spec07,
+}
+
 impl Compare {
     /// `found` is a live key's mod revision and record. etcd's rule for a
     /// range with no live key: it compares as version, create and mod
     /// revision 0, and fails every value compare. A greater or less compare
-    /// of values that `order` cannot order is refused.
+    /// of unordered values is refused.
     pub fn holds(&self, found: Option<(Version, &Record)>) -> Result<bool, Conflict> {
+        self.holds_with_mode(found, CompareMode::Spec07)
+    }
+
+    /// Evaluate a compare with the rules recorded by its transaction.
+    pub fn holds_with_mode(
+        &self,
+        found: Option<(Version, &Record)>,
+        mode: CompareMode,
+    ) -> Result<bool, Conflict> {
         let ordering = match (&self.target, found) {
             (Target::Value(_) | Target::Field { .. }, None) => return Ok(false),
             (Target::Field { path, value }, Some((_, record))) => {
                 let Some(found) = record.value.get(path) else { return Ok(false) };
-                order(found, value)
+                return self.holds_value(found, value, mode);
             }
-            (Target::Value(expected), Some((_, record))) => order(&record.value, expected),
+            (Target::Value(expected), Some((_, record))) => {
+                return self.holds_value(&record.value, expected, mode);
+            }
             (Target::Version(expected), found) => {
                 Ok(found.map_or(0, |(_, record)| record.version).cmp(expected))
             }
@@ -211,6 +231,28 @@ impl Compare {
                 Ok(found.map_or(0, |(revision, _)| revision).cmp(expected))
             }
         };
+        self.check_order(ordering)
+    }
+
+    fn holds_value(
+        &self,
+        stored: &Value,
+        target: &Value,
+        mode: CompareMode,
+    ) -> Result<bool, Conflict> {
+        if matches!(mode, CompareMode::Legacy) {
+            return self.check_order(legacy_order(stored, target));
+        }
+        match self.result {
+            CompareResult::Equal => Ok(values_equal(stored, target)),
+            CompareResult::NotEqual => Ok(!values_equal(stored, target)),
+            CompareResult::Greater | CompareResult::Less => {
+                self.check_order(scalar_order(stored, target).ok_or(unordered(stored, target)))
+            }
+        }
+    }
+
+    fn check_order(&self, ordering: Result<Ordering, Conflict>) -> Result<bool, Conflict> {
         match self.result {
             CompareResult::Equal => Ok(ordering.is_ok_and(Ordering::is_eq)),
             CompareResult::NotEqual => Ok(!ordering.is_ok_and(Ordering::is_eq)),
@@ -220,40 +262,76 @@ impl Compare {
     }
 }
 
-/// How a stored value orders against a compare's target.
-///
-/// An `Int` and a `Float` order by numeric value, exactly: the integer is
-/// never rounded to a float first, so integers past 2^53 keep their
-/// precision. Either zero float equals the integer 0. A NaN keeps the place
-/// `OrderedF64` gives it, below every number when its sign bit is set and
-/// above every number otherwise. Two values of one variant order as `Value`
-/// orders them. Values of any other two variants are unequal and have no
-/// order, so ordering them is an error.
-fn order(stored: &Value, target: &Value) -> Result<Ordering, Conflict> {
+fn values_equal(stored: &Value, target: &Value) -> bool {
     match (stored, target) {
-        (Value::Int(int), Value::Float(float)) => Ok(order_numbers(*int, float.get())),
-        (Value::Float(float), Value::Int(int)) => Ok(order_numbers(*int, float.get()).reverse()),
-        (Value::Float(a), Value::Float(b)) => Ok(order_floats(a.get(), b.get())),
+        (Value::Null, Value::Null) => true,
+        (Value::List(a), Value::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| values_equal(a, b))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((ak, av), (bk, bv))| ak == bk && values_equal(av, bv))
+        }
+        _ => scalar_order(stored, target).is_some_and(Ordering::is_eq),
+    }
+}
+
+fn scalar_order(stored: &Value, target: &Value) -> Option<Ordering> {
+    let ordering = match (stored, target) {
+        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (Value::Int(int), Value::Float(float)) => compare_int_float(*int, float.get()),
+        (Value::Float(float), Value::Int(int)) => compare_int_float(*int, float.get()).reverse(),
+        (Value::Float(a), Value::Float(b)) => {
+            let (a, b) = (a.get(), b.get());
+            a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+        }
+        (Value::Decimal(a), Value::Decimal(b)) => a.compare_value(b),
+        (Value::Decimal(a), Value::Int(b)) => a.compare_int(*b),
+        (Value::Int(a), Value::Decimal(b)) => b.compare_int(*a).reverse(),
+        (Value::Decimal(a), Value::Float(b)) => a.compare_float(b.get()),
+        (Value::Float(a), Value::Decimal(b)) => b.compare_float(a.get()).reverse(),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Str(a), Value::Str(b)) => a.cmp(b),
+        (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
+        _ => return None,
+    };
+    Some(ordering)
+}
+
+fn unordered(stored: &Value, target: &Value) -> Conflict {
+    Conflict::Unordered { stored: stored.kind(), target: target.kind() }
+}
+
+fn compare_int_float(int: i64, float: f64) -> Ordering {
+    if float.is_nan() { Ordering::Less } else { order_int_float(int, float) }
+}
+
+/// Preserve the branch chosen by transactions already committed to Raft.
+fn legacy_order(stored: &Value, target: &Value) -> Result<Ordering, Conflict> {
+    match (stored, target) {
+        (Value::Int(int), Value::Float(float)) => Ok(legacy_int_float(*int, float.get())),
+        (Value::Float(float), Value::Int(int)) => Ok(legacy_int_float(*int, float.get()).reverse()),
+        (Value::Float(a), Value::Float(b)) => {
+            Ok(a.get().partial_cmp(&b.get()).unwrap_or_else(|| a.get().total_cmp(&b.get())))
+        }
         _ if std::mem::discriminant(stored) == std::mem::discriminant(target) => {
             Ok(stored.cmp(target))
         }
-        _ => Err(Conflict::Unordered { stored: stored.kind(), target: target.kind() }),
+        _ => Err(unordered(stored, target)),
     }
 }
 
-/// How two floats order as numbers, so -0 equals +0 as both equal Int 0.
-/// A NaN keeps the total order: negative below every number, positive above.
-fn order_floats(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
-}
-
-/// How `int` orders against `float`, by exact numeric value.
-fn order_numbers(int: i64, float: f64) -> Ordering {
-    // 2^63, the least float above every i64.
-    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+fn legacy_int_float(int: i64, float: f64) -> Ordering {
     if float.is_nan() {
         return if float.is_sign_negative() { Ordering::Greater } else { Ordering::Less };
     }
+    order_int_float(int, float)
+}
+
+/// Order an integer against a non-NaN float without rounding the integer.
+fn order_int_float(int: i64, float: f64) -> Ordering {
+    // 2^63, the least float above every i64.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
     if float >= LIMIT {
         return Ordering::Less;
     }

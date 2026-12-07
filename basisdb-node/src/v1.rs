@@ -226,7 +226,8 @@ impl KvState {
         txn: Txn,
         engine: Option<&mut Engine>,
     ) -> Result<bool, ConnectError> {
-        let outcome = self.apply_operations(index, txn, engine).await?;
+        let outcome =
+            self.apply_operations(index, txn, engine, basisdb_mvcc::CompareMode::Spec07).await?;
         self.changes.publish(outcome.events);
         Ok(outcome.succeeded)
     }

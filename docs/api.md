@@ -584,6 +584,30 @@ and mod revision 0, and fails every value compare. An op is a `requestPut`, a `r
 `requestAtomic` or a `requestRange`, and a branch writes each key at most once. Failed compares are not an error: the
 response has no `succeeded` and carries the failure ops' results.
 
+A typed compare uses `typedValue` with `TARGET_VALUE`. It may also give a
+`path` of map keys and list indexes. `intValue`, `floatValue`, and
+`decimalValue` compare by exact numeric value across all three kinds. Both
+float zeros compare equal, and all float NaNs compare equal and sort above
+positive infinity. Booleans, strings, and bytes have an order within their
+own kind. Lists and maps compare recursively for equality, and null equals
+only null. Ordering a null, list, or map, or ordering different kinds unless
+both are numeric, returns `invalid_argument` before either branch writes.
+An absent key or path fails all four value compares.
+
+A typed Decimal is finite. Its value is the signed integer coefficient
+multiplied by ten raised to minus the signed scale. For example,
+`{"decimalValue":{"coefficient":"100","scale":"2"}}` stores exactly 1.00.
+The coefficient has arbitrary precision within the usual value limits.
+It uses ASCII digits with an optional minus sign and no leading zeros.
+Zero retains its scale. Scale is a signed 64-bit integer, expressed as a
+string in Connect JSON. Reads and watch events return the stored coefficient
+and scale.
+
+Upgrade every replica in a coordinated maintenance window before resuming
+traffic. This release emits a new replicated transaction command. It replays
+existing commands with their original comparison rules. Once a new command
+is committed, use an upgraded binary to read the resulting log and state.
+
 An append compares the head's `modRevision` with the one the writer last read, which is 0 for a
 stream with no head:
 
