@@ -106,7 +106,16 @@ def check (sql : String) (result : Except String String) : IO Unit := do
   unless p.exitCode == 0 && p.stdout == expected do
     throw <| IO.userError s!"{sql}\nexpected {expected.quote}, got {p.stdout.quote}\n{p.stderr}"
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if args == ["--pairs"] then
+    let expected := Witness.expected.splitOn "\n"
+    unless expected.length == Witness.pairs.length do
+      throw <| IO.userError "Incomplete witness"
+    for sql in Witness.pairs, row in expected do
+      check sql (.ok row)
+    IO.println s!"Matched {expected.length} pairs across eight counts."
+    return
+  unless args.isEmpty do throw <| IO.userError "Usage: checkPlans [--pairs]"
   for (sql, rows) in casesToRun do
     check sql (.ok rows)
   check "SELECT (VALUES (1),(2))" ((scalar [1,2]).map (fun v => toString v))

@@ -45,5 +45,24 @@ def expected :=
     String.intercalate "|" (counts.map toString)
   String.intercalate "\n" lines.flatten
 
+-- The same inputs through VALUES expose the witness to a row engine
+-- without requiring array support. A typed empty seed fixes the column type.
+def relation (xs : List Row) :=
+  let cells := "(0,false)" :: xs.map (fun x => s!"({literal x},true)")
+  s!"SELECT v FROM (VALUES {String.intercalate "," cells}) t(v,present) WHERE present"
+
+def pairs := (lists.mapIdx fun i xs => lists.mapIdx fun j ys =>
+  let a := relation xs
+  let b := relation ys
+  s!"SELECT {i},{j},
+    (SELECT count(*) FROM ({a}) l LEFT JOIN ({b}) r ON l.v=r.v),
+    (SELECT count(*) FROM ({a}) l FULL JOIN ({b}) r ON l.v=r.v),
+    (SELECT count(*) FROM ({a}) l WHERE l.v IN ({b})),
+    (SELECT count(*) FROM ({a}) l WHERE l.v NOT IN ({b})),
+    (SELECT count(*) FROM ({a}) l WHERE NOT EXISTS (SELECT 1 FROM ({b}) r WHERE l.v=r.v)),
+    (SELECT count(*) FROM ({a} EXCEPT ALL {b}) z),
+    (SELECT count(*) FROM ({a} INTERSECT ALL {b}) z),
+    (SELECT count(*) FROM ({a} UNION {b}) z)").flatten
+
 #guard lists.length == 13
 end Witness
