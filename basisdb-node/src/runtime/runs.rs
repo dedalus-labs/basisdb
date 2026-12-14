@@ -34,17 +34,16 @@ impl RunStore {
         range: RangeId,
         member: MemberId,
     ) -> Result<Option<Self>, RuntimeError> {
-        let Some(dir) = &config.run_store_dir else { return Ok(None) };
+        let Some(dir) = config.run_directory(range) else { return Ok(None) };
         let dir = std::path::absolute(dir).map_err(SnapshotError::Io)?;
         fs_err::create_dir_all(&dir).map_err(SnapshotError::Io)?;
         let store = LocalFileSystem::new_with_prefix(&dir)
             .map_err(RuntimeError::RunObjects)?
             .with_fsync(true);
-        let root = Path::from("ranges").join(range.to_string());
-        let private = root.clone().join("replicas").join(member.node().0.to_string());
+        let private = Path::from("replicas").join(member.node().0.to_string());
         let options = EngineOptions { cache_bytes: 8 << 20, ..EngineOptions::default() };
         let engine = Engine::open(Arc::new(store), private, options).await?;
-        Ok(Some(Self { engine, shared: root.join("shared") }))
+        Ok(Some(Self { engine, shared: Path::from("shared") }))
     }
 
     pub(super) async fn recover(

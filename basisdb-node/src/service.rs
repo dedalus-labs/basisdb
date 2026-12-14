@@ -93,6 +93,7 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
         sql_addr = ?config.sql_addr,
         peer_count = config.peers.len(),
         data_dir = config.storage.data_dir.as_str(),
+        backend = ?config.backend,
         "serving BasisDB KV API"
     );
 

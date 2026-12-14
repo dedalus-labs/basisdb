@@ -8,12 +8,12 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use basisdb_proto::generated::basisdb::kv::v1::{WatchRequest, WatchResponse};
+use basisdb_proto::generated::basisdb::kv::v1::{TxnRequest, WatchRequest, WatchResponse};
 use connectrpc::ServiceStream;
 use futures_util::StreamExt;
 
 use super::cluster::Cluster;
-use super::versioned::{ALL, append_all, range};
+use super::versioned::{ALL, append_all, put, range, txn};
 use super::{until, wait_for_cluster_leader};
 use crate::config::StoreConfig;
 
@@ -107,7 +107,34 @@ async fn invariant_snapshot_carries_history_to_a_late_node() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariant_run_checkpoint_carries_history_to_a_late_node() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut cluster = Cluster::start_runs(dir.path(), &[2]).await?;
+    checkpoint_catchup(Cluster::start_runs(dir.path(), &[2]).await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_replica_restores_history_on_its_own_volume() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_local(dir.path(), &[2]).await?;
+    let config = cluster.configs[2].clone();
+    // A single transaction spans multiple transfer chunks. Its revision
+    // precedes the first checkpoint, so the WAL tail cannot supply it.
+    let payload = vec![0x5a; 48 * 1024];
+    let request = TxnRequest {
+        success: vec![put(b"first", &payload), put(b"last", &payload)],
+        ..Default::default()
+    };
+    let revision = txn(&cluster, &[0, 1], request).await?.revision;
+    checkpoint_catchup(cluster).await?;
+    let (ranges, _, _) = crate::range::Ranges::open_first(&config).await?;
+    let disk = crate::service::KvApi::new(ranges);
+    let restored = disk.range_at(range(b"last", b"", revision)).await?;
+    assert_eq!(restored.kvs[0].value, payload);
+    for id in 0..3 {
+        assert!(dir.path().join(id.to_string()).join("ranges/1/runs/replicas").is_dir());
+    }
+    Ok(())
+}
+
+async fn checkpoint_catchup(mut cluster: Cluster) -> Result<()> {
     let appended = append_all(&cluster, &[0, 1], 1..=40, 0).await?;
     let old = appended[4];
     let expected = cluster

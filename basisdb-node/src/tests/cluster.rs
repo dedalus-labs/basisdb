@@ -41,11 +41,16 @@ pub(super) struct Cluster {
     held: Vec<Option<(TcpSocket, TcpListener)>>,
 }
 
-#[derive(Default)]
 struct Options {
-    runs: Option<std::path::PathBuf>,
+    backend: crate::Backend,
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { backend: crate::Backend::Memory, retention: Vec::new(), tls: None }
+    }
 }
 
 impl Cluster {
@@ -67,6 +72,18 @@ impl Cluster {
         Self::open(dir, 8192, StoreConfig::default(), &[], split_keys, Options::default()).await
     }
 
+    pub(super) async fn start_local(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            late,
+            &[],
+            Options { backend: crate::Backend::Disk, ..Options::default() },
+        )
+        .await
+    }
+
     pub(super) async fn start_runs(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
         Self::open(
             dir,
@@ -74,7 +91,7 @@ impl Cluster {
             StoreConfig::default(),
             late,
             &[],
-            Options { runs: Some(dir.join("runs")), ..Options::default() },
+            Options { backend: crate::Backend::Shared(dir.join("runs")), ..Options::default() },
         )
         .await
     }
@@ -90,7 +107,7 @@ impl Cluster {
             &[],
             &[],
             Options {
-                runs: Some(dir.join("runs")),
+                backend: crate::Backend::Shared(dir.join("runs")),
                 retention: retention.to_vec(),
                 ..Options::default()
             },
@@ -159,7 +176,7 @@ impl Cluster {
                 peers: peers.clone(),
                 client_peers: client_peers.clone(),
                 raft_key: key.clone(),
-                run_store_dir: options.runs.clone(),
+                backend: options.backend.clone(),
                 retention: options.retention.clone(),
                 storage: StorageOptions {
                     name: SharedString::literal("test"),
