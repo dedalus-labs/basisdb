@@ -68,7 +68,7 @@ async fn invariant_checkpoints_compact_runs_without_expiring_history() -> Result
     until(&[runtime], || async { Ok(cluster.states[0].read().await.applied >= last) }).await?;
     let runs = dir
         .path()
-        .join("runs/ranges/1/replicas")
+        .join("0/ranges/1/runs/replicas")
         .join(runtime.member().node().0.to_string())
         .join("runs");
     let count = fs_err::read_dir(runs)?.collect::<std::io::Result<Vec<_>>>()?.len();

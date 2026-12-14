@@ -81,10 +81,12 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
         if proc.wait(timeout=10) != -signal.SIGKILL:
             raise AssertionError("node exited before the crash")
     local = tmp / "data/ranges/1/runs"
-    if mode in ("disk", "shared"):
-        root = local if mode == "disk" else tmp / "runs/ranges/1"
-        if not any(root.glob("replicas/*/runs/*")):
-            raise AssertionError(f"missing sorted runs in {root}")
+    if mode in ("disk", "shared") and not any(local.glob("replicas/*/runs/*")):
+        raise AssertionError("live data must stay on the replica volume")
+    if mode == "shared":
+        repo = tmp / "runs/ranges/1"
+        if (repo / "replicas").exists() or not any(repo.glob("shared/snapshots/*")):
+            raise AssertionError("the shared directory must hold only checkpoints")
     if mode == "memory" and local.exists():
         raise AssertionError("memory mode created sorted runs")
     with serve_node(bdb, node, client):

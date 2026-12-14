@@ -9,7 +9,7 @@ data_dir = "./basisdb-data"
 # The default "disk" stores data on this node's own volume.
 # For resident versions with durable Raft recovery, choose "memory".
 # backend = "disk"
-# Optional for disk only, when all replicas mount one dedicated directory.
+# Optional checkpoint repository mounted by all replicas. Live data stays local.
 # shared_dir = "./basisdb-shared"
 
 # Optional retention for raw keys beginning with a prefix followed immediately

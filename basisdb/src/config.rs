@@ -17,7 +17,7 @@ use std::time::Duration;
 use basisdb_core::{SharedString, fs};
 use basisdb_node::{
     AdminToken, Backend, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey,
-    RetentionPolicy, Rollback, Slot, StoreConfig, TokenDigest, Volume, raft_config,
+    RetentionPolicy, Rollback, Slot, StoreConfig, TokenDigest, raft_config,
 };
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ReadOnly;
@@ -331,11 +331,10 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         .map(PrefixRetention::policy)
         .collect::<Result<_>>()?;
     let backend = match (config.storage.backend, config.storage.shared_dir) {
-        (BackendKind::Disk, None) => Backend::Disk(Volume::Local),
         (BackendKind::Disk, Some(root)) if root.as_os_str().is_empty() => {
             return Err(miette::miette!("storage.shared_dir cannot be empty"));
         }
-        (BackendKind::Disk, Some(root)) => Backend::Disk(Volume::Shared(root)),
+        (BackendKind::Disk, shared_checkpoints) => Backend::Disk { shared_checkpoints },
         (BackendKind::Memory, Some(_)) => {
             return Err(miette::miette!("storage.shared_dir requires the disk backend"));
         }
@@ -546,12 +545,15 @@ mod tests {
         let parse = |options: &str| {
             parse_node_config(&example.replace("[storage]", &format!("[storage]\n{options}")))
         };
-        assert_eq!(parse("").unwrap().backend, Backend::Disk(Volume::Local));
-        assert_eq!(parse("backend = \"disk\"").unwrap().backend, Backend::Disk(Volume::Local));
+        assert_eq!(parse("").unwrap().backend, Backend::Disk { shared_checkpoints: None });
+        assert_eq!(parse("backend = \"disk\"").unwrap().backend, Backend::default());
         assert_eq!(parse("backend = \"memory\"").unwrap().backend, Backend::Memory);
         for key in ["shared_dir", "run_store_dir"] {
             let config = parse(&format!("{key} = \"/shared\"")).unwrap();
-            assert_eq!(config.backend, Backend::Disk(Volume::Shared("/shared".into())));
+            assert_eq!(
+                config.backend,
+                Backend::Disk { shared_checkpoints: Some("/shared".into()) }
+            );
         }
         for invalid in [
             "backend = \"ram\"",
@@ -598,7 +600,7 @@ mod tests {
         let zero = enabled.replace("period = \"1h\"", "period = \"0ms\"");
         assert!(parse_node_config(&zero).is_err());
         let local = enabled.replace("shared_dir =", "# shared_dir =");
-        assert_eq!(parse_node_config(&local).unwrap().backend, Backend::Disk(Volume::Local));
+        assert_eq!(parse_node_config(&local).unwrap().backend, Backend::default());
         let memory = local.replace("[storage]", "[storage]\nbackend = \"memory\"");
         assert!(parse_node_config(&memory).is_err());
     }

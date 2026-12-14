@@ -41,7 +41,7 @@ mod versioned;
 mod watch;
 
 pub use auth::RaftKey;
-pub use backend::{Backend, Volume};
+pub use backend::Backend;
 pub use config::{NodeConfig, RetentionPolicy, STALE_PREFIX, StoreConfig, raft_config};
 pub use incarnation::{Durability, IncarnationError, IncarnationStore, MemberId, Rollback, Slot};
 pub use recover::{Recovered, force_new_cluster};

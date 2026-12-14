@@ -232,7 +232,7 @@ pub(super) async fn receive(
 // The receiver owns the limit. A local snapshot can contain every live
 // run of its range plus the manifest, reference and signed envelope.
 fn transfer_limit(config: &crate::NodeConfig) -> u64 {
-    if config.backend.is_local() {
+    if config.backend.streams_snapshots() {
         let overhead = snapshot::Bundle::MAX_METADATA + MAX_ENVELOPE_BYTES as u64;
         return config.store.max_bytes.saturating_add(overhead);
     }
@@ -305,7 +305,7 @@ mod tests {
     fn local_transfer_admits_a_full_range_plus_metadata() {
         let mut config = crate::tests::test_config(Path::new("."));
         config.store.max_bytes = 64 << 30;
-        config.backend = crate::Backend::Disk(crate::Volume::Local);
+        config.backend = crate::Backend::default();
         let expected = config.store.max_bytes + snapshot::Bundle::MAX_METADATA;
         assert_eq!(transfer_limit(&config), expected + MAX_ENVELOPE_BYTES as u64);
         config.backend = crate::Backend::Memory;

@@ -20,24 +20,19 @@ use crate::store::sync_dir;
 /// Where the replica keeps its versioned data. Raft always has its own journal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Backend {
-    /// Persist data on the selected volume.
-    Disk(Volume),
+    /// Live data stays on the replica's volume under `data_dir`.
+    Disk {
+        /// Publish immutable checkpoints here for peers to fetch by digest.
+        /// With no repository, Raft transfers the checkpoint files directly.
+        shared_checkpoints: Option<PathBuf>,
+    },
     /// Keep data resident and recover from Raft snapshots and the journal.
     Memory,
 }
 
-/// Which replicas can read files on the volume.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Volume {
-    /// Each replica has its own volume under its data directory.
-    Local,
-    /// All replicas mount the same dedicated directory.
-    Shared(PathBuf),
-}
-
 impl Default for Backend {
     fn default() -> Self {
-        Self::Disk(Volume::Local)
+        Self::Disk { shared_checkpoints: None }
     }
 }
 
@@ -46,8 +41,8 @@ impl Backend {
     // must not invalidate a volume already initialized with one of them.
     fn marker(&self) -> &'static str {
         match self {
-            Self::Disk(Volume::Local) => "disk",
-            Self::Disk(Volume::Shared(_)) => "shared",
+            Self::Disk { shared_checkpoints: None } => "disk",
+            Self::Disk { shared_checkpoints: Some(_) } => "shared",
             Self::Memory => "memory",
         }
     }
@@ -55,13 +50,13 @@ impl Backend {
     /// Both disk layouts store a manifest reference in the Raft image.
     pub(crate) fn check_image(&self, state: &KvState) -> Result<(), SnapshotError> {
         match (self, state.snapshot_runs) {
-            (Self::Disk(_), Some(_)) | (Self::Memory, None) => Ok(()),
+            (Self::Disk { .. }, Some(_)) | (Self::Memory, None) => Ok(()),
             _ => Err(SnapshotError::StoreMismatch),
         }
     }
 
-    pub(crate) fn is_local(&self) -> bool {
-        matches!(self, Self::Disk(Volume::Local))
+    pub(crate) fn streams_snapshots(&self) -> bool {
+        matches!(self, Self::Disk { shared_checkpoints: None })
     }
 }
 
@@ -84,12 +79,12 @@ impl NodeConfig {
         if home.join(RANGES_DIR).try_exists()? {
             // Older nodes have no marker. Never reinterpret the old default
             // as local runs. An explicit legacy backend must match every image.
-            if self.backend.is_local() {
+            if self.backend.streams_snapshots() {
                 return Err(BackendError::Unmarked(path));
             }
             for id in ids {
                 let range = self.for_range(id);
-                if Path::new(range.storage.data_dir.as_str()).join("runs").try_exists()? {
+                if range.run_directory().try_exists()? {
                     return Err(BackendError::Unmarked(path));
                 }
                 if let Some((_, state)) = crate::snapshot::read(&range.snapshot_dir())? {
@@ -105,16 +100,18 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// Local `data_dir` has already been narrowed by `for_range`. The shared
-    /// mount instead serves all ranges and must preserve its existing layout.
-    pub(crate) fn run_directory(&self, range: RangeId) -> Option<PathBuf> {
+    /// The replica's working files never move to a checkpoint repository.
+    pub(crate) fn run_directory(&self) -> PathBuf {
+        Path::new(self.storage.data_dir.as_str()).join("runs")
+    }
+
+    /// Both checkpoint layouts retain the original per-range object names.
+    pub(crate) fn checkpoint_root(&self, range: RangeId) -> Option<PathBuf> {
         match &self.backend {
-            Backend::Disk(Volume::Local) => {
-                Some(Path::new(self.storage.data_dir.as_str()).join("runs"))
+            Backend::Disk { shared_checkpoints: Some(root) } => {
+                Some(root.join(RANGES_DIR).join(range.to_string()))
             }
-            Backend::Disk(Volume::Shared(root)) => {
-                Some(root.join("ranges").join(range.to_string()))
-            }
+            Backend::Disk { shared_checkpoints: None } => Some(self.run_directory()),
             Backend::Memory => None,
         }
     }

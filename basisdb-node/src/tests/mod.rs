@@ -225,7 +225,7 @@ async fn invariant_restart_recovers_committed_state() -> Result<()> {
 async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut config = test_config(&dir.path().join("node"));
-    config.backend = crate::Backend::Disk(crate::Volume::Local);
+    config.backend = crate::Backend::default();
     config.snapshot_entries = 3;
     let (_, runtime, _) = Ranges::open_first(&config).await?;
     let driver = tokio::spawn(runtime.clone().run());
@@ -624,13 +624,13 @@ fn decode_chunked(mut body: &str) -> Result<String> {
 
 #[tokio::test]
 async fn wal_only_node_rejects_backend_changes_before_replay() -> Result<()> {
+    use crate::Backend;
     use crate::backend::BackendError;
     use crate::range::RangeError;
-    use crate::{Backend, Volume};
 
     let dir = tempfile::tempdir()?;
-    let local = Backend::Disk(Volume::Local);
-    let shared = Backend::Disk(Volume::Shared(dir.path().join("shared")));
+    let local = Backend::default();
+    let shared = Backend::Disk { shared_checkpoints: Some(dir.path().join("shared")) };
     for (backend, marker, other) in [
         (local.clone(), "disk", Backend::Memory),
         (Backend::Memory, "memory", local.clone()),

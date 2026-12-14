@@ -25,7 +25,7 @@ use crate::range::Ranges;
 use crate::runtime::RaftRuntime;
 use crate::service::{KvApi, kv_app};
 use crate::transport::raft_app;
-use crate::{Backend, RaftKey, Volume};
+use crate::{Backend, RaftKey};
 
 /// Three nodes on loopback, each serving its Raft and client APIs until
 /// killed or dropped. A late node is opened but stays unreachable until
@@ -79,7 +79,7 @@ impl Cluster {
             StoreConfig::default(),
             late,
             &[],
-            Options { backend: Backend::Disk(Volume::Local), ..Options::default() },
+            Options { backend: Backend::default(), ..Options::default() },
         )
         .await
     }
@@ -92,7 +92,7 @@ impl Cluster {
             late,
             &[],
             Options {
-                backend: Backend::Disk(Volume::Shared(dir.join("runs"))),
+                backend: Backend::Disk { shared_checkpoints: Some(dir.join("runs")) },
                 ..Options::default()
             },
         )
@@ -110,7 +110,7 @@ impl Cluster {
             &[],
             &[],
             Options {
-                backend: Backend::Disk(Volume::Shared(dir.join("runs"))),
+                backend: Backend::Disk { shared_checkpoints: Some(dir.join("runs")) },
                 retention: retention.to_vec(),
                 ..Options::default()
             },

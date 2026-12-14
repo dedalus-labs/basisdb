@@ -6,16 +6,18 @@ object-storage design below is the target architecture.
 
 ## Storage on the current node
 
-The public storage choice is `Backend::Disk(Volume)` or `Backend::Memory`.
-The disk engine owns the file format and compaction policy.
+The public storage choice is disk or memory. The disk engine owns the file
+format and compaction policy. Each node has one private `data_dir` regardless
+of where it publishes checkpoints.
 
-`Volume::Local` is the default. Each node owns a volume. Each range writes
+Disk is the default. Each range writes
 sorted runs under `data_dir/ranges/<id>/runs`. Its Raft images reference
 immutable manifests on that same volume. A size-tiered merge runs in the
 background at checkpoints. Expiration takes priority when advancing the
 history watermark makes part of a run reclaimable.
 
-If a follower needs a snapshot, the leader streams the reference, manifest
+By default, a follower receives a snapshot directly from the leader.
+The leader streams the reference, manifest
 and run contents in manifest order under one signature. The receiver bounds
 staging by its configured per-range storage limit plus metadata. It verifies
 the signature, validates lengths and digests, syncs each object, then publishes
@@ -23,9 +25,17 @@ the manifest last. Only locally derived digest paths are used. Raft still
 decides whether to install the snapshot. The sender and receiver pin the
 objects against collection during transfer and installation.
 
-`Volume::Shared(path)` uses the same disk engine with a directory mounted
-by all replicas. Only the reference travels over Raft. The on-disk layout
-markers remain `disk` for local volumes and `shared` for shared volumes.
+With `storage.shared_dir`, the node publishes checkpoints in a directory
+mounted by all replicas. Raft sends the reference. Each follower verifies
+the referenced files while copying them to its own volume. The publisher
+writes the manifest last. Publication, installation and collection still
+require the repository. Normal reads use the local volume.
+
+The existing `disk` and `shared` markers identify how to recover a snapshot.
+The repository keeps its original `ranges/<id>/shared` paths. A node with an
+older shared layout and no local manifest installs its last published
+checkpoint, then replays its log. Old private directories on the shared
+mount remain untouched.
 
 `Backend::Memory` keeps versions in RAM and writes full snapshot images.
 Both backends recover from a checkpoint and the remaining Raft log.

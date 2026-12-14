@@ -59,10 +59,10 @@ protoc and `psql`, run
 python3 -B tests/sql/recovery.py
 ```
 
-The test creates fresh loopback nodes for WAL replay, the default local
-disk checkpoint, a resident store with full images, and shared sorted
-runs. It kills each process after an acknowledged
-commit and reopens the original data directory. The new process must see
+The test covers WAL replay, local disk checkpoints, memory with full
+images, and a shared checkpoint directory. It checks that live files stay
+on the local volume, kills each process after an acknowledged commit and
+reopens the original data directory. The new process must see
 the committed rows, keep a delete and a rollback, and enforce the unique
 index. This exercises process death on stable storage. It does not cover
 loss or rollback of the disk.

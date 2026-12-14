@@ -67,11 +67,11 @@ impl RaftRuntime {
         consensus.id = member.node();
         let (store, stale) = open_store(&config, &consensus, &boot)?;
         let mut persistent = store.persistent().clone();
-        let gc = config.run_directory(range).map(|root| {
+        let gc = config.checkpoint_root(range).map(|root| {
             super::snapshot_gc::SnapshotGc::new(
                 root.join("shared"),
                 member.node().0.to_string(),
-                config.backend.is_local(),
+                config.backend.streams_snapshots(),
             )
         });
         let _snapshot_hold = super::snapshot_gc::SnapshotGc::acquire(gc.clone()).await?;
