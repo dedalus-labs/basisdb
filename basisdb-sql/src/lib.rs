@@ -15,11 +15,12 @@ mod index;
 pub mod kv;
 pub mod logical;
 mod lower;
+mod planner;
+pub use planner::Planner;
 pub mod rows;
 mod schema;
 pub mod serve;
 pub mod session;
-mod subquery;
 mod write;
 
 use basisdb_columnar::plan::Plan;

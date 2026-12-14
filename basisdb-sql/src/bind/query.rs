@@ -3,57 +3,20 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Binds a `SELECT` over one table.
+//! Binds a query using one lexical scope per SELECT.
 
 use sqlparser::ast::{
     Distinct, Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByExpr, OrderByKind,
-    OrderByOptions, OrderBySort, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement,
-    TableFactor, TableWithJoins, Value, WildcardAdditionalOptions,
+    OrderByOptions, OrderBySort, Query, Select, SelectFlavor, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Value, WildcardAdditionalOptions,
 };
 
-use super::expr::{Exprs, boolean, column};
-use super::{Lookup, column_name, ident_name, object_name, reject, table};
+use super::expr::{Exprs, boolean};
+use super::scope::{self, Scope};
+use super::sets;
+use super::{Lookup, column_name, ident_name, object_name, reject};
 use crate::error::{SqlError, unsupported};
 use crate::logical::{LAgg, LExpr, LType, Logical, SortKey};
-use crate::serve::ServeError;
-use crate::session::Output;
-use crate::{Error, rows};
-
-/// Evaluate a table-free projection (including driver liveness probes) over
-/// its single empty input row. It has no row or document catalog to resolve.
-pub(crate) fn constants(statement: &Statement) -> Result<Option<Output>, ServeError> {
-    let Statement::Query(query) = statement else { return Ok(None) };
-    let SetExpr::Select(select) = query.body.as_ref() else { return Ok(None) };
-    if !select.from.is_empty() {
-        return Ok(None);
-    }
-    check_query(query).map_err(Error::from)?;
-    check_select(select).map_err(Error::from)?;
-    let group = matches!(&select.group_by, GroupByExpr::Expressions(keys, mods) if keys.is_empty() && mods.is_empty());
-    if !group
-        || select.having.is_some()
-        || select.selection.is_some()
-        || query.order_by.is_some()
-        || query.limit_clause.is_some()
-    {
-        return Err(Error::from(unsupported("clauses on SELECT without FROM")).into());
-    }
-    let mut columns = Vec::new();
-    let mut row = Vec::new();
-    for item in &select.projection {
-        let expressions = select_items(item, &[]).map_err(Error::from)?;
-        if expressions.is_empty() {
-            return Err(Error::from(unsupported("SELECT * without FROM")).into());
-        }
-        for (name, expr) in expressions {
-            let bound = Exprs::row(&[], "constant projection").bind(&expr).map_err(Error::from)?;
-            columns.push((name, bound.ty()));
-            row.push(rows::eval(&bound, &[])?);
-        }
-    }
-    Ok(Some(Output::Rows { columns, rows: vec![row] }))
-}
-
 fn check_query(query: &Query) -> Result<(), SqlError> {
     let Query {
         with,
@@ -79,11 +42,16 @@ fn check_query(query: &Query) -> Result<(), SqlError> {
 }
 
 pub(super) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
+    bind_in(query, lookup, None)
+}
+
+pub(super) fn bind_in<'a>(
+    query: &Query,
+    lookup: Lookup<'a>,
+    outer: Option<&'a Scope<'a>>,
+) -> Result<Logical, SqlError> {
     check_query(query)?;
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Err(unsupported("set operations, VALUES or nested queries"));
-    };
-    let mut plan = bind_select(select, query.order_by.as_ref(), lookup)?;
+    let mut plan = bind_body(&query.body, query.order_by.as_ref(), lookup, outer)?;
     let (limit, offset) = limit(query.limit_clause.as_ref())?;
     if limit.is_some() || offset > 0 {
         plan = Logical::Limit { input: Box::new(plan), limit, offset };
@@ -91,15 +59,49 @@ pub(super) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlErro
     Ok(plan)
 }
 
-fn bind_select(
+fn bind_body<'a>(
+    body: &SetExpr,
+    order_by: Option<&OrderBy>,
+    lookup: Lookup<'a>,
+    outer: Option<&'a Scope<'a>>,
+) -> Result<Logical, SqlError> {
+    let plan = match body {
+        SetExpr::Select(select) => return bind_select(select, order_by, lookup, outer),
+        SetExpr::Query(query) => bind_in(query, lookup, outer)?,
+        SetExpr::Values(values) => {
+            sets::values(values, &Scope { lookup: Some(lookup), outer, ..Scope::default() })?
+        }
+        SetExpr::SetOperation { left, right, op, set_quantifier } => sets::combine(
+            bind_body(left, None, lookup, outer)?,
+            bind_body(right, None, lookup, outer)?,
+            *op,
+            *set_quantifier,
+        )?,
+        _ => return Err(unsupported("this query body")),
+    };
+    let mut keys = Vec::new();
+    for item in order_items(order_by)? {
+        let columns = plan.columns();
+        let column = match item.expr {
+            Expr::Identifier(id) => {
+                position(id, columns)?.ok_or_else(|| SqlError::UnknownColumn(ident_name(id)))?
+            }
+            Expr::Value(_) => ordinal(item.expr, columns.len())?,
+            _ => return Err(unsupported("set ordering by an expression")),
+        };
+        keys.push(SortKey { column, desc: item.desc, nulls_first: item.nulls_first });
+    }
+    Ok(if keys.is_empty() { plan } else { Logical::Sort { input: Box::new(plan), keys } })
+}
+
+fn bind_select<'a>(
     select: &Select,
     order_by: Option<&OrderBy>,
-    lookup: Lookup<'_>,
+    lookup: Lookup<'a>,
+    outer: Option<&'a Scope<'a>>,
 ) -> Result<Logical, SqlError> {
     check_select(select)?;
-    let (table, schema) = scan(&select.from, lookup)?;
-    let columns = schema.columns();
-    let mut plan = Logical::Scan { table: table.clone() };
+    let (mut plan, columns) = scope::bind(&select.from, lookup, outer)?;
     if let Some(pred) = &select.selection {
         let pred = Exprs::row(&columns, "WHERE").bind(pred)?;
         boolean("WHERE", &pred)?;
@@ -141,7 +143,7 @@ fn bind_select(
         group = exprs.iter().map(|(_, expr)| expr.clone()).collect();
     }
     if grouped || distinct {
-        let regroup = |e: LExpr| regroup(e, &group, &columns, &table);
+        let regroup = |e: LExpr| regroup(e, &group, &columns);
         for (_, expr) in &mut exprs {
             *expr = regroup(expr.clone())?;
         }
@@ -238,82 +240,46 @@ fn check_select(select: &Select) -> Result<(), SqlError> {
     ])
 }
 
-/// The one table `from` names.
-fn scan(
-    from: &[TableWithJoins],
-    lookup: Lookup<'_>,
-) -> Result<(String, crate::catalog::TableSchema), SqlError> {
-    let [TableWithJoins { relation, joins }] = from else {
-        return Err(unsupported(if from.is_empty() { "SELECT without FROM" } else { "joins" }));
-    };
-    if !joins.is_empty() {
-        return Err(unsupported("joins"));
-    }
-    let TableFactor::Table {
-        name,
-        alias,
-        args,
-        with_hints,
-        version,
-        with_ordinality,
-        partitions,
-        json_path,
-        sample,
-        index_directives,
-        inheritance,
-    } = relation
-    else {
-        return Err(unsupported("FROM items other than a table"));
-    };
-    reject(&[
-        (alias.is_some(), "table aliases"),
-        (args.is_some(), "table functions"),
-        (!with_hints.is_empty(), "table hints"),
-        (version.is_some(), "time travel"),
-        (*with_ordinality, "WITH ORDINALITY"),
-        (!partitions.is_empty(), "PARTITION"),
-        (json_path.is_some(), "JSON paths on tables"),
-        (sample.is_some(), "TABLESAMPLE"),
-        (!index_directives.is_empty(), "index hints"),
-        (inheritance.is_some(), "ONLY"),
-    ])?;
-    table(name, lookup)
-}
-
 /// The named expressions one select item stands for. `*` stands for every
 /// column of the table, in catalog order.
-fn select_items(
-    item: &SelectItem,
-    columns: &[(String, LType)],
-) -> Result<Vec<(String, Expr)>, SqlError> {
+fn select_items(item: &SelectItem, columns: &Scope<'_>) -> Result<Vec<(String, Expr)>, SqlError> {
     match item {
         SelectItem::UnnamedExpr(expr) => Ok(vec![(column_name(expr), expr.clone())]),
         SelectItem::ExprWithAlias { expr, alias } => Ok(vec![(ident_name(alias), expr.clone())]),
-        SelectItem::Wildcard(WildcardAdditionalOptions {
-            wildcard_token: _,
-            opt_ilike,
-            opt_exclude,
-            opt_except,
-            opt_replace,
-            opt_rename,
-            opt_alias,
-        }) => {
-            reject(&[
-                (opt_ilike.is_some(), "SELECT * ILIKE"),
-                (opt_exclude.is_some(), "SELECT * EXCLUDE"),
-                (opt_except.is_some(), "SELECT * EXCEPT"),
-                (opt_replace.is_some(), "SELECT * REPLACE"),
-                (opt_rename.is_some(), "SELECT * RENAME"),
-                (opt_alias.is_some(), "an alias on SELECT *"),
-            ])?;
-            Ok(columns
-                .iter()
-                .map(|(name, _)| (name.clone(), Expr::Identifier(Ident::with_quote('"', name))))
-                .collect())
+        SelectItem::QualifiedWildcard(
+            SelectItemQualifiedWildcardKind::ObjectName(name),
+            options,
+        ) => {
+            check_wildcard(options)?;
+            columns.expand(Some(&object_name(name)?))
         }
-        SelectItem::QualifiedWildcard(..) => Err(unsupported("qualified wildcards")),
+        SelectItem::Wildcard(options) => {
+            check_wildcard(options)?;
+            columns.expand(None)
+        }
+        SelectItem::QualifiedWildcard(..) => Err(unsupported("expression wildcards")),
         SelectItem::ExprWithAliases { .. } => Err(unsupported("multiple aliases")),
     }
+}
+
+fn check_wildcard(options: &WildcardAdditionalOptions) -> Result<(), SqlError> {
+    let WildcardAdditionalOptions {
+        wildcard_token: _,
+        opt_ilike,
+        opt_exclude,
+        opt_except,
+        opt_replace,
+        opt_rename,
+        opt_alias,
+    } = options;
+    reject(&[
+        (opt_ilike.is_some(), "SELECT * ILIKE"),
+        (opt_exclude.is_some(), "SELECT * EXCLUDE"),
+        (opt_except.is_some(), "SELECT * EXCEPT"),
+        (opt_replace.is_some(), "SELECT * REPLACE"),
+        (opt_rename.is_some(), "SELECT * RENAME"),
+        (opt_alias.is_some(), "an alias on SELECT *"),
+    ])
 }
 
 /// Postgres resolves a bare GROUP BY name to an input column first, then to an
@@ -321,7 +287,7 @@ fn select_items(
 fn group_keys(
     group_by: &GroupByExpr,
     items: &[(String, Expr)],
-    columns: &[(String, LType)],
+    columns: &Scope<'_>,
 ) -> Result<Vec<LExpr>, SqlError> {
     let GroupByExpr::Expressions(keys, modifiers) = group_by else {
         return Err(unsupported("GROUP BY ALL"));
@@ -332,11 +298,15 @@ fn group_keys(
     let mut row = Exprs::row(columns, "GROUP BY");
     keys.iter()
         .map(|key| match key {
-            Expr::Value(_) => Err(unsupported("GROUP BY position")),
-            Expr::Identifier(id) if column(columns, id).is_err() => match alias(id, items) {
-                Some(item) => row.bind(item),
-                None => row.bind(key),
-            },
+            Expr::Value(_) => row.bind(&items[ordinal(key, items.len())?].1),
+            Expr::Identifier(id)
+                if matches!(columns.resolve(None, id), Err(SqlError::UnknownColumn(_))) =>
+            {
+                match position(id, items)? {
+                    Some(i) => row.bind(&items[i].1),
+                    None => row.bind(key),
+                }
+            }
             _ => row.bind(key),
         })
         .collect()
@@ -393,7 +363,7 @@ impl SortTarget {
 fn sort_target(
     expr: &Expr,
     items: &[(String, Expr)],
-    columns: &[(String, LType)],
+    columns: &Scope<'_>,
     aggs: &mut Vec<LAgg>,
 ) -> Result<SortTarget, SqlError> {
     match expr {
@@ -405,18 +375,8 @@ fn sort_target(
             }
             Ok(SortTarget::Expr(bound))
         }
-        Expr::Value(v) if matches!(v.value, Value::Number(..)) => {
-            let Value::Number(n, _) = &v.value else {
-                return Err(unsupported("ORDER BY literal"));
-            };
-            let pos =
-                n.parse::<usize>().ok().filter(|p| (1..=items.len()).contains(p)).ok_or_else(
-                    || SqlError::Syntax("ORDER BY position outside the select list".into()),
-                )?;
-            Ok(SortTarget::Alias(pos - 1))
-        }
-        Expr::Value(_) => Err(unsupported("ORDER BY literal")),
-        Expr::Identifier(id) => match items.iter().position(|(n, _)| *n == ident_name(id)) {
+        Expr::Value(_) => Ok(SortTarget::Alias(ordinal(expr, items.len())?)),
+        Expr::Identifier(id) => match position(id, items)? {
             Some(column) => Ok(SortTarget::Alias(column)),
             None => Exprs::grouped(columns, aggs).bind(expr).map(SortTarget::Expr),
         },
@@ -424,30 +384,41 @@ fn sort_target(
     }
 }
 
-fn alias<'a>(id: &Ident, items: &'a [(String, Expr)]) -> Option<&'a Expr> {
-    let name = ident_name(id);
-    items.iter().find(|(n, _)| *n == name).map(|(_, e)| e)
+fn ordinal(expr: &Expr, n: usize) -> Result<usize, SqlError> {
+    let i = number(expr, "position")?;
+    usize::try_from(i)
+        .ok()
+        .filter(|p| (1..=n).contains(p))
+        .map(|i| i - 1)
+        .ok_or_else(|| SqlError::Syntax("Position outside the select list".into()))
 }
 
-/// Rewrites a select expression over the aggregate's output: group keys become
-/// its first columns and aggregate slots its last.
-fn regroup(
-    expr: LExpr,
-    group: &[LExpr],
-    columns: &[(String, LType)],
-    table: &str,
-) -> Result<LExpr, SqlError> {
+fn position<T: PartialEq>(id: &Ident, items: &[(String, T)]) -> Result<Option<usize>, SqlError> {
+    let name = ident_name(id);
+    let mut found = items.iter().enumerate().filter(|(_, (n, _))| *n == name);
+    let Some((i, (_, first))) = found.next() else { return Ok(None) };
+    if found.any(|(_, (_, item))| first != item) {
+        return Err(SqlError::Ambiguous(name));
+    }
+    Ok(Some(i))
+}
+
+fn regroup(expr: LExpr, group: &[LExpr], columns: &Scope<'_>) -> Result<LExpr, SqlError> {
     if let Some(index) = group.iter().position(|g| *g == expr) {
         return Ok(LExpr::Column { index, ty: expr.ty() });
     }
     match expr {
-        LExpr::Column { index, ty } if index >= columns.len() => {
-            Ok(LExpr::Column { index: group.len() + index - columns.len(), ty })
+        LExpr::Column { index, ty } if index >= columns.fields.len() => {
+            Ok(LExpr::Column { index: group.len() + index - columns.fields.len(), ty })
         }
         LExpr::Column { index, .. } => {
-            Err(SqlError::Ungrouped(format!("{table}.{}", columns[index].0)))
+            let field = &columns.fields[index];
+            Err(SqlError::Ungrouped(format!("{}.{}", field.relation, field.name)))
         }
-        other => other.try_map_children(|child| regroup(child, group, columns, table)),
+        LExpr::Scalar { .. } | LExpr::Exists(_) | LExpr::Member { .. } => {
+            Err(unsupported("subquery over grouped slots"))
+        }
+        other => other.try_map_children(|child| regroup(child, group, columns)),
     }
 }
 

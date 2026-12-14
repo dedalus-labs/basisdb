@@ -12,6 +12,7 @@ use sqlparser::ast::{
 };
 
 use super::expr::{Exprs, boolean};
+use super::scope::Scope;
 use super::{Lookup, object_name, reject, row_table};
 use crate::catalog::TableDesc;
 use crate::error::{SqlError, unsupported};
@@ -122,7 +123,7 @@ fn conflict(desc: &TableDesc, clause: &OnInsert) -> Result<(usize, LExpr), SqlEr
     if desc.primary_key.contains(&index) {
         return Err(unsupported("updating a primary key"));
     }
-    let expr = Exprs::row(&[], "ON CONFLICT").bind(value)?;
+    let expr = Exprs::row(&Scope::default(), "ON CONFLICT").bind(value)?;
     Ok((index, assignment(desc, index, expr)?))
 }
 
@@ -188,7 +189,7 @@ fn bind_row(
     }
     let mut full = vec![None; desc.columns.len()];
     for (&index, expr) in targets.iter().zip(row) {
-        let value = Exprs::row(&[], "VALUES").bind(expr)?;
+        let value = Exprs::row(&Scope::default(), "VALUES").bind(expr)?;
         full[index] = Some(assignment(desc, index, value)?);
     }
     Ok(full)
@@ -291,10 +292,7 @@ fn bind_target(table: &TableWithJoins) -> Result<&ObjectName, SqlError> {
     }
 }
 
-fn bind_filter(
-    selection: Option<&Expr>,
-    columns: &[(String, LType)],
-) -> Result<Option<LExpr>, SqlError> {
+fn bind_filter(selection: Option<&Expr>, columns: &Scope<'_>) -> Result<Option<LExpr>, SqlError> {
     let Some(pred) = selection else {
         return Ok(None);
     };
@@ -303,8 +301,8 @@ fn bind_filter(
     Ok(Some(pred))
 }
 
-fn list_columns(desc: &TableDesc) -> Vec<(String, LType)> {
-    desc.columns.iter().map(|c| (c.name.clone(), c.ty)).collect()
+fn list_columns(desc: &TableDesc) -> Scope<'static> {
+    Scope::table(&desc.name, desc.columns.iter().map(|c| (c.name.clone(), c.ty)))
 }
 
 fn find_column(desc: &TableDesc, name: &str) -> Result<usize, SqlError> {

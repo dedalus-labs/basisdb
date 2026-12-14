@@ -10,13 +10,14 @@ use std::collections::{HashMap, HashSet};
 
 use basisdb_mvcc::Value;
 
-use super::{RowError, eval};
+use super::{Execution, RowError};
 use crate::logical::{LAgg, LExpr};
 
 enum Acc {
     Count(i64),
     Distinct(HashSet<Value>),
     Sum(Option<i128>),
+    Avg { total: i128, count: u64 },
     Min(Option<Value>),
     Max(Option<Value>),
 }
@@ -26,20 +27,27 @@ impl Acc {
         match agg {
             LAgg::CountStar | LAgg::Count(_) => Self::Count(0),
             LAgg::CountDistinct(_) => Self::Distinct(HashSet::new()),
+            LAgg::Avg(_) => Self::Avg { total: 0, count: 0 },
             LAgg::Sum(_) => Self::Sum(None),
             LAgg::Min(_) => Self::Min(None),
             LAgg::Max(_) => Self::Max(None),
         }
     }
 
-    fn add(&mut self, agg: &LAgg, row: &[Value]) -> Result<(), RowError> {
+    fn add(
+        &mut self,
+        execution: &mut Execution<'_>,
+        agg: &LAgg,
+        row: &[Value],
+    ) -> Result<(), RowError> {
         let value = match agg {
             LAgg::CountStar => Value::Bool(true),
             LAgg::Count(e)
             | LAgg::CountDistinct(e)
+            | LAgg::Avg(e)
             | LAgg::Sum(e)
             | LAgg::Min(e)
-            | LAgg::Max(e) => eval(e, row)?,
+            | LAgg::Max(e) => execution.eval(e, row)?,
         };
         // Every aggregate but COUNT(*) skips NULL inputs.
         if value == Value::Null {
@@ -48,21 +56,31 @@ impl Acc {
         match (self, value) {
             (Self::Count(n), _) => *n += 1,
             (Self::Distinct(seen), value) => {
-                seen.insert(value);
+                let LAgg::CountDistinct(expr) = agg else {
+                    return Err(RowError::Corrupt("inconsistent distinct accumulator".into()));
+                };
+                seen.insert(super::numeric::identity(value, expr.ty())?);
+            }
+            (Self::Avg { total, count }, Value::Int(n)) => {
+                // At most usize::MAX input rows, each a signed 64-bit integer.
+                *total += i128::from(n);
+                *count += 1;
             }
             (Self::Sum(total), Value::Int(n)) => *total = Some(total.unwrap_or(0) + i128::from(n)),
-            (Self::Min(best), value) => {
-                if best.as_ref().is_none_or(|b| value < *b) {
+            (Self::Min(best) | Self::Max(best), value) => {
+                let better = match best {
+                    None => true,
+                    Some(v) => {
+                        let order = super::numeric::compare(&value, agg.ty(), v, agg.ty())?;
+                        if matches!(agg, LAgg::Min(_)) { order.is_lt() } else { order.is_gt() }
+                    }
+                };
+                if better {
                     *best = Some(value);
                 }
             }
-            (Self::Max(best), value) => {
-                if best.as_ref().is_none_or(|b| value > *b) {
-                    *best = Some(value);
-                }
-            }
-            (Self::Sum(_), other) => {
-                return Err(RowError::Unsupported(format!("SUM of {other:?}")));
+            (Self::Avg { .. } | Self::Sum(_), other) => {
+                return Err(RowError::Unsupported(format!("integer aggregate over {other:?}")));
             }
         }
         Ok(())
@@ -73,6 +91,7 @@ impl Acc {
             Self::Count(n) => Value::Int(n),
             Self::Distinct(seen) => Value::Int(i64::try_from(seen.len()).unwrap_or(i64::MAX)),
             Self::Sum(None) | Self::Min(None) | Self::Max(None) => Value::Null,
+            Self::Avg { total, count } => super::numeric::average(total, count),
             Self::Sum(Some(total)) => Value::Int(
                 i64::try_from(total).map_err(|_| RowError::Overflow(format!("SUM = {total}")))?,
             ),
@@ -83,6 +102,7 @@ impl Acc {
 
 /// Without group keys, an empty input still yields one row of aggregates.
 pub(super) fn run(
+    execution: &mut Execution<'_>,
     group: &[LExpr],
     aggs: &[LAgg],
     rows: Vec<Vec<Value>>,
@@ -94,13 +114,15 @@ pub(super) fn run(
         groups.push((Vec::new(), aggs.iter().map(Acc::new).collect()));
     }
     for row in rows {
-        let key = group.iter().map(|e| eval(e, &row)).collect::<Result<Vec<_>, _>>()?;
-        let slot = *index.entry(key.clone()).or_insert_with(|| {
-            groups.push((key, aggs.iter().map(Acc::new).collect()));
-            groups.len() - 1
-        });
+        let key = group.iter().map(|e| execution.eval(e, &row)).collect::<Result<Vec<_>, _>>()?;
+        let slot = *index
+            .entry(super::numeric::key(&key, group.iter().map(LExpr::ty))?)
+            .or_insert_with(|| {
+                groups.push((key, aggs.iter().map(Acc::new).collect()));
+                groups.len() - 1
+            });
         for (acc, agg) in groups[slot].1.iter_mut().zip(aggs) {
-            acc.add(agg, &row)?;
+            acc.add(execution, agg, &row)?;
         }
     }
     groups

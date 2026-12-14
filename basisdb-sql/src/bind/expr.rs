@@ -6,38 +6,83 @@
 //! Binds scalar expressions with Postgres typing.
 
 mod temporal;
+mod types;
+pub(super) use types::unify;
+use types::{arith_type, is_compatible, is_numeric};
 
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, DataType, DateTimeField, DuplicateTreatment, Expr,
     ExtractSyntax, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
-    Ident, InTarget, UnaryOperator, Value,
+    InTarget, UnaryOperator, Value,
 };
 
-use super::{ident_name, object_name, reject};
+use super::scope::Scope;
+use super::{object_name, reject};
 use crate::error::{SqlError, unsupported};
 use crate::logical::{ArithOp, CmpOp, DateField, LAgg, LExpr, LType, Literal};
 
 /// Binds scalar expressions over `columns`. Aggregate calls are allowed only
 /// when `aggs` collects them. Each becomes a slot column past the columns.
 pub(super) struct Exprs<'a> {
-    columns: &'a [(String, LType)],
+    columns: &'a Scope<'a>,
     aggs: Option<&'a mut Vec<LAgg>>,
     clause: &'static str,
 }
 
 impl<'a> Exprs<'a> {
-    pub(super) fn row(columns: &'a [(String, LType)], clause: &'static str) -> Self {
+    pub(super) fn row(columns: &'a Scope<'a>, clause: &'static str) -> Self {
         Self { columns, aggs: None, clause }
     }
 
-    pub(super) fn grouped(columns: &'a [(String, LType)], aggs: &'a mut Vec<LAgg>) -> Self {
+    pub(super) fn grouped(columns: &'a Scope<'a>, aggs: &'a mut Vec<LAgg>) -> Self {
         Self { columns, aggs: Some(aggs), clause: "" }
     }
 
     pub(super) fn bind(&mut self, expr: &Expr) -> Result<LExpr, SqlError> {
         match expr {
-            Expr::Identifier(id) => column(self.columns, id),
-            Expr::Nested(inner) => self.bind(inner),
+            Expr::Identifier(id) => self.columns.resolve(None, id),
+            Expr::CompoundIdentifier(ids) => match ids.as_slice() {
+                [rel, id] => self.columns.resolve(Some(rel), id),
+                _ => Err(unsupported("multi-part column paths")),
+            },
+            Expr::Subquery(q) => {
+                let query = self.columns.subquery(q)?;
+                let ty = single_type(&query)?;
+                Ok(LExpr::Scalar { query, ty })
+            }
+            Expr::Exists { subquery, negated } => {
+                let test = LExpr::Exists(self.columns.subquery(subquery)?);
+                Ok(if *negated { LExpr::Not(Box::new(test)) } else { test })
+            }
+            Expr::In { expr, target: InTarget::Subquery(q), negated, global: false } => {
+                let query = self.columns.subquery(q)?;
+                let ty = single_type(&query)?;
+                // A string literal acquires the type of the compared slot at bind time.
+                let expr = match self.bind(expr)? {
+                    LExpr::Lit(Literal::Text(text)) if ty.is_integer() => {
+                        let n = crate::catalog::integer_text(&text, ty)?;
+                        ty.check_integer(n)?;
+                        LExpr::Lit(Literal::Int(n))
+                    }
+                    other => other,
+                };
+                if !is_compatible(expr.ty(), ty) || ty == LType::Json {
+                    return Err(SqlError::Operator {
+                        operator: "IN".into(),
+                        operands: format!("{} and {ty}", expr.ty()),
+                    });
+                }
+                let test = LExpr::Member { expr: Box::new(expr), query };
+                Ok(if *negated { LExpr::Not(Box::new(test)) } else { test })
+            }
+            Expr::Nested(inner) => {
+                match super::sets::inline(std::slice::from_ref(inner.as_ref()), self.columns)? {
+                    Some(e) => Ok(e),
+                    None => self.bind(inner),
+                }
+            }
+            Expr::Tuple(items) => super::sets::inline(items, self.columns)?
+                .ok_or_else(|| unsupported("row expressions")),
             Expr::Between { expr, low, high, negated } => {
                 let expr = self.bind(expr)?;
                 let low = self.bind(low)?;
@@ -77,8 +122,8 @@ impl<'a> Exprs<'a> {
             Expr::IsNotNull(e) => {
                 Ok(LExpr::IsNull { expr: Box::new(self.bind(e)?), negated: true })
             }
-            Expr::Case { case_token: _, end_token: _, operand: None, conditions, else_result } => {
-                self.case(conditions, else_result.as_deref())
+            Expr::Case { case_token: _, end_token: _, operand, conditions, else_result } => {
+                self.case(operand.as_deref(), conditions, else_result.as_deref())
             }
             Expr::Cast {
                 kind: CastKind::DoubleColon | CastKind::Cast,
@@ -170,14 +215,25 @@ impl<'a> Exprs<'a> {
 
     fn case(
         &mut self,
+        operand: Option<&Expr>,
         conditions: &[CaseWhen],
         otherwise: Option<&Expr>,
     ) -> Result<LExpr, SqlError> {
+        let operand = operand.map(|expr| self.bind(expr).map(Box::new)).transpose()?;
         let mut arms = Vec::with_capacity(conditions.len());
         let mut ty = LType::Unknown;
         for CaseWhen { condition, result } in conditions {
             let when = self.bind(condition)?;
-            boolean("CASE", &when)?;
+            if let Some(base) = &operand {
+                if !is_compatible(base.ty(), when.ty()) || base.ty() == LType::Json {
+                    return Err(SqlError::Operator {
+                        operator: "=".into(),
+                        operands: format!("{} and {}", base.ty(), when.ty()),
+                    });
+                }
+            } else {
+                boolean("CASE", &when)?;
+            }
             let then = self.bind(result)?;
             ty = unify("CASE", ty, then.ty())?;
             arms.push((when, then));
@@ -186,7 +242,7 @@ impl<'a> Exprs<'a> {
         if let Some(e) = &otherwise {
             ty = unify("CASE", ty, e.ty())?;
         }
-        Ok(LExpr::Case { arms, otherwise: otherwise.map(Box::new), ty })
+        Ok(LExpr::Case { operand, arms, otherwise: otherwise.map(Box::new), ty })
     }
 
     fn extract(&mut self, field: &DateTimeField, expr: &Expr) -> Result<LExpr, SqlError> {
@@ -289,20 +345,18 @@ impl<'a> Exprs<'a> {
                 ("now", []) => {
                     return Ok(LExpr::Lit(Literal::Timestamp(super::START.get())));
                 }
-                // A column is safe to duplicate in the equivalent CASE expression.
-                (
-                    "coalesce",
-                    [FunctionArgExpr::Expr(Expr::Identifier(id)), FunctionArgExpr::Expr(default)],
-                ) => {
-                    let value = column(self.columns, id)?;
-                    let other = self.bind(default)?;
-                    let ty = unify("COALESCE", value.ty(), other.ty())?;
-                    let present = LExpr::IsNull { expr: Box::new(value.clone()), negated: true };
-                    return Ok(LExpr::Case {
-                        arms: vec![(present, value)],
-                        otherwise: Some(Box::new(other)),
-                        ty,
-                    });
+                ("coalesce", items) if !items.is_empty() => {
+                    let mut ty = LType::Unknown;
+                    let mut bound = Vec::with_capacity(items.len());
+                    for arg in items {
+                        let FunctionArgExpr::Expr(expr) = arg else {
+                            return Err(unsupported("COALESCE with wildcard"));
+                        };
+                        let value = self.bind(expr)?;
+                        ty = unify("COALESCE", ty, value.ty())?;
+                        bound.push(value);
+                    }
+                    return Ok(LExpr::Coalesce { items: bound, ty });
                 }
                 _ => {}
             }
@@ -313,6 +367,10 @@ impl<'a> Exprs<'a> {
             ("count", false, [FunctionArgExpr::Wildcard]) => LAgg::CountStar,
             ("count", false, [FunctionArgExpr::Expr(e)]) => LAgg::Count(arg(e)?),
             ("count", true, [FunctionArgExpr::Expr(e)]) => LAgg::CountDistinct(arg(e)?),
+            ("avg", false, [FunctionArgExpr::Expr(e)]) => match arg(e)? {
+                e if e.ty().is_integer() => LAgg::Avg(e),
+                e => return Err(unsupported(format!("avg({})", e.ty()))),
+            },
             ("sum", false, [FunctionArgExpr::Expr(e)]) => match arg(e)? {
                 e if e.ty().is_integer() => LAgg::Sum(e),
                 e => return Err(unsupported(format!("sum({})", e.ty()))),
@@ -331,7 +389,7 @@ impl<'a> Exprs<'a> {
     }
 
     fn aggregate(&mut self, agg: LAgg) -> Result<LExpr, SqlError> {
-        let width = self.columns.len();
+        let width = self.columns.fields.len();
         let Some(aggs) = self.aggs.as_deref_mut() else {
             return Err(SqlError::AggregateNotAllowed(self.clause));
         };
@@ -341,56 +399,6 @@ impl<'a> Exprs<'a> {
             aggs.len() - 1
         });
         Ok(LExpr::Column { index: width + index, ty })
-    }
-}
-
-fn is_numeric(ty: LType) -> bool {
-    ty.is_integer() || ty == LType::Numeric
-}
-
-/// Whether two types compare: equal, both numeric, or one an untyped NULL.
-fn is_compatible(a: LType, b: LType) -> bool {
-    a == b || a == LType::Unknown || b == LType::Unknown || (is_numeric(a) && is_numeric(b))
-}
-
-/// The type of a CASE whose branches so far have type `acc` and whose next
-/// branch has type `next`.
-fn unify(clause: &'static str, acc: LType, next: LType) -> Result<LType, SqlError> {
-    match (acc, next) {
-        (LType::Unknown, ty) | (ty, LType::Unknown) => Ok(ty),
-        (a, b) if a == b => Ok(a),
-        (a, b) if a.is_integer() && b.is_integer() => Ok(wider(a, b)),
-        (a, b) if is_numeric(a) && is_numeric(b) => Ok(LType::Numeric),
-        (a, b) => {
-            Err(SqlError::Operator { operator: clause.into(), operands: format!("{a} and {b}") })
-        }
-    }
-}
-
-/// The result of a binary operation on integers uses the wider operand.
-fn wider(a: LType, b: LType) -> LType {
-    if a == LType::Int || b == LType::Int {
-        LType::Int
-    } else if a == LType::Int4 || b == LType::Int4 {
-        LType::Int4
-    } else {
-        LType::Int2
-    }
-}
-
-fn arith_type(op: ArithOp, l: LType, r: LType) -> Option<LType> {
-    use LType::{Interval, Numeric, Timestamptz, Unknown};
-    match (op, l, r) {
-        (_, t, Unknown) | (_, Unknown, t) if is_numeric(t) => Some(t),
-        (_, a, b) if a.is_integer() && b.is_integer() => Some(wider(a, b)),
-        (_, a, b) if is_numeric(a) && is_numeric(b) => Some(Numeric),
-        (ArithOp::Add | ArithOp::Sub, Timestamptz, Interval)
-        | (ArithOp::Add, Interval, Timestamptz) => Some(Timestamptz),
-        (ArithOp::Sub, Timestamptz, Timestamptz) => Some(Interval),
-        (ArithOp::Mul, Interval, n) | (ArithOp::Mul, n, Interval) if is_numeric(n) => {
-            Some(Interval)
-        }
-        _ => None,
     }
 }
 
@@ -443,13 +451,11 @@ pub(super) fn boolean(clause: &'static str, e: &LExpr) -> Result<(), SqlError> {
     }
 }
 
-pub(super) fn column(columns: &[(String, LType)], id: &Ident) -> Result<LExpr, SqlError> {
-    let name = ident_name(id);
-    columns
-        .iter()
-        .position(|(n, _)| *n == name)
-        .map(|index| LExpr::Column { index, ty: columns[index].1 })
-        .ok_or(SqlError::UnknownColumn(name))
+fn single_type(query: &crate::logical::Logical) -> Result<LType, SqlError> {
+    let [(_, e)] = query.columns() else {
+        return Err(SqlError::Syntax("Subquery must return only one column".into()));
+    };
+    Ok(e.ty())
 }
 
 fn literal(value: &Value) -> Result<Literal, SqlError> {

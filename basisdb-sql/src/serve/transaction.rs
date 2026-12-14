@@ -102,6 +102,6 @@ impl Transaction {
             Self::Idle => None,
             Self::Aborted => return Err(ServeError::Aborted),
         };
-        response(session::execute_in(db, &statement, batch).await?)
+        response(session::execute_in(db, &statement, batch, &mut crate::Planner::default()).await?)
     }
 }

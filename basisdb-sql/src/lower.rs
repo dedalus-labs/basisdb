@@ -173,7 +173,7 @@ fn agg(a: &LAgg) -> Result<Agg, LowerError> {
         LAgg::CountDistinct(e) => Ok(Agg::CountDistinct(expr(e)?)),
         LAgg::Min(e) => Ok(Agg::Min(int(e)?)),
         LAgg::Max(e) => Ok(Agg::Max(int(e)?)),
-        LAgg::Count(_) | LAgg::Sum(_) => Err(LowerError::Agg(a.to_string())),
+        LAgg::Count(_) | LAgg::Avg(_) | LAgg::Sum(_) => Err(LowerError::Agg(a.to_string())),
     }
 }
 

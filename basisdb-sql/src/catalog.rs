@@ -12,19 +12,18 @@ mod width;
 
 use crate::error::SqlError;
 use crate::logical::LType;
-use crate::rows::RowError;
 
 impl LType {
     /// All integer widths share a signed 64-bit core value. Check the SQL
     /// width before a write or an arithmetic result leaves the row engine.
-    pub(crate) fn check_integer(self, value: i64) -> Result<(), RowError> {
+    pub(crate) fn check_integer(self, value: i64) -> Result<(), SqlError> {
         let (min, max) = match self {
             Self::Int2 => (i64::from(i16::MIN), i64::from(i16::MAX)),
             Self::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
             _ => return Ok(()),
         };
         if !width::fits_integer(value, min, max) {
-            return Err(SqlError::IntegerRange(self).into());
+            return Err(SqlError::IntegerRange(self));
         }
         Ok(())
     }

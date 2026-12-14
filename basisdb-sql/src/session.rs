@@ -23,7 +23,7 @@ use crate::logical::{Command, LType, Logical};
 use crate::rows::{self, RowError};
 use crate::serve::{Catalog, CatalogError, ServeError};
 use crate::write::{self, Batch, Plan};
-use crate::{Error, bind, lower};
+use crate::{Error, Planner, bind, lower};
 
 /// What a statement returns.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,7 +58,17 @@ pub enum Tag {
 /// table. CREATE TABLE refuses a document table's name, but ingest does not
 /// yet refuse a row table's name.
 pub async fn execute<D: Catalog + Kv>(db: &D, statement: &Statement) -> Result<Output, ServeError> {
-    execute_in(db, statement, None).await
+    execute_with(db, statement, &mut Planner::default()).await
+}
+
+/// Execute a statement with a caller-supplied planning budget. Counters
+/// remain available to the caller, including when the operation fails.
+pub async fn execute_with<D: Catalog + Kv>(
+    db: &D,
+    statement: &Statement,
+    planner: &mut Planner,
+) -> Result<Output, ServeError> {
+    execute_in(db, statement, None, planner).await
 }
 
 /// Interactive statements share one snapshot and read their own writes.
@@ -66,18 +76,21 @@ pub(crate) async fn execute_in<D: Catalog + Kv>(
     db: &D,
     statement: &Statement,
     batch: Option<(&mut Batch, &SharedPin)>,
+    planner: &mut Planner,
 ) -> Result<Output, ServeError> {
     if let Some((batch, snapshot)) = batch {
         let documents = db.tables().await;
         let mut plan = Plan::new(snapshot, batch, true);
         return bind::START
-            .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents))
+            .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents, planner))
             .await;
     }
     let (documents, pin) = tokio::join!(db.tables(), db.snapshot());
     if let Ok(names) = &documents {
         let document = |name: &str| names.contains(name).then_some(TableSchema::Documents);
-        if let Ok(Command::Query(logical)) = bind(statement, &document) {
+        if let Ok(Command::Query(logical)) = bind(statement, &document)
+            && logical.table().is_some()
+        {
             return run_document_query(db, &logical).await;
         }
     }
@@ -85,7 +98,7 @@ pub(crate) async fn execute_in<D: Catalog + Kv>(
     let mut batch = Batch::default();
     let mut plan = Plan::new(&pin, &mut batch, false);
     let output = bind::START
-        .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents))
+        .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents, planner))
         .await?;
     commit(db, batch).await?;
     Ok(output)
@@ -105,22 +118,14 @@ async fn run_statement(
     plan: &mut Plan<'_>,
     statement: &Statement,
     documents: &Result<BTreeSet<String>, CatalogError>,
+    planner: &mut Planner,
 ) -> Result<Output, ServeError> {
     if let Some(output) = crate::schema::ddl(plan, statement)? {
         return Ok(output);
     }
-    if let Some(output) = crate::bind::query::constants(statement)? {
-        return Ok(output);
-    }
-    let statement = crate::subquery::resolve(statement, |inner| {
-        let Command::Query(logical) = bind_at(inner, plan, documents)? else {
-            return Err(RowError::Unsupported("non-query subquery".into()).into());
-        };
-        run_row_query(plan, &logical)
-    })?;
-    let command = bind_at(&statement, plan, documents)?;
+    let command = bind_at(statement, plan, documents)?;
     Ok(match command {
-        Command::Query(logical) => return run_row_query(plan, &logical),
+        Command::Query(logical) => return run_row_query(plan, &logical, planner),
         Command::CreateTable(desc) => {
             // A new row table must not take a document table's name.
             let documents =
@@ -181,15 +186,24 @@ fn output_columns(logical: &Logical) -> Vec<(String, LType)> {
     logical.columns().iter().map(|(name, e)| (name.clone(), e.ty())).collect()
 }
 
-fn run_row_query(plan: &mut Plan<'_>, logical: &Logical) -> Result<Output, ServeError> {
-    let desc = plan.require_table(logical.table())?;
-    let rows = plan.read(&desc, logical.scan_filter())?.into_iter().map(|(_, row)| row).collect();
-    Ok(Output::Rows { columns: output_columns(logical), rows: rows::run(logical, rows)? })
+fn run_row_query(
+    plan: &mut Plan<'_>,
+    logical: &Logical,
+    planner: &mut Planner,
+) -> Result<Output, ServeError> {
+    let rows = rows::Execution::new(planner, &mut |table, filter| {
+        let desc = plan.require_table(table)?;
+        Ok(plan.read(&desc, filter)?.into_iter().map(|(_, row)| row).collect())
+    })
+    .run(logical)?;
+    Ok(Output::Rows { columns: output_columns(logical), rows })
 }
 
 async fn run_document_query<D: Catalog>(db: &D, logical: &Logical) -> Result<Output, ServeError> {
     let plan = lower(logical).map_err(Error::from)?;
-    let segments = db.scan(logical.table()).await?;
+    let table =
+        logical.table().ok_or(Error::Lower(crate::LowerError::Shape("multiple sources")))?;
+    let segments = db.scan(table).await?;
     let table = tokio::task::spawn_blocking(move || execute_plan(&plan, &segments)).await??;
     let rows =
         table.rows.into_iter().map(|row| row.into_iter().map(scalar_to_value).collect()).collect();

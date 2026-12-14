@@ -181,7 +181,8 @@ pub(crate) fn bind_column(def: &ColumnDef) -> Result<(ColumnDesc, bool), SqlErro
                 not_null = true;
             }
             ColumnOption::Default(expr) if default.is_none() => {
-                let e = super::expr::Exprs::row(&[], "DEFAULT").bind(expr)?;
+                let e = super::expr::Exprs::row(&super::scope::Scope::default(), "DEFAULT")
+                    .bind(expr)?;
                 default = Some(match (ty, e) {
                     (LType::Text, LExpr::Lit(Literal::Text(s))) => ColumnDefault::Text(s),
                     (LType::Timestamp | LType::Timestamptz, LExpr::Lit(Literal::Timestamp(_)))

@@ -11,7 +11,7 @@
 //! the KV store, and `lower` turns the shapes the columnar plan can run into
 //! that plan.
 
-use std::fmt;
+mod display;
 
 use serde::{Deserialize, Serialize};
 
@@ -47,12 +47,55 @@ pub enum Command {
     },
 }
 
+/// Null extension happens after ON and before the enclosing filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    /// Bind the right program under each occurrence of the left input.
+    Apply,
+    /// Preserve a left occurrence even if its dependent input is empty.
+    OuterApply,
+}
+
+/// Multiplicity is independent of the operation on the two inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
 /// A relational operator. Each yields a list of columns.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Logical {
     /// The table's columns, in catalog order.
+    /// A single empty row supplies the input for a table-free projection.
+    Unit,
     Scan {
         table: String,
+        width: usize,
+    },
+    /// Slots in ON follow the left input, then the right input.
+    Join {
+        left: Box<Logical>,
+        right: Box<Logical>,
+        kind: JoinKind,
+        on: LExpr,
+    },
+    /// Both inputs have the same arity and compatible representations.
+    Set {
+        left: Box<Logical>,
+        right: Box<Logical>,
+        op: SetOp,
+        all: bool,
+        columns: Vec<(String, LExpr)>,
+    },
+    Values {
+        rows: Vec<Vec<LExpr>>,
+        columns: Vec<(String, LExpr)>,
     },
     Filter {
         input: Box<Logical>,
@@ -82,10 +125,11 @@ pub enum Logical {
 }
 
 impl Logical {
-    /// The table the operator reads.
-    pub fn table(&self) -> &str {
+    /// The single base relation required by the columnar engine.
+    pub fn table(&self) -> Option<&str> {
         match self {
-            Self::Scan { table } => table,
+            Self::Unit | Self::Join { .. } | Self::Set { .. } | Self::Values { .. } => None,
+            Self::Scan { table, .. } => Some(table),
             Self::Filter { input, .. }
             | Self::Aggregate { input, .. }
             | Self::Project { input, .. }
@@ -94,11 +138,30 @@ impl Logical {
         }
     }
 
+    /// The number of slots available even when an input produces no rows.
+    pub fn width(&self) -> usize {
+        match self {
+            Self::Unit => 0,
+            Self::Scan { width, .. } => *width,
+            Self::Join { left, right, .. } => left.width() + right.width(),
+            Self::Set { columns, .. } | Self::Values { columns, .. } => columns.len(),
+            Self::Filter { input, .. } | Self::Sort { input, .. } | Self::Limit { input, .. } => {
+                input.width()
+            }
+            Self::Project { exprs, .. } => exprs.len(),
+            Self::Aggregate { group, aggs, .. } => group.len() + aggs.len(),
+        }
+    }
+
     /// The filter applied to the scan itself, before any grouping.
     pub fn scan_filter(&self) -> Option<&LExpr> {
         match self {
             Self::Filter { input, pred } if matches!(**input, Self::Scan { .. }) => Some(pred),
-            Self::Scan { .. } => None,
+            Self::Unit
+            | Self::Join { .. }
+            | Self::Set { .. }
+            | Self::Values { .. }
+            | Self::Scan { .. } => None,
             Self::Filter { input, .. }
             | Self::Aggregate { input, .. }
             | Self::Project { input, .. }
@@ -112,7 +175,12 @@ impl Logical {
         match self {
             Self::Limit { input, .. } | Self::Sort { input, .. } => input.columns(),
             Self::Project { exprs, .. } => exprs,
-            Self::Scan { .. } | Self::Filter { .. } | Self::Aggregate { .. } => &[],
+            Self::Set { columns, .. } | Self::Values { columns, .. } => columns,
+            Self::Join { .. }
+            | Self::Unit
+            | Self::Scan { .. }
+            | Self::Filter { .. }
+            | Self::Aggregate { .. } => &[],
         }
     }
 }
@@ -193,6 +261,24 @@ pub enum DateField {
 /// A typed scalar expression over the columns of the operator's input.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LExpr {
+    /// A lexically enclosing row, with depth zero denoting the immediate parent.
+    Capture {
+        depth: usize,
+        index: usize,
+        ty: LType,
+    },
+    /// A single-column subquery with a checked cardinality.
+    Scalar {
+        query: Box<Logical>,
+        ty: LType,
+    },
+    /// Row existence is independent of row multiplicity.
+    Exists(Box<Logical>),
+    /// Membership keeps the distinction between an empty set and a NULL record.
+    Member {
+        expr: Box<LExpr>,
+        query: Box<Logical>,
+    },
     Column {
         index: usize,
         ty: LType,
@@ -243,8 +329,14 @@ pub enum LExpr {
         expr: Box<LExpr>,
         pattern: String,
     },
-    /// `CASE WHEN c THEN v ... ELSE otherwise END`, of type `ty`.
+    /// Evaluate alternatives only until the first non-null result.
+    Coalesce {
+        items: Vec<LExpr>,
+        ty: LType,
+    },
+    /// An optional simple CASE operand is evaluated once.
     Case {
+        operand: Option<Box<LExpr>>,
         arms: Vec<(LExpr, LExpr)>,
         otherwise: Option<Box<LExpr>>,
         ty: LType,
@@ -264,6 +356,8 @@ pub enum LAgg {
     Count(LExpr),
     CountDistinct(LExpr),
     Sum(LExpr),
+    /// Mean of non-null integer values, returned as NUMERIC.
+    Avg(LExpr),
     Min(LExpr),
     Max(LExpr),
 }
@@ -285,7 +379,12 @@ impl Literal {
 impl LExpr {
     pub fn ty(&self) -> LType {
         match self {
-            Self::Column { ty, .. } | Self::Arith { ty, .. } | Self::Case { ty, .. } => *ty,
+            Self::Capture { ty, .. }
+            | Self::Scalar { ty, .. }
+            | Self::Column { ty, .. }
+            | Self::Arith { ty, .. }
+            | Self::Coalesce { ty, .. }
+            | Self::Case { ty, .. } => *ty,
             Self::Get { text: false, .. } => LType::Json,
             Self::Get { text: true, .. } => LType::Text,
             Self::Lit(lit) => lit.ty(),
@@ -299,6 +398,8 @@ impl LExpr {
             | Self::Or(_)
             | Self::Not(_)
             | Self::IsNull { .. }
+            | Self::Exists(_)
+            | Self::Member { .. }
             | Self::Between { .. }
             | Self::Like { .. }
             | Self::In(..) => LType::Bool,
@@ -313,9 +414,14 @@ impl LExpr {
     ) -> Result<Self, E> {
         let child = |e: Box<Self>, f: &mut dyn FnMut(Self) -> Result<Self, E>| f(*e).map(Box::new);
         Ok(match self {
-            leaf @ (Self::Column { .. } | Self::Lit(_) | Self::Epoch | Self::IntervalMicros(_)) => {
-                leaf
-            }
+            Self::Member { expr, query } => Self::Member { expr: child(expr, &mut f)?, query },
+            leaf @ (Self::Capture { .. }
+            | Self::Scalar { .. }
+            | Self::Exists(_)
+            | Self::Column { .. }
+            | Self::Lit(_)
+            | Self::Epoch
+            | Self::IntervalMicros(_)) => leaf,
             Self::Get { base, key, text } => Self::Get { base: child(base, &mut f)?, key, text },
             Self::CastInt(e) => Self::CastInt(child(e, &mut f)?),
             Self::Abs(e) => Self::Abs(child(e, &mut f)?),
@@ -339,7 +445,12 @@ impl LExpr {
             Self::Extract { field, expr } => Self::Extract { field, expr: child(expr, &mut f)? },
             Self::And(items) => Self::And(items.into_iter().map(&mut f).collect::<Result<_, _>>()?),
             Self::Or(items) => Self::Or(items.into_iter().map(&mut f).collect::<Result<_, _>>()?),
-            Self::Case { arms, otherwise, ty } => Self::Case {
+            Self::Coalesce { items, ty } => Self::Coalesce {
+                items: items.into_iter().map(&mut f).collect::<Result<_, _>>()?,
+                ty,
+            },
+            Self::Case { operand, arms, otherwise, ty } => Self::Case {
+                operand: operand.map(|e| child(e, &mut f)).transpose()?,
                 arms: arms
                     .into_iter()
                     .map(|(when, then)| Ok((f(when)?, f(then)?)))
@@ -356,139 +467,8 @@ impl LAgg {
         match self {
             Self::CountStar | Self::Count(_) | Self::CountDistinct(_) => LType::Int,
             Self::Sum(e) if matches!(e.ty(), LType::Int2 | LType::Int4) => LType::Int,
-            Self::Sum(_) => LType::Numeric,
+            Self::Sum(_) | Self::Avg(_) => LType::Numeric,
             Self::Min(e) | Self::Max(e) => e.ty(),
-        }
-    }
-}
-
-impl fmt::Display for LType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Json => "json",
-            Self::Text => "text",
-            Self::Bytea => "bytea",
-            Self::Timestamp => "timestamp without time zone",
-            Self::Int => "bigint",
-            Self::Int2 => "smallint",
-            Self::Int4 => "integer",
-            Self::Numeric => "numeric",
-            Self::Bool => "boolean",
-            Self::Timestamptz => "timestamp with time zone",
-            Self::Interval => "interval",
-            Self::Unknown => "unknown",
-        })
-    }
-}
-
-impl fmt::Display for Literal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Text(s) => write!(f, "'{}'", s.replace('\'', "''")),
-            Self::Int(n) => write!(f, "{n}"),
-            Self::Timestamp(us) => write!(f, "timestamp_micros({us})"),
-            Self::Bytes(bytes) => write!(f, "'\\x{}'", hex::encode(bytes)),
-            Self::Bool(b) => f.write_str(if *b { "TRUE" } else { "FALSE" }),
-            Self::Null => f.write_str("NULL"),
-        }
-    }
-}
-
-impl fmt::Display for CmpOp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Eq => "=",
-            Self::Ne => "<>",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
-        })
-    }
-}
-
-fn join(f: &mut fmt::Formatter<'_>, items: &[LExpr], separator: &str) -> fmt::Result {
-    let items: Vec<String> = items.iter().map(ToString::to_string).collect();
-    f.write_str(&items.join(separator))
-}
-
-impl fmt::Display for LExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Column { index, .. } => write!(f, "${index}"),
-            Self::Get { base, key, text } => {
-                write!(
-                    f,
-                    "{base} {} {}",
-                    if *text { "->>" } else { "->" },
-                    Literal::Text(key.clone())
-                )
-            }
-            Self::Abs(e) => write!(f, "abs({e})"),
-            Self::Between { expr, low, high } => write!(f, "({expr} BETWEEN {low} AND {high})"),
-            Self::Lit(lit) => write!(f, "{lit}"),
-            Self::Epoch => f.write_str("TIMESTAMP WITH TIME ZONE 'epoch'"),
-            Self::IntervalMicros(n) => write!(f, "INTERVAL '{n} microseconds'"),
-            Self::CastInt(e) => write!(f, "({e})::BIGINT"),
-            Self::Arith { op, left, right, .. } => {
-                let op = match op {
-                    ArithOp::Add => "+",
-                    ArithOp::Sub => "-",
-                    ArithOp::Mul => "*",
-                    ArithOp::Div => "/",
-                };
-                write!(f, "({left} {op} {right})")
-            }
-            Self::Neg(e) => write!(f, "(-{e})"),
-            Self::Cmp { op, left, right } => write!(f, "{left} {op} {right}"),
-            Self::And(items) => join(f, items, " AND "),
-            Self::Or(items) => {
-                f.write_str("(")?;
-                join(f, items, " OR ")?;
-                f.write_str(")")
-            }
-            Self::Not(e) => write!(f, "NOT ({e})"),
-            Self::IsNull { expr, negated } => {
-                write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
-            }
-            Self::Like { expr, pattern } => {
-                write!(f, "{expr} LIKE {}", Literal::Text(pattern.clone()))
-            }
-            Self::In(e, list) => {
-                let list: Vec<String> = list.iter().map(ToString::to_string).collect();
-                write!(f, "{e} IN ({})", list.join(", "))
-            }
-            Self::Case { arms, otherwise, .. } => {
-                f.write_str("CASE")?;
-                for (when, then) in arms {
-                    write!(f, " WHEN {when} THEN {then}")?;
-                }
-                if let Some(e) = otherwise {
-                    write!(f, " ELSE {e}")?;
-                }
-                f.write_str(" END")
-            }
-            Self::ToTimestamp(e) => write!(f, "TO_TIMESTAMP({e})"),
-            Self::Extract { field, expr } => {
-                let field = match field {
-                    DateField::Hour => "HOUR",
-                    DateField::Epoch => "EPOCH",
-                };
-                write!(f, "EXTRACT({field} FROM {expr})")
-            }
-        }
-    }
-}
-
-impl fmt::Display for LAgg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CountStar => f.write_str("COUNT(*)"),
-            Self::Count(e) => write!(f, "COUNT({e})"),
-            Self::CountDistinct(e) => write!(f, "COUNT(DISTINCT {e})"),
-            Self::Sum(e) => write!(f, "SUM({e})"),
-            Self::Min(e) => write!(f, "MIN({e})"),
-            Self::Max(e) => write!(f, "MAX({e})"),
         }
     }
 }

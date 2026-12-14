@@ -21,6 +21,10 @@ pub enum SqlError {
     Unsupported { construct: String },
     #[error("Relation {0} does not exist.")]
     UnknownTable(String),
+    #[error("Column reference {0} is ambiguous.")]
+    Ambiguous(String),
+    #[error("Relation {0} is named more than once.")]
+    DuplicateRelation(String),
     #[error("Column {0} does not exist.")]
     UnknownColumn(String),
     #[error("Operator {operator} does not exist for {operands}.")]
@@ -52,6 +56,8 @@ impl SqlError {
             Self::IntegerRange(_) => "22003",
             Self::Unsupported { .. } => "0A000",
             Self::UnknownTable(_) => "42P01",
+            Self::Ambiguous(_) => "42702",
+            Self::DuplicateRelation(_) => "42712",
             Self::UnknownColumn(_) => "42703",
             Self::Operator { .. } => "42883",
             Self::Ungrouped(_) | Self::AggregateNotAllowed(_) => "42803",

@@ -19,6 +19,8 @@ pub(crate) mod ddl;
 mod dml;
 mod expr;
 pub(crate) mod query;
+mod scope;
+mod sets;
 
 tokio::task_local! {
     // Every expression in a statement sees the same transaction start.
@@ -81,6 +83,9 @@ pub(crate) fn ident_name(id: &Ident) -> String {
 fn column_name(expr: &Expr) -> String {
     match expr {
         Expr::Identifier(id) => ident_name(id),
+        Expr::CompoundIdentifier(parts) => {
+            parts.last().map_or_else(|| "?column?".into(), ident_name)
+        }
         Expr::Nested(inner) => column_name(inner),
         Expr::Function(func) => match func.name.0.last() {
             Some(ObjectNamePart::Identifier(id)) => ident_name(id),
