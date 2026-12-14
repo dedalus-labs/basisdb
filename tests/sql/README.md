@@ -1,0 +1,77 @@
+# PostgreSQL qualification
+
+Run the suite from the BasisDB root on an unprivileged host with the pinned
+Rust toolchain, protoc, Python 3.11+, curl, tar, shasum and PostgreSQL 19.0
+including pg_regress.
+
+```sh
+python3 tests/sql/qualify.py /tmp/bdb-results
+```
+
+Choose a new output directory. The runner builds the node and SQL checker.
+It provisions temporary, password-protected databases on loopback and removes
+them at exit. It verifies the upstream source archives by SHA-256. To reuse a
+local copy set `PG_SOURCE_ARCHIVE` to the PostgreSQL 19.0 tar.bz2 file and
+`SLT_CACHE` to the directory containing the pinned sqllogictest tar.gz.
+
+## Pass criteria
+
+Require exit zero and every entry in `results.json` true on the same build.
+A missing report means the run is incomplete. Do not average scores or
+exclude a missing dependency. Inspect the logs and regression diffs beside
+the JSON. Every check has a different purpose.
+
+* **Rust and physical plans.** Compare the optimized and full-scan results
+  for the same logical query. With 256, 2,048 and 16,384 rows a
+  point or reverse lookup must inspect one candidate, a prefix four, and a
+  two-row IN two. A plan can be correct and still exceed this budget.
+  Check NULL partitions, partial index eligibility, uniqueness, hidden keys,
+  transaction overlays, rollbacks and stale read conflicts.
+* **Generated streams.** Run seeds 1 through 200, 60 steps each, for the
+  common subset against PostgreSQL and SQLite and the strict profile against
+  PostgreSQL. A seed passes only when every expected step completes and
+  results agree. The nine mandatory errors in each strict stream require
+  their exact SQLSTATE. Observe state after each rejected write.
+* **SQL breadth.** All records of select1 through select5 in the pinned
+  [sqllogictest corpus][slt]
+  must pass. Empty inputs, refusals and skips fail. The broader diagnostic
+  report also includes SQLite-specific scripts. It is not the release gate.
+* **Upstream behavior.** Run the unchanged boolean, uuid, date, time,
+  timestamp, timestamptz, bit and interval scripts with [pg_regress][regress].
+  The same eight files must pass on a fresh PostgreSQL instance, which
+  controls for locale, installation and fixture problems.
+* **Client protocols.** Execute a parameterized statement twice through
+  pgbench prepared mode and verify its value. Dump a table through pg_dump,
+  restore it into a fresh PostgreSQL database, and check its row. Run both
+  controls against PostgreSQL before interpreting the BasisDB result.
+
+## Reproduction
+
+```sh
+cargo test --locked -p basisdb-sql --lib ir_cost -- --nocapture
+bash tests/sql/slt.sh --strict
+```
+
+For a failed stream, use the seed from its JSON line, the same profile and
+a fresh prefix. The checker creates tables. Use **disposable** servers only.
+Set `BDB_TEST_URL` and `BDB_TEST_ORACLE` in a temporary shell to the BasisDB
+and PostgreSQL connection URLs. For SQLite set `BDB_TEST_ORACLE` to `sqlite`
+and choose the shared profile. Explicit flags take precedence. Close that
+shell after replay so later checks do not reuse those connections.
+
+```sh
+cargo run --locked --bin bdb-sqlcheck -- diff --profile postgres --seed 1 --prefix replay1
+```
+
+## Limits
+
+The suite is a necessary gate for the tested contract. Before accepting a
+production workload, also require the full workspace suite, its real client
+and migration corpus, named throughput and tail-latency budgets, recovery
+from backup, and failure testing across independent zones. The eight
+upstream scripts cover only part of PostgreSQL. Add a reproducer for each
+new divergence. Keep the [proof scope](../../spec/16-sql.md#proof-boundaries)
+separate from workload results.
+
+[slt]: https://github.com/gregrahn/sqllogictest/tree/c93ac416f05635ff5cc490009add936d9753d01d
+[regress]: https://www.postgresql.org/docs/19/regress-run.html

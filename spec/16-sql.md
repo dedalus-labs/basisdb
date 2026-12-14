@@ -30,6 +30,42 @@ Three checks define "replaces Postgres", in this order of authority:
 A construct outside the supported set returns SQLSTATE `0A000`. It never
 approximates.
 
+The [qualification suite](../tests/sql/README.md) runs the database checks.
+Replay application workloads separately against the same build.
+A missing tool, an incomplete stream or a refused required query blocks a
+PostgreSQL compatibility release. The levels below describe targets. A
+passing subset qualifies only the workload it exercises.
+
+### Proof boundaries
+
+The inductive invariant in [SqlKeys.lean](lean/SqlKeys.lean) relates membership
+in a table with a composite text key to lookup by encoded bytes. It holds for
+the empty table. Encoding preserves key equality in both directions, so each
+committed insert or delete preserves membership. Induction covers every
+finite sequence of these edits. The prefix theorem additionally shows that
+a byte prefix formed from whole text components matches exactly the logical
+column prefix. Run `lean spec/lean/SqlKeys.lean` with Lean 4.31.0.
+
+[The Anneal fixture](anneal/verify.py) extracts the MVCC watermark check from
+the Rust source. On a host with Anneal 0.2.0-alpha.18, run
+`python3 spec/anneal/verify.py /tmp/basis-watermark` with a fresh output path.
+The proof checks the returned value for every pair of 64-bit revisions.
+The fixture omits derives and error display attributes.
+
+The [width proof](anneal/width/README.md) uses the entire signed comparison
+module. It proves the inclusive range predicate for all signed 64-bit triples.
+It does not prove the caller chose the right SQL type. Regression tests cover
+the binder, conversion errors, arithmetic and persisted values. Existing
+descriptors recorded as BIGINT keep that width. The original declared width
+cannot be recovered from those descriptors.
+
+To compose these results, each layer must establish the next layer’s
+assumptions. Open obligations include the Rust key encoder matching the Lean
+encoding, SQL plans selecting exactly the rows allowed by three-valued logic,
+and transactions publishing their validated edits atomically. Replication
+and recovery must apply the same committed prefix exactly once. The
+watermark check alone establishes none of these obligations.
+
 ## Levels
 
 SQL grows in levels, and each level's exit needs only that level and the ones
@@ -109,7 +145,18 @@ changed table.
 | `UPDATE`, `DELETE` with a pinned primary key | Each pinned key at the version read, absent included, and each new primary key outside the matched keys does not exist | Each resulting row, and deletes each vacated primary key |
 | `UPDATE`, `DELETE` with a scan | Each matched row and each row read through an index at the version read, each new primary key outside the matched keys does not exist, and no live entry above the snapshot in the scanned row or index range | Each resulting row, and deletes each vacated primary key |
 | `SELECT` outside `BEGIN` | None | None |
-| `SELECT` inside `BEGIN` | "Unchanged since the snapshot" over every key and range it read, checked at `COMMIT` | None |
+| `SELECT` inside `BEGIN` | All keys and ranges read if the transaction writes | None |
+| `ALTER TABLE ADD COLUMN` | Descriptor, scanned rows and range | Descriptor and backfill |
+| `CREATE INDEX` | Free name, stable table and unique keys | Descriptor and entries |
+| `DROP INDEX` | Stable descriptor | Remove descriptor and entries |
+| Indexed writes | Stable definitions and entry owners | Replace entries with the row |
+| `INSERT ... ON CONFLICT` | Stable primary key | Insert or update the row and its indexes |
+| `SELECT ... FOR UPDATE` | Validate reads at commit if writing | None |
+
+A read-only transaction returns its snapshot. A writing transaction validates
+its reads at commit. `FOR UPDATE` uses optimistic validation. It takes no
+physical lock and a stale dependency aborts the commit with `40001`.
+`ON CONFLICT` supports one constant assignment to a non-key column.
 
 An `INSERT` or `UPDATE` reads each new key outside its matched keys at its
 snapshot first, and checks that no two rows write one key, so a key already
@@ -121,10 +168,7 @@ index, so a concurrent delete or unindexed update of one of them conflicts,
 and its range compare catches any other row that started to match. A deleted
 row the statement did not write cannot change its outcome while its
 predicate reads one row at a time. A statement whose outcome depends on
-other rows, such as
-one with a subquery, compares "unchanged since the snapshot" over what it
-read. Inside `BEGIN`, every statement records what it read instead, and
-`COMMIT` checks all of it at once.
+other rows, such as one with a subquery, validates those reads too.
 
 | Outcome | SQLSTATE |
 |---|---|
@@ -159,13 +203,24 @@ A CTE is inlined only when it is not marked `MATERIALIZED`, has no side
 effects, calls no volatile function, and is referenced once or marked `NOT
 MATERIALIZED`. Otherwise it runs once.
 
-The planner applies rules, not costs, in this order:
+The physical [seek](../basisdb-sql/src/index/access.rs) binds an equality
+prefix and at most one range. A full non-null unique key becomes a point
+read. Otherwise the longest usable equality prefix wins, then a range, then
+the primary key on ties. An alternate path through a partial index must
+prove its condition from the predicate. Without a usable path, scan the table.
 
-1. A filter on a primary key prefix becomes a range scan.
-2. A filter on a unique index, then on any other index, reads the index and
-   then each matching row by its primary key.
-3. Every other filter and every aggregate runs over the scanned rows in SQL's
-   logical level.
+A bounded list of constants can yield several probes. Preserve the column
+pairings in row-valued IN. Stop extending a prefix before its Cartesian
+product would exceed the statement budget. Never truncate the row set.
+The residual predicate runs on every candidate with SQL NULL semantics.
+
+A nonunique entry stores its missing primary-key components in the suffix.
+Reassemble the base address from the encoded components, fetch that row at
+the same snapshot and validate the entry against it. A missing or misowned
+row is a corruption error. When writes depend on this read, validate index
+ranges for insertions and observed entries and rows for deletions or changes.
+The [plan tests](../basisdb-sql/src/ir_cost.rs) check result equivalence
+against a full scan and measure candidate counts independently of latency.
 
 Running filters and decomposable aggregates at each range waits until a
 benchmark shows the need for a shared scan expression below the dialect. The
@@ -207,9 +262,16 @@ compares "unchanged since the snapshot" over the child index range, or the
 child's row range when it has no index, so one of two racing transactions
 fails.
 
+The implementation reserves omitted identity values once per INSERT on
+a published table. The reservation compares the table descriptor and
+sequence version and advances the counter in a separate transaction.
+Rollback of the row write leaves a gap. Only a known compare conflict
+can retry. A counter for a newly created, unpublished table stays with
+that table until commit. Node-level sequence caching remains a target.
+
 ## Protocol
 
-BasisDB serves the Postgres wire protocol, simple and extended, with text and
+The compatibility target includes the simple and extended protocols, with text and
 binary formats for every supported type. Prepared statements, parameters and
 portals behave as Postgres's do. When the node requires a client token, a
 connection negotiates TLS before it sends the token as its password. Local
