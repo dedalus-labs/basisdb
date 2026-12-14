@@ -9,6 +9,7 @@ use std::ops::Bound;
 
 use anyhow::{Result, bail};
 use basisdb_proto::generated::basisdb::kv::v1::TxnRequest;
+use basisdb_storage::Snapshot;
 
 use super::cluster::Cluster;
 use super::versioned::{ALL, put, txn};
@@ -53,8 +54,9 @@ async fn invariant_snapshot_holds_the_state_at_its_index() -> Result<()> {
     let at = held.store.applied();
     assert!(at <= held.applied, "the store at {at} is past the state's index {}", held.applied);
     let everything: (Bound<Vec<u8>>, Bound<Vec<u8>>) = (Bound::Unbounded, Bound::Unbounded);
-    let snapshot = held.store.pin(at)?.scan(&everything, usize::MAX);
-    let live = cluster.states[leader].read().await.store.pin(at)?.scan(&everything, usize::MAX);
+    let snapshot = held.store.pin(at)?.scan(&everything, usize::MAX).await?;
+    let live =
+        cluster.states[leader].read().await.store.pin(at)?.scan(&everything, usize::MAX).await?;
     assert!(!snapshot.kvs.is_empty(), "the snapshot at version {at} holds no key");
     assert_eq!(live, snapshot, "the snapshot at version {at} differs from the store");
     Ok(())

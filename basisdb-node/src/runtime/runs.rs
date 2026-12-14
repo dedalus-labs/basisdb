@@ -106,7 +106,7 @@ impl RunStore {
         if state.applied > meta.index || self.engine.manifest().applied > state.applied {
             return Err(RuntimeError::MissingRunCheckpoint);
         }
-        state.runs = Some(self.engine.reader().clone());
+        state.store = crate::read_store::ReadStore::Runs(self.engine.reader().clone());
         Ok(Some((meta, state)))
     }
 

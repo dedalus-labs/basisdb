@@ -14,6 +14,7 @@ use basisdb_proto::generated::basisdb::kv::v1::{
     CompactRequest, Compare, DeleteRangeOp, Op, PutOp, PutRequest, RangeRequest, RangeResponse,
     TxnRequest, TxnResponse, compare,
 };
+use basisdb_storage::Snapshot;
 use connectrpc::{ConnectError, ErrorCode};
 
 use super::cluster::Cluster;
@@ -318,9 +319,9 @@ async fn invariant_txn_limits_admit_what_fits_one_message() -> Result<()> {
         .await?;
         let state = cluster.states[node].read().await;
         let keys = (Bound::Included(b"ops/".to_vec()), Bound::Excluded(b"ops0".to_vec()));
-        let ops = state.store.scan(&keys, full.revision, usize::MAX)?;
+        let ops = state.store.pin(full.revision)?.scan(&keys, usize::MAX).await?;
         assert_eq!(MAX_TXN_OPS, ops.kvs.len(), "node {node} holds every op");
-        let read = state.store.get(b"big/4", heavy.revision)?.map(|kv| kv.record.value);
+        let read = state.store.pin(heavy.revision)?.get(b"big/4").await?.map(|kv| kv.record.value);
         assert_eq!(Some(basisdb_mvcc::Value::Bytes(values[4].clone())), read, "node {node}");
     }
     Ok(())

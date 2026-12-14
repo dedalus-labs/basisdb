@@ -15,6 +15,7 @@ use hegel::generators as gs;
 use object_store::memory::InMemory;
 
 use crate::command::{KvCommand, KvEntry, KvState};
+use crate::read_store::ReadStore;
 
 fn key(timestamp: u64) -> Vec<u8> {
     [b"log/".as_slice(), &timestamp.to_be_bytes()].concat()
@@ -29,6 +30,7 @@ fn retention_matches_time_model_across_policy_changes_and_reopen(tc: TestCase) {
             .await
             .unwrap();
         let mut state = KvState::new();
+        state.store = ReadStore::Runs(engine.reader().clone());
         let mut expected = BTreeSet::new();
         let mut clock = 0;
         for revision in 1..=100 {
@@ -75,6 +77,7 @@ fn retention_matches_time_model_across_policy_changes_and_reopen(tc: TestCase) {
                             .await
                             .unwrap();
                     state = postcard::from_bytes(&saved).unwrap();
+                    state.store = ReadStore::Runs(engine.reader().clone());
                     assert_eq!(state.clock_ms, clock);
                 }
             }

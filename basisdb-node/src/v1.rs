@@ -15,12 +15,13 @@ use std::ops::Bound;
 pub(crate) use basisdb_mvcc::txn::{prefix_end, prefix_range};
 use basisdb_mvcc::{Compare, CompareResult, KeyValue, Op, Target, Txn, Value};
 use basisdb_proto::generated::basisdb::kv::v1::{DeleteResponse, PutResponse};
-use basisdb_storage::{Engine, Snapshot};
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{KvApplyResult, KvState, storage_error};
+use crate::read_store::WriteStore;
 use crate::session::{MutationRejection, MutationRequest, MutationResult};
 
 pub(crate) use basisdb_mvcc::MAX_VALUE_BYTES;
@@ -120,7 +121,7 @@ impl KvState {
         body: Vec<u8>,
         if_match: &str,
         if_none_match: bool,
-        engine: Option<&mut Engine>,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
         validate_mutation_request(client_id, sequence)?;
         validate_put_preconditions(if_match, if_none_match)?;
@@ -148,7 +149,7 @@ impl KvState {
         let size = body_len(&body)?;
         let put = Op::Put { key: name.store_key(), value: Value::Bytes(body) };
         let txn = Txn { compares, success: vec![put], failure: Vec::new() };
-        if !self.write(index, txn, engine).await? {
+        if !self.write(index, txn, writer).await? {
             return self.reject(client_id, sequence, request, rejection);
         }
         let response = PutResponse {
@@ -171,7 +172,7 @@ impl KvState {
         namespace: &str,
         key: &str,
         if_match: &str,
-        engine: Option<&mut Engine>,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
         validate_mutation_request(client_id, sequence)?;
         validate_etag(if_match)?;
@@ -189,7 +190,7 @@ impl KvState {
         let key = name.store_key();
         let delete = Op::DeleteRange { keys: (Bound::Included(key.clone()), Bound::Included(key)) };
         let txn = Txn { compares, success: vec![delete], failure: Vec::new() };
-        if !self.write(index, txn, engine).await? {
+        if !self.write(index, txn, writer).await? {
             return self.reject(client_id, sequence, request, MutationRejection::EtagMismatch);
         }
         let response = DeleteResponse {
@@ -210,9 +211,9 @@ impl KvState {
         &mut self,
         index: LogIndex,
         txn: Txn,
-        engine: Option<&mut Engine>,
+        writer: WriteStore<'_>,
     ) -> Result<bool, ConnectError> {
-        let outcome = self.apply_operations(index, txn, engine).await?;
+        let outcome = self.apply_operations(index, txn, writer).await?;
         self.changes.publish(outcome.events);
         Ok(outcome.succeeded)
     }

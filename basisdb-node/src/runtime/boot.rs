@@ -80,7 +80,7 @@ impl RaftRuntime {
         let restored = if let Some(runs) = &mut runs {
             let mut restored =
                 runs.recover(&config, &mut persistent, saved).await?.unwrap_or_else(KvState::new);
-            restored.runs = Some(runs.engine.reader().clone());
+            restored.store = crate::read_store::ReadStore::Runs(runs.engine.reader().clone());
             Some(restored)
         } else if let Some((meta, restored)) = saved {
             if restored.snapshot_runs.is_some() {
