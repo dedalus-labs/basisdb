@@ -17,7 +17,6 @@ arcstr = { workspace = true }
 fs-err = { workspace = true }
 miette = { workspace = true }
 textwrap = { workspace = true }
-tracing = { workspace = true }
 serde = { workspace = true }
 
 [target.'cfg(loom)'.dependencies]

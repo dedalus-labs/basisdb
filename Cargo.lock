@@ -452,7 +452,6 @@ dependencies = [
  "miette",
  "serde",
  "textwrap",
- "tracing",
 ]
 
 [[package]]
