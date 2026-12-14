@@ -151,59 +151,94 @@ def ready(proc: subprocess.Popen, target: dict[str, str], log: Path) -> bool:
         time.sleep(0.1)
 
 
-def start_basis(
-    tmp: Path, bdb: Path, env: dict[str, str]
-) -> tuple[subprocess.Popen, dict[str, str]]:
-    """Start a ready node, retrying only when one of its ports was taken.
-    Each attempt has fresh ports, configuration, data and log."""
-    for attempt in range(ATTEMPTS):
-        client, raft, sql = free_ports(3)
-        cfg = tmp / f"cluster-{attempt}"
-        subprocess.run(
-            [
-                bdb,
-                "init",
-                "--cluster",
-                "qualification",
-                "--host",
-                HOST,
-                "--client-port",
-                client,
-                "--raft-port",
-                raft,
-                "--data-dir",
-                tmp / f"data-{attempt}",
-                "--out",
-                cfg,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
+class PortTaken(RuntimeError):
+    """A server found one of its ports taken; a fresh attempt may succeed."""
+
+
+def provision(tmp: Path, bdb: Path) -> tuple[Path, dict[str, str], str]:
+    """Generate one local node, its psql settings and a separate control port.
+    The ports were free a moment ago; whoever finds one taken provisions again."""
+    client, raft, bport, pport = free_ports(4)
+    tmp.mkdir(parents=True, exist_ok=True)
+    cfg = tmp / "cluster"
+    subprocess.run(
+        [
+            bdb,
+            "init",
+            "--cluster",
+            "qualification",
+            "--host",
+            HOST,
+            "--client-port",
+            client,
+            "--raft-port",
+            raft,
+            "--data-dir",
+            tmp / "data",
+            "--out",
+            cfg,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    node = cfg / "node-1.toml"
+    node.write_text(node.read_text().replace("[node]", f"[node]\nsql_port = {bport}"))
+    if tomllib.loads(node.read_text())["node"]["sql_port"] != int(bport):
+        raise RuntimeError("SQL listener was not configured")
+    token = tomllib.loads((cfg / "tokens.toml").read_text())["client_token"]
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp),
+        "LC_ALL": "C",
+        "PGSSLMODE": "disable",
+        "PGHOST": HOST,
+        "PGUSER": "reference",
+        "PGDATABASE": "postgres",
+        "PGCONNECT_TIMEOUT": "2",
+    }
+    return node, {**env, "PGPORT": bport, "PGPASSWORD": token}, pport
+
+
+@contextmanager
+def serve_node(bdb: Path, node: Path, target: dict[str, str]):
+    """Start an already configured node, including on the same disk after a
+    crash, and stop it on exit. Each start logs to a file of its own, so
+    readiness never reads an earlier start's log."""
+    tmp = node.parent.parent
+    log = tmp / f"bdb-{len(list(tmp.glob('bdb-*.log')))}.log"
+    with log.open("w") as stream:
+        proc = subprocess.Popen(
+            [bdb, "start", "--config", node],
+            cwd=tmp,
+            env={"PATH": os.environ["PATH"], "HOME": str(tmp)},
+            stdout=stream,
+            stderr=stream,
         )
-        node = cfg / "node-1.toml"
-        node.write_text(node.read_text().replace("[node]", f"[node]\nsql_port = {sql}"))
-        if tomllib.loads(node.read_text())["node"]["sql_port"] != int(sql):
-            raise RuntimeError("SQL listener was not configured")
-        token = tomllib.loads((cfg / "tokens.toml").read_text())["client_token"]
-        target = {**env, "PGPORT": sql, "PGPASSWORD": token}
-        log = tmp / f"bdb-{attempt}.log"
-        with log.open("w") as stream:
-            proc = subprocess.Popen(
-                [bdb, "start", "--config", node],
-                cwd=tmp,
-                env=env,
-                stdout=stream,
-                stderr=stream,
-            )
-        try:
-            if ready(proc, target, log):
-                return proc, target
-        except BaseException:
+    try:
+        if not ready(proc, target, log):
             stop(proc)
-            raise
-        stop(proc)
-        if not in_use(log):
+            if in_use(log):
+                raise PortTaken(f"BasisDB found a port taken. See {log}")
             raise RuntimeError(f"BasisDB exited before readiness. See {log}")
-    raise RuntimeError(f"BasisDB found no free ports in {ATTEMPTS} attempts")
+        yield proc
+    finally:
+        stop(proc)
+
+
+@contextmanager
+def basis(tmp: Path, bdb: Path):
+    """A ready node, provisioned again with fresh ports, configuration, data
+    and log whenever one of its ports was taken."""
+    with ExitStack() as stack:
+        for attempt in range(ATTEMPTS):
+            node, target, _ = provision(tmp / f"node-{attempt}", bdb)
+            try:
+                stack.enter_context(serve_node(bdb, node, target))
+            except PortTaken:
+                continue
+            yield target
+            return
+        raise RuntimeError(f"BasisDB found no free ports in {ATTEMPTS} attempts")
 
 
 @contextmanager
@@ -244,11 +279,8 @@ def servers(tmp: Path, bdb: Path):
     )
     pport = start_postgres(tmp, ctl, env)
     try:
-        proc, target = start_basis(tmp, bdb, env)
-        try:
+        with basis(tmp, bdb) as target:
             yield target, {**env, "PGPORT": pport, "PGPASSWORD": pwd}
-        finally:
-            stop(proc)
     finally:
         subprocess.run(
             [*ctl, "-m", "fast", "stop"], env=env, check=True, stdout=subprocess.DEVNULL
