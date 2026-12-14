@@ -545,3 +545,56 @@ async fn restore_shared_checkpoint_after_source_sweeps() {
         Err(Error::StaleCheckpoint)
     ));
 }
+
+/// A peer must verify a run before installing its manifest. Once installed
+/// the replica can reopen without access to the checkpoint repository.
+#[tokio::test]
+async fn verify_checkpoints_across_independent_stores() {
+    use basisdb_storage::{Corruption, RunCheckpoint};
+    use object_store::ObjectStoreExt;
+
+    let repo = Arc::new(InMemory::new());
+    let local = Arc::new(InMemory::new());
+    let root = Path::from("snapshots");
+    let mut leader = Engine::open_with_checkpoints(
+        Arc::new(InMemory::new()),
+        "leader".into(),
+        EngineOptions::default(),
+        repo.clone(),
+    )
+    .await
+    .unwrap();
+    leader.apply(1, put(&[(b"k", b"saved")]), Events::Skip).await.unwrap();
+    leader.flush(1).await.unwrap();
+    let checkpoint = leader.capture_checkpoint().unwrap();
+    let digest = checkpoint.publish(&root).await.unwrap();
+    assert_eq!(checkpoint.publish(&root).await.unwrap(), digest);
+    let run = &leader.manifest().runs[0];
+    let key = Path::from(format!("snapshots/{}", RunCheckpoint::run_path(&run.sha256)));
+    let original = repo.get(&key).await.unwrap().bytes().await.unwrap();
+    let mut damaged = original.to_vec();
+    damaged[0] ^= 1;
+    repo.put(&key, damaged.into()).await.unwrap();
+
+    let mut peer = Engine::open_with_checkpoints(
+        local.clone(),
+        "peer".into(),
+        EngineOptions::default(),
+        repo.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        peer.restore_checkpoint(&root, digest).await,
+        Err(Error::Corrupt { reason: Corruption::FileDigest, .. })
+    ));
+    assert_eq!(peer.reader().applied(), 0);
+    assert_eq!(peer.manifest().runs.len(), 0);
+    repo.put(&key, original.into()).await.unwrap();
+    peer.restore_checkpoint(&root, digest).await.unwrap();
+    drop(peer);
+    repo.delete(&key).await.unwrap();
+    let reopened = Engine::open(local, "peer".into(), EngineOptions::default()).await.unwrap();
+    let row = reopened.reader().get(b"k", 1).await.unwrap().unwrap();
+    assert_eq!(row.record.value, Value::Bytes(b"saved".to_vec()));
+}

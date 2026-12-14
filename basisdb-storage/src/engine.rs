@@ -51,6 +51,7 @@ impl Default for EngineOptions {
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) checkpoints: Arc<dyn ObjectStore>,
     pub(crate) root: Path,
     pub(crate) options: EngineOptions,
     pub(crate) cache: Arc<BlockCache>,
@@ -105,6 +106,17 @@ impl Engine {
         root: Path,
         options: EngineOptions,
     ) -> Result<Engine, Error> {
+        Self::open_with_checkpoints(store.clone(), root, options, store).await
+    }
+
+    /// Open private live data on `store`. Only checkpoint publication,
+    /// installation and collection use the checkpoint repository.
+    pub async fn open_with_checkpoints(
+        store: Arc<dyn ObjectStore>,
+        root: Path,
+        options: EngineOptions,
+        checkpoints: Arc<dyn ObjectStore>,
+    ) -> Result<Engine, Error> {
         let manifest = manifest::load(&*store, &root).await?;
         let cache = Arc::new(BlockCache::new(options.cache_bytes));
         let runs = (0_u64..)
@@ -119,6 +131,7 @@ impl Engine {
             applied: AtomicU64::new(manifest.applied),
             watermark: AtomicU64::new(manifest.watermark),
             store,
+            checkpoints,
             root,
             options,
             cache,
