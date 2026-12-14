@@ -19,3 +19,10 @@ early with no plan.
 
 Idle 8-core Zen 5 VM (AMD EPYC 9B45), one pinned core.
 `cargo run --release`.
+
+## Inner join order
+
+[Choosing joins by input set](examples/joins/README.md) tests whether the
+planner can construct equivalent join trees directly. It compares a compact
+memo with an e-graph over the same partitions. The engine selection experiment
+above answers a separate question.
