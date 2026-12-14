@@ -77,7 +77,7 @@ pub fn generate_postgres<'a>(
         ok(format!(
             "CREATE TABLE {edges} (tenant TEXT, obj TEXT, actor BIGINT, PRIMARY KEY (tenant, obj))"
         )),
-        ok(format!("CREATE INDEX {prefix}_reverse ON {edges} (tenant, actor)")),
+        ok(format!("CREATE INDEX {prefix}_reverse ON {edges} (tenant, actor DESC)")),
         ok(format!(
             "INSERT INTO {edges} VALUES ('a','bc',{actor}), ('ab','c',{actor}), ('a','d',NULL)"
         )),
@@ -89,6 +89,14 @@ pub fn generate_postgres<'a>(
         Probe { sql: format!("INSERT INTO {edges} VALUES ('a','bc',NULL)"), error: Some("23505") },
         Probe { sql: lookup.clone(), error: Some("25P02") },
         ok("ROLLBACK".into()),
+        ok(format!("SELECT l.obj, r.obj FROM {edges} l FULL JOIN {edges} r ON l.actor=r.actor ORDER BY 1,2")),
+        ok(format!("SELECT e.obj, (SELECT count(*) FROM {edges} f WHERE e.actor=f.actor) FROM {edges} e ORDER BY 1,2")),
+        ok(format!("SELECT actor NOT IN (SELECT actor FROM {edges} WHERE obj='d') FROM {edges} ORDER BY tenant,obj")),
+        ok(format!("SELECT avg(actor), avg(n) FROM {edges} CROSS JOIN {bounds}")),
+        ok(format!("SELECT avg(actor) FROM {edges} GROUP BY tenant ORDER BY 1 NULLS FIRST")),
+        ok(format!("SELECT CASE obj WHEN 'd' THEN 0 ELSE coalesce(actor,0) END FROM {edges} ORDER BY 1")),
+        ok(format!("SELECT actor FROM {edges} EXCEPT ALL SELECT actor FROM {edges} WHERE tenant='a' ORDER BY 1")),
+        ok(format!("SELECT l.obj, m.obj, r.obj FROM {edges} l JOIN {edges} m ON l.tenant=m.tenant JOIN {edges} r ON r.actor=m.actor ORDER BY 1,2,3 LIMIT 2")),
         ok(lookup),
     ]);
     let Some(extra) = steps.checked_sub(probes.len()) else {

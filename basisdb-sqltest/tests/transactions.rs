@@ -277,3 +277,39 @@ async fn share_transaction_time_with_column_defaults() -> Result<()> {
     client.batch_execute("COMMIT").await?;
     Ok(())
 }
+
+/// Deleting a row from a query input invalidates a dependent write, even
+/// when the eventual write belongs to a different table.
+#[tokio::test]
+async fn validate_every_read_before_committing_a_dependent_write() -> Result<()> {
+    let (_, a, b) = setup().await?;
+    a.batch_execute(CREATE).await?;
+    a.batch_execute("CREATE TABLE stock (id BIGINT PRIMARY KEY)").await?;
+    a.batch_execute("INSERT INTO items VALUES (1,'listed')").await?;
+    for sql in [
+        "SELECT i.label FROM items i JOIN stock g ON i.id=g.id",
+        "SELECT i.label FROM items i WHERE EXISTS (SELECT 1 FROM stock g WHERE g.id=i.id)",
+        "SELECT label FROM items INTERSECT SELECT 'listed' FROM stock",
+    ] {
+        a.batch_execute("INSERT INTO stock VALUES (1)").await?;
+        a.batch_execute("BEGIN").await?;
+        let result = a.simple_query(sql).await?;
+        assert!(result.iter().any(|m| matches!(m, SimpleQueryMessage::Row(_))));
+        b.batch_execute("DELETE FROM stock WHERE id=1").await?;
+        a.batch_execute("INSERT INTO items VALUES (2,'stale')").await?;
+        refused(&a, "COMMIT", "40001").await;
+        assert_eq!(labels(&b).await?, vec!["listed"]);
+    }
+    Ok(())
+}
+
+/// A cardinality violation must abort the enclosing transaction on the wire.
+#[tokio::test]
+async fn abort_on_multiple_scalar_rows() -> Result<()> {
+    let (_, a, _) = setup().await?;
+    a.batch_execute("BEGIN").await?;
+    refused(&a, "SELECT (VALUES (1), (2))", "21000").await;
+    refused(&a, "SELECT 1", "25P02").await;
+    a.batch_execute("ROLLBACK").await?;
+    Ok(())
+}

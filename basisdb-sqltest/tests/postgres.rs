@@ -53,6 +53,11 @@ fn observe_rejected_writes_for_every_seed() {
             "PRIMARY KEY (tenant, obj)",
             "CREATE INDEX",
             "AND actor =",
+            "FULL JOIN",
+            "EXCEPT ALL",
+            "NOT IN",
+            "avg(actor)",
+            "actor DESC",
         ] {
             assert!(probes.iter().any(|p| p.sql.contains(sql)), "missing {sql}");
         }
