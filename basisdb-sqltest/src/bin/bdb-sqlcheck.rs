@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use basisdb_sqltest::engine::{Engine, InProcess, Pg, Sqlite};
 use basisdb_sqltest::exec::exec;
 use basisdb_sqltest::slt::{self, Reasons, Summary};
-use basisdb_sqltest::{Verdict, check};
+use basisdb_sqltest::{Verdict, check, check_postgres};
 use clap::{Parser, Subcommand, ValueEnum};
 use miette::{IntoDiagnostic, Result};
 use rand::SeedableRng;
@@ -34,11 +34,14 @@ enum Command {
     /// Exits 0 when they agree, 1 when they differ, and 2 when an engine
     /// could not say what a statement did.
     Diff {
+        /// Shared SQL with SQLite, or strict PostgreSQL semantics over two live connections.
+        #[arg(long, value_enum, default_value = "shared")]
+        profile: Profile,
         /// `in-process`, or a `postgres://` URL of a BasisDB node.
-        #[arg(long, default_value = "in-process")]
+        #[arg(long, env = "BDB_TEST_URL", hide_env_values = true, default_value = "in-process")]
         target: String,
         /// `sqlite`, or a `postgres://` URL of a Postgres server.
-        #[arg(long, default_value = "sqlite")]
+        #[arg(long, env = "BDB_TEST_ORACLE", hide_env_values = true, default_value = "sqlite")]
         oracle: String,
         #[arg(long)]
         seed: u64,
@@ -58,8 +61,10 @@ enum Command {
     /// Run sqllogictest files and print, per file, how many records passed,
     /// failed and were refused as unsupported.
     ///
-    /// Exits 0 whatever the pass rate, since it measures and does not gate.
+    /// With --strict every file must have records and all must pass.
     Slt {
+        #[arg(long)]
+        strict: bool,
         #[arg(long, value_enum, default_value = "in-process")]
         target: SltTarget,
         /// How many refusal reasons to list, most frequent first.
@@ -68,6 +73,12 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Profile {
+    Shared,
+    Postgres,
 }
 
 /// Where sqllogictest files run. Only the in-process session exists today.
@@ -86,19 +97,21 @@ fn engine(spec: &str) -> Result<Box<dyn Engine>> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Diff { target, oracle, seed, steps, prefix } => {
-            diff(&target, &oracle, seed, steps, &prefix)
+        Command::Diff { target, oracle, seed, steps, prefix, profile } => {
+            diff(&target, &oracle, seed, steps, &prefix, profile)
         }
         Command::Exec { target, sql } => {
             let answer = exec(&target, &sql).into_diagnostic()?;
             println!("{}", serde_json::to_string(&answer).into_diagnostic()?);
             std::process::exit(i32::from(!answer.ok))
         }
-        Command::Slt { target: SltTarget::InProcess, reasons, files } => run_slt(&files, reasons),
+        Command::Slt { target: SltTarget::InProcess, reasons, files, strict } => {
+            run_slt(&files, reasons, strict)
+        }
     }
 }
 
-fn run_slt(files: &[PathBuf], top: usize) -> Result<()> {
+fn run_slt(files: &[PathBuf], top: usize, strict: bool) -> Result<()> {
     let mut reasons = Reasons::new();
     let mut reports = Vec::with_capacity(files.len());
     for path in files {
@@ -106,20 +119,57 @@ fn run_slt(files: &[PathBuf], top: usize) -> Result<()> {
         reports.push((path.display().to_string(), report));
     }
     print!("{}", Summary { files: &reports, reasons: &reasons, top });
+    if strict
+        && reports.iter().any(|(_, r)| r.records == 0 || r.passed != r.records || r.skipped != 0)
+    {
+        miette::bail!(
+            "SQL qualification requires every record to pass. See the per-file results above."
+        );
+    }
     Ok(())
 }
 
-fn diff(target: &str, oracle: &str, seed: u64, steps: usize, prefix: &str) -> Result<()> {
-    // An engine that cannot connect ran nothing, so the run says nothing either way.
-    let (mut target, mut oracle) = match (engine(target), engine(oracle)) {
-        (Ok(target), Ok(oracle)) => (target, oracle),
-        (Err(e), _) | (_, Err(e)) => {
-            let verdict = Verdict::Inconclusive { steps: 0, reason: e.to_string() };
-            return report(seed, &verdict);
-        }
+fn diff(
+    target: &str,
+    oracle: &str,
+    seed: u64,
+    steps: usize,
+    prefix: &str,
+    profile: Profile,
+) -> Result<()> {
+    // Leave room for generated suffixes within the 63-byte identifier limit.
+    let valid = !prefix.is_empty()
+        && prefix.len() <= 55
+        && prefix
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()));
+    if !valid || steps == 0 {
+        return report(
+            seed,
+            &Verdict::Inconclusive {
+                steps: 0,
+                reason:
+                    "Use a nonempty SQL identifier prefix (at most 55 bytes) and positive steps."
+                        .into(),
+            },
+        );
+    }
+    let mut src = StdRng::seed_from_u64(seed);
+    let verdict = match profile {
+        Profile::Shared => match (engine(target), engine(oracle)) {
+            (Ok(mut target), Ok(mut oracle)) => {
+                check(&mut *target, &mut *oracle, &mut src, prefix, steps)
+            }
+            (Err(e), _) | (_, Err(e)) => Verdict::Inconclusive { steps: 0, reason: e.to_string() },
+        },
+        Profile::Postgres => match (Pg::connect(target), Pg::connect(oracle)) {
+            (Ok(mut target), Ok(mut oracle)) => {
+                check_postgres(&mut target, &mut oracle, &mut src, prefix, steps)
+            }
+            (Err(e), _) | (_, Err(e)) => Verdict::Inconclusive { steps: 0, reason: e.to_string() },
+        },
     };
-    let verdict =
-        check(&mut *target, &mut *oracle, &mut StdRng::seed_from_u64(seed), prefix, steps);
     report(seed, &verdict)
 }
 
