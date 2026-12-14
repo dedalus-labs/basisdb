@@ -5,9 +5,11 @@ can observe.** A query has a meaning before a planner estimates any costs.
 A search with zero budget must already have a legal implementation.
 
 This is a design contract and a [checked Lean model](lean/Plans/Core.lean).
-The Rust SQL binder and executors do not yet implement the general model.
-The [inner join experiment](../bench/design/egraph/examples/joins/README.md)
-instantiates one restricted search space.
+The [Rust row planner](../basisdb-sql/src/planner.rs) implements the
+[SQL subset](16-sql.md#row-execution) described below. The
+[inner join experiment](../bench/design/egraph/examples/joins/README.md)
+explores both sides of a partition. The runtime builds one input at a
+time and retains the binding order for output.
 
 ## What the representation must express
 
@@ -276,7 +278,16 @@ of nullable lists of length at most two over null, zero and one.
 lake exe checkPlans
 ```
 
-The proof boundary ends at these definitions. The Rust binder must still
+The [wire comparison](../tests/sql/plans.py) sends the same 169 pairs to
+PostgreSQL and the Rust node, using VALUES instead of arrays. Each server
+must match all eight counts computed by Lean for each pair. Run it from
+the repository root with the [qualification prerequisites](../tests/sql/README.md).
+
+```sh
+python3 -B tests/sql/plans.py
+```
+
+The proof boundary ends at the Lean definitions. The Rust binder must still
 establish the declared sorts. Each executor must refine its interpretation.
 Snapshot, placement and transaction certificates must be tied to the actual
 catalog and storage state. Protocol and failure histories require separate

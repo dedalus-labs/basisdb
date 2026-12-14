@@ -26,12 +26,17 @@ the JSON. Every check has a different purpose.
   point or reverse lookup must inspect one candidate, a prefix four, and a
   two-row IN two. A plan can be correct and still exceed this budget.
   Check NULL partitions, partial index eligibility, uniqueness, hidden keys,
-  transaction overlays, rollbacks and stale read conflicts.
+  transaction overlays, rollbacks and stale read conflicts. The
+  [planner tests](../../basisdb-sql/tests/planner.rs) also check hidden sort
+  keys, early stopping, outer joins and dependent inputs. A skewed join
+  must preserve the output at every budget from 0 through 32.
 * **Generated streams.** Run seeds 1 through 200, 60 steps each, for the
   common subset against PostgreSQL and SQLite and the strict profile against
   PostgreSQL. A seed passes only when every expected step completes and
   results agree. The nine mandatory errors in each strict stream require
-  their exact SQLSTATE. Observe state after each rejected write.
+  their exact SQLSTATE. Observe state after each rejected write. The
+  profile also compares full and three-way joins, correlated counts,
+  NULL membership, EXCEPT ALL, mixed-direction indexes and decimal means.
 * **SQL breadth.** All records of select1 through select5 in the pinned
   [sqllogictest corpus][slt]
   must pass. Empty inputs, refusals and skips fail. The broader diagnostic
@@ -44,6 +49,20 @@ the JSON. Every check has a different purpose.
   pgbench prepared mode and verify its value. Dump a table through pg_dump,
   restore it into a fresh PostgreSQL database, and check its row. Run both
   controls against PostgreSQL before interpreting the BasisDB result.
+
+## Check the formal model
+
+With Lean 4.31.0 and Lake on your path, run this additional check from
+the repository root.
+
+```sh
+python3 -B tests/sql/plans.py
+```
+
+The runner builds the local node and the [Lean model](../../spec/23-plan-semantics.md).
+It creates two disposable servers with the same isolation as qualification.
+Each server must match 1,352 counts across 169 pairs of short nullable lists.
+The comparisons test finite examples. The Lean theorems cover the model.
 
 ## Reproduction
 

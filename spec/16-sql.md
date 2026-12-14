@@ -193,7 +193,7 @@ Predicates do not lower to core compares.
 
 ## Plans
 
-A statement binds to a relational plan: scans, filters, projections, joins,
+The target relational plan includes scans, filters, projections, joins,
 semi-joins, anti-joins, dependent joins, aggregates, set operations, distinct,
 sorts and limits. An `IN` or `EXISTS` that is a top-level conjunct of `WHERE`
 or of an inner join's `ON` becomes a semi-join, a `NOT IN` or `NOT EXISTS` there becomes an
@@ -203,14 +203,65 @@ A CTE is inlined only when it is not marked `MATERIALIZED`, has no side
 effects, calls no volatile function, and is referenced once or marked `NOT
 MATERIALIZED`. Otherwise it runs once.
 
-The [plan contract](23-plan-semantics.md) distinguishes a query's meaning
-from the cost of implementing it. Search starts with a complete plan.
+### Row execution
+
+The [plan contract](23-plan-semantics.md) separates a request's meaning
+from its delivery cost. Every input reads the same transaction snapshot
+and sees the same staged writes. Each scan and each dependent call records
+its own dependencies for commit. A scalar subquery returning two or more
+rows raises `21000`. An empty subquery yields null in scalar position,
+false for EXISTS and false for IN, even for a null left operand.
+
+The [binder](../basisdb-sql/src/bind/scope.rs) assigns a slot range to each
+relation occurrence. A capture carries its lexical depth and slot. A
+derived table can see a left sibling only through a dependent input.
+Inner and left LATERAL joins run the right program under each left row.
+Outer joins track matches per occurrence, before the outer filter.
+Set operators count equal rows with nulls grouped together.
+
+The [search](../basisdb-sql/src/rows/region/search.rs) starts with a complete
+order for each inner join region. Only pure, total conjunctions supply
+probe keys. The executor can use a local predicate to seek within one input.
+It rechecks the full predicate on the bound row. A null key cannot match
+an equality probe. Nonlocal or fallible predicates keep their evaluation
+boundary. An outer join, set operation or dependent program is a separate
+input to any enclosing search.
+
+A prefix records its visited occurrences, accumulated cost and a bound on
+rows. Frequency counts estimate fan-out. Prune a prefix only if a previous
+one covers the same occurrences with no more work and no greater bound,
+or the prefix already costs as much as the incumbent. Estimates never
+supply result rows. Restore source ordinals before the parent observes
+them. ORDER BY uses the source ordinal to break ties, including when
+selecting just the prefix needed by LIMIT and OFFSET.
+
+The default statement budget allows 128 speculative choices shared across
+dependent calls. Pass `Planner::new(0)` to `session::execute_with` to use
+only the seed. `explored()` counts optional choices and `visits()` counts
+row visits while extending inner join prefixes. The latter excludes
+reading tables, collecting statistics and building hash buckets.
+
+This implementation materializes rows and limits each join result to
+4,194,304 value slots. Exceeding that limit returns `54000`. Integer AVG
+uses exact sums and single rounding at the division scale. Transient
+NUMERIC results can carry decimal text while retaining their logical
+type. Ordering and equality use numeric values. General NUMERIC arithmetic,
+window evaluation, recursive CTEs, USING, NATURAL joins and joins across
+physical engines remain outside this implementation.
+
+### Index access
 
 The physical [seek](../basisdb-sql/src/index/access.rs) binds an equality
 prefix and at most one range. A full non-null unique key becomes a point
 read. Otherwise the longest usable equality prefix wins, then a range, then
 the primary key on ties. An alternate path through a partial index must
 prove its condition from the predicate. Without a usable path, scan the table.
+
+An ascending component retains the original key encoding. A descending
+component complements the whole prefix-free component, reversing its
+order including the null sentinel. Seek bounds reverse with it. The
+index description records descending fields explicitly. Older readers
+cannot bind these descriptions. Avoid mixed-version use of such indexes.
 
 A bounded list of constants can yield several probes. Preserve the column
 pairings in row-valued IN. Stop extending a prefix before its Cartesian
@@ -226,13 +277,12 @@ The [plan tests](../basisdb-sql/src/ir_cost.rs) check result equivalence
 against a full scan and measure candidate counts independently of latency.
 
 Running filters and decomposable aggregates at each range waits until a
-benchmark shows the need for a shared scan expression below the dialect. The
-plan runs interpreted, one operator at a time, and streams its rows. A faster
-executor must preserve rows, errors, ordering, dependencies and effects.
+benchmark shows the need for a shared scan expression below the dialect. A
+faster executor must preserve rows, errors, ordering, dependencies and effects.
 
 A `documents` dataset binds as a table with its key fields, each as `JSONB`,
 and one `JSONB` column, `data`. Row index paths do not apply to it.
-predicates on its key fields and `data` run in SQL's logical level, where a
+Predicates on its key fields and `data` run in SQL's logical level, where a
 field that changes type between documents compares by SQL's rules, never by
 key tag order or core compare rule 4.
 
