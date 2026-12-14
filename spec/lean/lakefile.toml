@@ -1,0 +1,12 @@
+name = "plans"
+defaultTargets = ["checkPlans"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Plans"
+
+[[lean_exe]]
+name = "checkPlans"
+root = "Main"

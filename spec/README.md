@@ -87,6 +87,7 @@ correctness contract.
 18. [Answered questions](17-answered-questions.md)
 19. [Analytics](20-analytics.md)
 20. [Documents](18-documents.md)
+21. [Plan semantics](23-plan-semantics.md)
 
 ## Specification Map
 
@@ -115,6 +116,7 @@ correctness contract.
 | [20-analytics.md](20-analytics.md) | ClickHouse-modeled analytical SQL over columnar projections, insert-only ingest and snapshot consistency |
 | [21-key-value.md](21-key-value.md) | DynamoDB core compatibility levels, types, operations, indexes, TTL, streams and protocol, checked against DynamoDB Local |
 | [22-vectors.md](22-vectors.md) | Vector types, distance operators, exact and HNSW search, freshness gating, pgvector-compatible SQL and native API |
+| [23-plan-semantics.md](23-plan-semantics.md) | Typed programs and plan selection |
 
 ## Performance Claims
 

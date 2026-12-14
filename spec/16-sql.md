@@ -203,6 +203,9 @@ A CTE is inlined only when it is not marked `MATERIALIZED`, has no side
 effects, calls no volatile function, and is referenced once or marked `NOT
 MATERIALIZED`. Otherwise it runs once.
 
+The [plan contract](23-plan-semantics.md) distinguishes a query's meaning
+from the cost of implementing it. Search starts with a complete plan.
+
 The physical [seek](../basisdb-sql/src/index/access.rs) binds an equality
 prefix and at most one range. A full non-null unique key becomes a point
 read. Otherwise the longest usable equality prefix wins, then a range, then
@@ -225,10 +228,10 @@ against a full scan and measure candidate counts independently of latency.
 Running filters and decomposable aggregates at each range waits until a
 benchmark shows the need for a shared scan expression below the dialect. The
 plan runs interpreted, one operator at a time, and streams its rows. A faster
-executor replaces an operator only when it returns the same rows.
+executor must preserve rows, errors, ordering, dependencies and effects.
 
 A `documents` dataset binds as a table with its key fields, each as `JSONB`,
-and one `JSONB` column, `data`. Planner rules 1 and 2 do not apply to it:
+and one `JSONB` column, `data`. Row index paths do not apply to it.
 predicates on its key fields and `data` run in SQL's logical level, where a
 field that changes type between documents compares by SQL's rules, never by
 key tag order or core compare rule 4.
