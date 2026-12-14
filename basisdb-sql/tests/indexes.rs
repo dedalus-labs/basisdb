@@ -126,7 +126,7 @@ async fn reject_unsupported_indexes_before_publication() {
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY, label TEXT)").await.expect("table");
     for sql in [
         "CREATE INDEX idx ON t (missing)",
-        "CREATE INDEX idx ON t (label DESC)",
+        "CREATE INDEX idx ON t (label DESC NULLS LAST)",
         "CREATE INDEX idx ON t (label COLLATE other)",
         "CREATE INDEX idx ON t (id COLLATE \"C\")",
         "CREATE INDEX idx ON t (label) WHERE id > 1",

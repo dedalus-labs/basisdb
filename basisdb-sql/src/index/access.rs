@@ -69,6 +69,16 @@ fn equality(pred: &LExpr) -> Option<(usize, BTreeSet<Value>)> {
     }
 }
 
+fn reverse(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        CmpOp::Eq | CmpOp::Ne => op,
+    }
+}
+
 impl Terms {
     fn gather(&mut self, pred: &LExpr) {
         if let Some((column, mut values)) = equality(pred) {
@@ -87,14 +97,7 @@ impl Terms {
             LExpr::Cmp { op, left, right } => match (&**left, &**right) {
                 (LExpr::Column { index, .. }, LExpr::Lit(value)) => self.bound(*index, *op, value),
                 (LExpr::Lit(value), LExpr::Column { index, .. }) => {
-                    let opposite = match op {
-                        CmpOp::Lt => CmpOp::Gt,
-                        CmpOp::Le => CmpOp::Ge,
-                        CmpOp::Gt => CmpOp::Lt,
-                        CmpOp::Ge => CmpOp::Le,
-                        _ => return,
-                    };
-                    self.bound(*index, opposite, value);
+                    self.bound(*index, reverse(*op), value);
                 }
                 _ => {}
             },
@@ -163,17 +166,17 @@ impl<'a> Seek<'a> {
             Some(ix) => ix.prefix(),
         };
         let mut prefixes = vec![root];
-        for col in self.prefix {
+        for (position, col) in self.prefix.iter().enumerate() {
             let values = &terms.equal[col];
             let mut next = Vec::with_capacity(prefixes.len() * values.len());
             for prefix in prefixes {
                 for v in values {
                     let mut key = prefix.clone();
-                    if *v == Value::Null {
-                        key.push(0xff);
-                    } else {
-                        keys::append_key(&mut key, v)?;
-                    }
+                    keys::append_ordered(
+                        &mut key,
+                        v,
+                        self.index.is_some_and(|ix| ix.descending[position]),
+                    )?;
                     next.push(key);
                 }
             }
@@ -184,13 +187,16 @@ impl<'a> Seek<'a> {
             if self.point {
                 spans.push(keys::single(prefix));
             } else if let Some(column) = self.range {
-                // NULL sorts last and cannot satisfy an ordinary inequality.
+                let desc = self.index.is_some_and(|ix| ix.descending[self.prefix.len()]);
+                // The open interval between the two null sentinels holds every non-null key.
                 let mut lo = prefix.clone();
+                lo.push(1);
                 let mut hi = prefix.clone();
                 hi.push(0xff);
                 for (op, v) in &terms.bounds[&column] {
                     let mut key = prefix.clone();
-                    keys::append_key(&mut key, v)?;
+                    let op = if desc { reverse(*op) } else { *op };
+                    keys::append_ordered(&mut key, v, desc)?;
                     // All suffixes of a component belong on the same side.
                     if matches!(op, CmpOp::Gt | CmpOp::Le) {
                         key = prefix_end(&key)
@@ -221,11 +227,11 @@ impl Index {
         let invalid = || RowError::Corrupt(format!("invalid row pointer in index {}", self.name));
         let root = self.prefix();
         let mut data = entry.key.strip_prefix(root.as_slice()).ok_or_else(invalid)?;
-        let mut parts = vec![&[][..]; desc.columns.len()];
+        let mut parts = vec![std::borrow::Cow::Borrowed(&[][..]); desc.columns.len()];
         let mut unique = self.unique;
-        for &i in &self.columns {
-            parts[i] = keys::take_component(&mut data)?;
-            unique &= parts[i] != [0xff];
+        for (&i, &desc) in self.columns.iter().zip(&self.descending) {
+            parts[i] = keys::take_component(&mut data, desc)?;
+            unique &= parts[i].as_ref() != [0xff];
         }
         let key = if unique {
             let Value::Bytes(owner) = &entry.record.value else {
@@ -243,14 +249,14 @@ impl Index {
                 data.to_vec()
             } else {
                 for &i in &self.suffix {
-                    parts[i] = keys::take_component(&mut data)?;
+                    parts[i] = keys::take_component(&mut data, false)?;
                 }
                 if !data.is_empty() {
                     return Err(invalid());
                 }
                 let mut key = keys::row_prefix(&desc.name, [])?;
                 for &i in &desc.primary_key {
-                    key.extend_from_slice(parts[i]);
+                    key.extend_from_slice(&parts[i]);
                 }
                 key
             }

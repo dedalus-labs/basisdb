@@ -18,7 +18,8 @@ use std::ops::Bound::{Excluded, Included};
 
 use basisdb_mvcc::{KeyValue, Value};
 use sqlparser::ast::{
-    BinaryOperator, CreateIndex, Expr, ObjectName, ObjectType, Statement, Value as SqlValue,
+    BinaryOperator, CreateIndex, Expr, ObjectName, ObjectType, OrderBySort, Statement,
+    Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
@@ -174,7 +175,12 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
     let mut fields = Vec::with_capacity(columns.len());
     for field in columns {
         let col = &field.column;
-        if col.options != sqlparser::ast::OrderByOptions::default()
+        let desc = match &col.options.sort {
+            None | Some(OrderBySort::Asc) => false,
+            Some(OrderBySort::Desc) => true,
+            Some(_) => return Err(RowError::Unsupported(field.to_string())),
+        };
+        if col.options.nulls_first.is_some_and(|first| first != desc)
             || col.with_fill.is_some()
             || field.operator_class.is_some()
         {
@@ -193,7 +199,13 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
         {
             return Err(RowError::Unsupported(format!("collation on {field_name}")));
         }
-        fields.push(Value::Str(field_name));
+        // A directional key must be unreadable to an older ascending-only decoder.
+        let column = Value::Str(field_name);
+        fields.push(if desc {
+            Value::List(vec![column, Value::Str("desc".into())])
+        } else {
+            column
+        });
     }
 
     let filter = if let Some(expr) = predicate {
@@ -299,6 +311,7 @@ struct Index {
     name: String,
     unique: bool,
     columns: Vec<usize>,
+    descending: Vec<bool>,
     suffix: Vec<usize>,
     hidden: bool,
     filter: Option<(usize, Value)>,
@@ -322,7 +335,22 @@ impl Index {
         if columns.is_empty() {
             return Err(invalid());
         }
-        let columns = columns.iter().map(column).collect::<Result<Vec<_>, _>>()?;
+        let mut descending = Vec::with_capacity(columns.len());
+        let columns = columns
+            .iter()
+            .map(|key| {
+                let (name, desc) = match key {
+                    Value::Str(_) => (key, false),
+                    Value::List(parts) => match parts.as_slice() {
+                        [name, Value::Str(order)] if order == "desc" => (name, true),
+                        _ => return Err(invalid()),
+                    },
+                    _ => return Err(invalid()),
+                };
+                descending.push(desc);
+                column(name)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for &pos in &columns {
             if table.columns[pos].ty != LType::Text && !table.columns[pos].ty.is_integer() {
                 return Err(RowError::Unsupported(format!("index on {}", table.columns[pos].ty)));
@@ -349,6 +377,7 @@ impl Index {
             name: name.to_owned(),
             unique: *unique,
             columns,
+            descending,
             suffix,
             filter,
             hidden: table.primary_key.is_empty(),
@@ -374,14 +403,9 @@ impl Index {
         }
         let mut out = self.prefix();
         let mut enforce = self.unique;
-        for &i in &self.columns {
-            match &row[i] {
-                Value::Null => {
-                    out.push(0xff);
-                    enforce = false;
-                }
-                value => keys::append_key(&mut out, value)?,
-            }
+        for (&i, &desc) in self.columns.iter().zip(&self.descending) {
+            enforce &= row[i] != Value::Null;
+            keys::append_ordered(&mut out, &row[i], desc)?;
         }
         let value = if enforce {
             Value::Bytes(key.to_vec())

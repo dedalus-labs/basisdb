@@ -253,20 +253,39 @@ fn ltype(name: &str) -> Result<LType, RowError> {
         .ok_or_else(|| RowError::Corrupt(format!("a column has the unknown type {name}")))
 }
 
-/// Borrow one self-delimiting component from an existing index key. The
-/// NULL marker sorts after typed values. No decoding or re-encoding is needed
-/// to put selected components back into primary-key order.
-pub(crate) fn take_component<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], RowError> {
+pub(crate) fn append_ordered(out: &mut Vec<u8>, value: &Value, desc: bool) -> Result<(), RowError> {
+    let from = out.len();
+    if value == &Value::Null {
+        out.push(0xff);
+    } else {
+        append_key(out, value)?;
+    }
+    // A complete component is prefix-free. Complementing every byte reverses
+    // its order, including both the text terminator and the null sentinel.
+    if desc {
+        for byte in &mut out[from..] {
+            *byte = !*byte;
+        }
+    }
+    Ok(())
+}
+
+/// Recover a primary-key component from an index without decoding the value.
+pub(crate) fn take_component<'a>(
+    input: &mut &'a [u8],
+    desc: bool,
+) -> Result<std::borrow::Cow<'a, [u8]>, RowError> {
+    let mask = if desc { 0xff } else { 0 };
     let bad = || RowError::Corrupt("invalid secondary index key".into());
-    let size = match input.first().copied() {
+    let size = match input.first().map(|b| *b ^ mask) {
         Some(INT) => 9,
         Some(TEXT) => {
             let mut pos = 1;
             loop {
                 let rest = input.get(pos..).ok_or_else(bad)?;
-                let zero = rest.iter().position(|b| *b == 0).ok_or_else(bad)?;
+                let zero = rest.iter().position(|b| *b == mask).ok_or_else(bad)?;
                 pos += zero + 2;
-                match input.get(pos - 1) {
+                match input.get(pos - 1).map(|b| *b ^ mask) {
                     Some(1) => break pos,
                     Some(0xff) => {}
                     _ => return Err(bad()),
@@ -278,5 +297,9 @@ pub(crate) fn take_component<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], RowEr
     };
     let (component, remaining) = input.split_at_checked(size).ok_or_else(bad)?;
     *input = remaining;
-    Ok(component)
+    Ok(if desc {
+        std::borrow::Cow::Owned(component.iter().map(|b| !b).collect())
+    } else {
+        std::borrow::Cow::Borrowed(component)
+    })
 }
