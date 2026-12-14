@@ -113,9 +113,9 @@ impl LateCluster {
         Ok(cluster)
     }
 
-    /// The two reachable nodes, which commit without the late one.
+    /// The client outlives launch. The late voter can lead once it catches up.
     fn group(&self) -> Group {
-        Group::new(&self.runtimes, &[0, 1])
+        Group::new(&self.runtimes, &[0, 1, LATE])
     }
 
     fn launch(&mut self) -> Result<()> {
@@ -213,5 +213,25 @@ async fn invariant_lagging_follower_catches_up_from_the_log() -> Result<()> {
     if installs > 1 {
         bail!("the late node installed {installs} snapshots while following steady writes");
     }
+    Ok(())
+}
+
+/// A late replica becomes eligible to lead as soon as it catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follow_the_late_replica_after_a_leadership_transfer() -> Result<()> {
+    let mut cluster = LateCluster::start(8, CATCH_UP_ENTRIES, Duration::ZERO).await?;
+    let group = cluster.group();
+    let client = register(&group).await?;
+    let last = put_all(&group, client, 1..=16).await?;
+    cluster.launch()?;
+    let target = &cluster.runtimes[LATE];
+    until(&[target], || cluster.late_holds(last)).await?;
+    let leader = group.leader().await?;
+    if leader != LATE {
+        group.runtime(leader).transfer_leadership(target.member().node()).await?;
+    }
+    until(&[target], || async { Ok(target.mode() == "leader") }).await?;
+    assert_eq!(group.leader().await?, LATE);
+    put_all(&group, client, [17]).await?;
     Ok(())
 }
