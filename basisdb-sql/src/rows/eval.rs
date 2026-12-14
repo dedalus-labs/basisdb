@@ -13,6 +13,12 @@ use basisdb_mvcc::Value;
 use super::{Execution, RowError, numeric};
 use crate::logical::{ArithOp, CmpOp, LExpr, LType, Literal};
 
+/// Whether a WHERE or HAVING predicate keeps `row`. Only TRUE keeps it, so
+/// NULL drops it like FALSE.
+pub(crate) fn keeps(pred: &crate::logical::LExpr, row: &[Value]) -> Result<bool, RowError> {
+    Ok(eval(pred, row)? == Value::Bool(true))
+}
+
 pub(crate) fn eval(expr: &LExpr, row: &[Value]) -> Result<Value, RowError> {
     Execution::new(&mut crate::Planner::new(0), &mut |_, _| {
         Err(RowError::Unsupported("a scan in a closed expression".into()))

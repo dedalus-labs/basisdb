@@ -21,7 +21,11 @@ async fn entries(db: &Memory, index: &str) -> usize {
     let snapshot = db.snapshot().await.expect("snapshot");
     let start = format!("sql/x/{index}\0").into_bytes();
     let end = format!("sql/x/{index}\x01").into_bytes();
-    snapshot.scan(&(start..end), 100).kvs.len()
+    snapshot
+        .scan(&(std::ops::Bound::Included(start), std::ops::Bound::Excluded(end)), 100)
+        .expect("read index entries")
+        .kvs
+        .len()
 }
 
 #[tokio::test]
@@ -179,7 +183,7 @@ struct Counting {
 }
 
 impl Kv for Counting {
-    async fn snapshot(&self) -> Result<basisdb_mvcc::SharedPin, basisdb_sql::kv::KvError> {
+    async fn snapshot(&self) -> Result<basisdb_sql::kv::Pinned, basisdb_sql::kv::KvError> {
         self.db.snapshot().await
     }
 

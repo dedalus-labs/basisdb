@@ -14,11 +14,11 @@ use std::collections::BTreeSet;
 
 use basisdb_columnar::exec::execute as execute_plan;
 use basisdb_columnar::plan::Scalar;
-use basisdb_mvcc::{OrderedF64, SharedPin, Value};
+use basisdb_mvcc::{OrderedF64, Value};
 use sqlparser::ast::Statement;
 
 use crate::catalog::TableSchema;
-use crate::kv::Kv;
+use crate::kv::{Kv, Snapshot};
 use crate::logical::{Command, LType, Logical};
 use crate::rows::{self, RowError};
 use crate::serve::{Catalog, CatalogError, ServeError};
@@ -75,7 +75,7 @@ pub async fn execute_with<D: Catalog + Kv>(
 pub(crate) async fn execute_in<D: Catalog + Kv>(
     db: &D,
     statement: &Statement,
-    batch: Option<(&mut Batch, &SharedPin)>,
+    batch: Option<(&mut Batch, &dyn Snapshot)>,
     planner: &mut Planner,
 ) -> Result<Output, ServeError> {
     if let Some((batch, snapshot)) = batch {
@@ -96,7 +96,7 @@ pub(crate) async fn execute_in<D: Catalog + Kv>(
     }
     let pin = pin?;
     let mut batch = Batch::default();
-    let mut plan = Plan::new(&pin, &mut batch, false);
+    let mut plan = Plan::new(pin.as_ref(), &mut batch, false);
     let output = bind::START
         .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents, planner))
         .await?;

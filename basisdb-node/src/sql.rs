@@ -9,22 +9,34 @@
 
 use std::ops::Bound;
 
-use basisdb_mvcc::{CompareResult, KeyRange, Op, SharedPin, Target, Txn};
+use basisdb_mvcc::{CompareResult, KeyRange, KeyValue, Op, Page, Target, Txn, Version};
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::compare::TargetUnion;
 use basisdb_proto::generated::basisdb::kv::v1::{
     Compare as WireCompare, DeleteRangeOp, Op as WireOp, PutOp, TxnRequest, compare,
 };
-use basisdb_sql::kv::{Kv, KvError, keys};
+use basisdb_sql::kv::{Kv, KvError, Pinned, Snapshot, keys};
+use basisdb_storage::{EnginePin, Snapshot as Read};
 use connectrpc::{ConnectError, ErrorCode};
+use tokio::runtime::{Handle, RuntimeFlavor};
 
+use crate::read_store::ReadStore;
 use crate::service::KvApi;
 
 impl Kv for KvApi {
-    async fn snapshot(&self) -> Result<SharedPin, KvError> {
+    async fn snapshot(&self) -> Result<Pinned, KvError> {
         let range = self.ranges.for_span(&keys::all()).map_err(|e| internal(&e))?;
         range.runtime.read_index().await.map_err(|e| KvError::Unavailable(e.to_string()))?;
         let state = range.state.read().await;
-        state.store.pin_shared(state.store.applied()).map_err(|e| KvError::Internal(e.to_string()))
+        let store = state.read_store();
+        let at = store.applied();
+        match store {
+            ReadStore::Memory(store) => {
+                Ok(Box::new(store.pin_shared(at).map_err(|e| KvError::Internal(e.to_string()))?))
+            }
+            ReadStore::Runs(reader) => {
+                Ok(Box::new(RunSnapshot(reader.pin(at).map_err(|e| read_error(&e))?)))
+            }
+        }
     }
 
     async fn commit(&self, txn: Txn) -> Result<bool, KvError> {
@@ -32,6 +44,43 @@ impl Kv for KvApi {
         let response = self.txn_apply(request).await.map_err(|e| commit_error(&e))?;
         Ok(response.succeeded)
     }
+}
+
+// Pinning takes a view without I/O. Reads below run after the state guard drops.
+struct RunSnapshot(EnginePin);
+
+impl Snapshot for RunSnapshot {
+    fn version(&self) -> Version {
+        self.0.version()
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, KvError> {
+        read_run(Read::get(&self.0, key))
+    }
+
+    fn scan(&self, keys: &KeyRange, limit: usize) -> Result<Page, KvError> {
+        read_run(Read::scan(&self.0, keys, limit))
+    }
+}
+
+// The interpreter pulls synchronous pages. Hand the worker's other tasks
+// to the scheduler before waiting on a page from the asynchronous engine.
+fn read_run<T>(
+    read: impl Future<Output = Result<T, basisdb_storage::Error>>,
+) -> Result<T, KvError> {
+    let runtime = Handle::try_current()
+        .map_err(|_| KvError::Unavailable("SQL sorted-run reads require a runtime".into()))?;
+    if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
+        return Err(KvError::Unavailable(
+            "SQL sorted-run reads require a multithread runtime".into(),
+        ));
+    }
+    tokio::task::block_in_place(|| runtime.block_on(read)).map_err(|e| read_error(&e))
+}
+
+fn read_error(error: &basisdb_storage::Error) -> KvError {
+    tracing::error!(%error, "SQL sorted-run read failed");
+    KvError::Internal("SQL sorted-run read failed".into())
 }
 
 /// The Txn RPC request that runs `txn`. SQL writes only put typed values,

@@ -323,15 +323,19 @@ pub(crate) fn candidates(
         Ok((kv, values))
     };
     let Some(filter) = filter else {
-        return plan.scan(keys::rows(&desc.name)).into_iter().map(decode).collect();
+        return plan.scan(keys::rows(&desc.name))?.into_iter().map(decode).collect();
     };
     let mut terms = Terms::default();
     terms.gather(filter);
     if let Some(points) = tuple_keys(desc, filter, &terms)? {
-        return points.into_iter().filter_map(|key| plan.get(key)).map(decode).collect();
+        return points
+            .into_iter()
+            .filter_map(|key| plan.get(key).transpose())
+            .map(|kv| decode(kv?))
+            .collect();
     }
     if terms.equal.is_empty() && terms.bounds.is_empty() {
-        return plan.scan(keys::rows(&desc.name)).into_iter().map(decode).collect();
+        return plan.scan(keys::rows(&desc.name))?.into_iter().map(decode).collect();
     }
     if terms.equal.values().any(BTreeSet::is_empty) {
         return Ok(Vec::new());
@@ -363,34 +367,46 @@ pub(crate) fn candidates(
     let mut found = Vec::new();
     for range in best.probes(desc, &terms)? {
         if let (Included(key), Included(_)) = range {
-            found.extend(plan.get(key));
+            found.extend(plan.get(key)?);
         } else {
-            found.extend(plan.scan(range));
+            found.extend(plan.scan(range)?);
         }
     }
     let Some(ix) = best.index else {
         return found.into_iter().map(decode).collect();
     };
-    let mut rows = Vec::with_capacity(found.len());
-    for item in found {
-        // Range compares find insertions. Pin index entries and base
-        // rows too, including concurrent removals and non-key changes.
-        plan.observe(&item);
-        let key = ix.owner_key(desc, &item)?;
-        let base = plan
-            .get(key)
-            .ok_or_else(|| RowError::Corrupt(format!("dangling entry in {}", ix.name)))?;
-        let (base, values) = decode(base)?;
-        if !ix
-            .entry(&base.key, Some(&values))?
-            .is_some_and(|(k, v)| k == item.key && v == item.record.value)
-        {
-            return Err(RowError::Corrupt(format!("misowned entry in {}", ix.name)));
+    ix.fetch(plan, desc, found)
+}
+
+impl Index {
+    // Resolve each candidate against the very same snapshot as its index entry.
+    fn fetch(
+        &self,
+        plan: &mut Plan<'_>,
+        desc: &TableDesc,
+        found: Vec<KeyValue>,
+    ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
+        let mut rows = Vec::with_capacity(found.len());
+        for item in found {
+            // Range compares find insertions. Pin index entries and base
+            // rows too, including concurrent removals and non-key changes.
+            plan.observe(&item);
+            let key = self.owner_key(desc, &item)?;
+            let base = plan
+                .get(key)?
+                .ok_or_else(|| RowError::Corrupt(format!("dangling entry in {}", self.name)))?;
+            let values = keys::decode_row(desc, &base.record.value)?;
+            if !self
+                .entry(&base.key, Some(&values))?
+                .is_some_and(|(k, v)| k == item.key && v == item.record.value)
+            {
+                return Err(RowError::Corrupt(format!("misowned entry in {}", self.name)));
+            }
+            rows.push((base, values));
         }
-        rows.push((base, values));
+        // Preserve the deterministic primary-key order of unordered scans,
+        // including for DML that will modify the chosen index.
+        rows.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key));
+        Ok(rows)
     }
-    // Preserve the deterministic primary-key order of unordered scans,
-    // including for DML that will modify the chosen index.
-    rows.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key));
-    Ok(rows)
 }
