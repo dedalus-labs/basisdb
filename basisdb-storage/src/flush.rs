@@ -213,6 +213,12 @@ impl Engine {
         })
     }
 
+    /// Select the next size-tiered merge without blocking the writer on its I/O.
+    pub fn prepare_tiered_compaction(&self) -> Result<Option<Compaction>, Error> {
+        let sizes: Vec<u64> = self.manifest.runs.iter().map(|file| file.bytes).collect();
+        compact::pick_tiered(&sizes).map(|window| self.prepare_compaction(window)).transpose()
+    }
+
     /// Compact through the oldest run that may contain partially expired data.
     pub async fn prepare_retention_compaction(&self) -> Result<Option<Compaction>, Error> {
         self.check_writer()?;
@@ -269,18 +275,19 @@ impl Engine {
     /// Merge the adjacent runs at `window` into one, install the output and
     /// sweep what it retired.
     pub async fn compact_runs(&mut self, window: Range<usize>) -> Result<(), Error> {
-        let compaction = self.prepare_compaction(window)?;
-        let compacted = compaction.run().await?;
-        self.install(compacted).await?;
-        self.sweep().await
+        self.merge(self.prepare_compaction(window)?).await
     }
 
     /// Run the size-tiered policy once. True when it merged a window.
     pub async fn compact_tiered(&mut self) -> Result<bool, Error> {
-        let sizes: Vec<u64> = self.shared.view().runs.iter().map(|run| run.file.bytes).collect();
-        let Some(window) = compact::pick_tiered(&sizes) else { return Ok(false) };
-        self.compact_runs(window).await?;
+        let Some(job) = self.prepare_tiered_compaction()? else { return Ok(false) };
+        self.merge(job).await?;
         Ok(true)
+    }
+
+    async fn merge(&mut self, job: Compaction) -> Result<(), Error> {
+        self.install(job.run().await?).await?;
+        self.sweep().await
     }
 
     /// Remove runs fully covered by durable range tombstones at the watermark.

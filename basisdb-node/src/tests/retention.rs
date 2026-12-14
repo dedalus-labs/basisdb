@@ -95,12 +95,11 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     let (_, runtime, _) = Ranges::open_first(&config).await?;
     let driver = tokio::spawn(runtime.clone().run());
     wait_for_runtime_leader(&runtime).await?;
-    if mixed {
-        wait_for_checkpoint(&runtime, put_keys(&runtime, &keys).await?).await?;
-    } else {
-        for key in &keys {
-            wait_for_checkpoint(&runtime, put(&runtime, key).await?).await?;
-        }
+    // Keep the two age cohorts in distinct runs until expiry. Daily flushes
+    // would allow tiered compaction to mix their keys before the test starts.
+    let batches: &[&[Vec<u8>]] = if mixed { &[&keys] } else { &[&keys[..23], &keys[23..]] };
+    for batch in batches {
+        wait_for_checkpoint(&runtime, put_keys(&runtime, batch).await?).await?;
     }
     let replica =
         runs.join("ranges/1/replicas").join(runtime.member().node().0.to_string()).join("runs");
@@ -108,6 +107,7 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     let original: Vec<_> = fs_err::read_dir(&replica)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<_>>()?;
+    assert_eq!(original.len(), batches.len());
     runtime.stop();
     driver.await??;
     drop(runtime);
@@ -148,8 +148,8 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     assert!(after * 4 < before, "private bytes: {before} -> {after}");
     assert_eq!(
         original.iter().filter(|path| path.exists()).count(),
-        if mixed { 0 } else { 7 },
-        "daily runs inside the window must survive without being rewritten",
+        usize::from(!mixed),
+        "a run entirely inside the window must survive without being rewritten",
     );
     let shared = runs.join("ranges/1/shared/runs");
     tokio::time::timeout(WAIT_LIMIT, async {
