@@ -159,7 +159,10 @@ A CTE is inlined only when it is not marked `MATERIALIZED`, has no side
 effects, calls no volatile function, and is referenced once or marked `NOT
 MATERIALIZED`. Otherwise it runs once.
 
-The planner applies rules, not costs, in this order:
+The [plan contract](23-plan-semantics.md) separates the meaning of a bound
+query from its physical implementations. The following priority order
+describes the initial access path. A cost model may rank legal alternatives
+only after the query has a complete plan.
 
 1. A filter on a primary key prefix becomes a range scan.
 2. A filter on a unique index, then on any other index, reads the index and
@@ -170,10 +173,10 @@ The planner applies rules, not costs, in this order:
 Running filters and decomposable aggregates at each range waits until a
 benchmark shows the need for a shared scan expression below the dialect. The
 plan runs interpreted, one operator at a time, and streams its rows. A faster
-executor replaces an operator only when it returns the same rows.
+executor must preserve rows, errors, ordering, dependencies and effects.
 
 A `documents` dataset binds as a table with its key fields, each as `JSONB`,
-and one `JSONB` column, `data`. Planner rules 1 and 2 do not apply to it:
+and one `JSONB` column, `data`. Access paths 1 and 2 do not apply to it:
 predicates on its key fields and `data` run in SQL's logical level, where a
 field that changes type between documents compares by SQL's rules, never by
 key tag order or core compare rule 4.

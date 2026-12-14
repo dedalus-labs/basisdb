@@ -29,6 +29,9 @@ Writes always lower to transactions. Reads lower to key and range scans at
 one snapshot, or to a projection that is fresh at that snapshot, and the
 dialect evaluates its filters and aggregates over what they return.
 
+[Plan semantics](23-plan-semantics.md) defines when lowering preserves a
+request and which physical properties the caller may require.
+
 ## The Core Model
 
 ### Values
