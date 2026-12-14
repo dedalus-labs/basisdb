@@ -49,21 +49,19 @@ impl Engine {
         digest: [u8; 32],
     ) -> Result<(), Error> {
         self.check_writer()?;
-        let path = shared_root.clone().join(SNAPSHOTS).join(hex(&digest));
+        let path = join_path(shared_root, &RunCheckpoint::manifest_path(&digest));
         let store = &*self.shared.store;
         let got = store.get(&path).await.map_err(|error| Error::store(&path, error))?;
         let bytes = got.bytes().await.map_err(|error| Error::store(&path, error))?;
-        if Sha256::digest(&bytes).as_slice() != digest {
-            return Err(Error::corrupt(&path, Corruption::FileDigest));
-        }
-        let mut next = Manifest::decode(&bytes).map_err(|reason| Error::corrupt(&path, reason))?;
+        let mut next = RunCheckpoint::decode(&bytes, &digest)
+            .map_err(|reason| Error::corrupt(&path, reason))?;
         if next.applied < self.reader().applied() || next.watermark < self.reader().watermark() {
             return Err(Error::StaleCheckpoint);
         }
         next.sequence = self.manifest.sequence + 1;
         let mut runs = Vec::with_capacity(next.runs.len());
         for (position, file) in next.runs.iter_mut().enumerate() {
-            let source = join_path(shared_root, &shared_run(&file.sha256));
+            let source = join_path(shared_root, &RunCheckpoint::run_path(&file.sha256));
             file.location =
                 format!("{RUNS}/snapshot-{:020}-{position}-{}", next.sequence, hex(&file.sha256));
             let target = join_path(&self.shared.root, &file.location);
@@ -88,6 +86,23 @@ impl Engine {
 }
 
 impl RunCheckpoint {
+    /// Resolve shared objects from their digests, never from a remote path.
+    pub fn manifest_path(digest: &[u8; 32]) -> String {
+        format!("{SNAPSHOTS}/{}", hex(digest))
+    }
+
+    pub fn run_path(digest: &[u8; 32]) -> String {
+        format!("{RUNS}/{}", hex(digest))
+    }
+
+    /// Verify the snapshot reference before decoding its manifest.
+    pub fn decode(bytes: &[u8], digest: &[u8; 32]) -> Result<Manifest, Corruption> {
+        if Sha256::digest(bytes).as_slice() != digest {
+            return Err(Corruption::FileDigest);
+        }
+        Manifest::decode(bytes)
+    }
+
     /// Collect shared objects unreachable from protected snapshots. The caller
     /// must exclude concurrent publication, restore, and changes to protection.
     pub async fn collect_shared(
@@ -98,17 +113,17 @@ impl RunCheckpoint {
         let store = &*self.shared.store;
         let mut live = HashSet::new();
         for digest in protected {
-            let path = shared_root.clone().join(SNAPSHOTS).join(hex(digest));
+            let path = join_path(shared_root, &Self::manifest_path(digest));
             let got = store.get(&path).await.map_err(|error| Error::store(&path, error))?;
             let bytes = got.bytes().await.map_err(|error| Error::store(&path, error))?;
-            if Sha256::digest(&bytes).as_slice() != digest {
-                return Err(Error::corrupt(&path, Corruption::FileDigest));
-            }
             let manifest =
-                Manifest::decode(&bytes).map_err(|reason| Error::corrupt(&path, reason))?;
+                Self::decode(&bytes, digest).map_err(|reason| Error::corrupt(&path, reason))?;
             live.insert(path);
             live.extend(
-                manifest.runs.iter().map(|file| join_path(shared_root, &shared_run(&file.sha256))),
+                manifest
+                    .runs
+                    .iter()
+                    .map(|file| join_path(shared_root, &RunCheckpoint::run_path(&file.sha256))),
             );
         }
         for directory in [SNAPSHOTS, RUNS] {
@@ -133,13 +148,13 @@ impl RunCheckpoint {
         let store = &*self.shared.store;
         let mut manifest = self.manifest.clone();
         for (file, run) in manifest.runs.iter_mut().zip(&self.runs) {
-            file.location = shared_run(&file.sha256);
+            file.location = RunCheckpoint::run_path(&file.sha256);
             let target = join_path(shared_root, &file.location);
             copy_once(store, run.location(), &target).await?;
         }
         let bytes = manifest.encode();
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let path = shared_root.clone().join(SNAPSHOTS).join(hex(&digest));
+        let path = join_path(shared_root, &RunCheckpoint::manifest_path(&digest));
         let options = PutOptions { mode: PutMode::Create, ..PutOptions::default() };
         match store.put_opts(&path, bytes.into(), options).await {
             Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(digest),
@@ -154,10 +169,6 @@ async fn copy_once(store: &dyn ObjectStore, source: &Path, target: &Path) -> Res
         Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
         Err(error) => Err(Error::store(target, error)),
     }
-}
-
-fn shared_run(digest: &[u8; 32]) -> String {
-    format!("{RUNS}/{}", hex(digest))
 }
 
 fn hex(digest: &[u8; 32]) -> String {
