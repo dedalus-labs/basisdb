@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use basisdb_core::SharedString;
 use basisdb_storage::StorageOptions;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
@@ -36,8 +36,9 @@ pub(super) struct Cluster {
     pub(super) runtimes: Vec<Arc<RaftRuntime>>,
     pub(super) apis: Vec<Arc<KvApi>>,
     tasks: Vec<Vec<AbortHandle>>,
-    /// The Raft and client listeners of nodes not launched yet.
-    held: Vec<Option<(TcpListener, TcpListener)>>,
+    /// Reserve peer addresses without listening. A listening socket can
+    /// queue pre-checkpoint `AppendEntries` until a late node launches.
+    held: Vec<Option<(TcpSocket, TcpListener)>>,
 }
 
 #[derive(Default)]
@@ -123,7 +124,8 @@ impl Cluster {
     ) -> Result<Self> {
         let mut listeners = Vec::new();
         for _ in 0..3 {
-            let raft = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let raft = TcpSocket::new_v4()?;
+            raft.bind((Ipv4Addr::LOCALHOST, 0).into())?;
             let client = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             listeners.push((raft, client));
         }
@@ -192,6 +194,7 @@ impl Cluster {
     pub(super) fn launch(&mut self, node: usize) -> Result<()> {
         let (raft, client) = self.held[node].take().context("the node was launched already")?;
         let ranges = self.apis[node].ranges.clone();
+        let raft = raft.listen(1024)?;
         let tls = self.configs[node].tls.as_ref();
         let raft = crate::tls::Secure::new(raft, tls.map(|tls| tls.peer_server.clone()));
         let client = crate::tls::Secure::new(client, tls.map(|tls| tls.client_server.clone()));

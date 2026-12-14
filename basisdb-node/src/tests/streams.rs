@@ -115,6 +115,14 @@ async fn invariant_run_checkpoint_carries_history_to_a_late_node() -> Result<()>
         .call(|node| cluster.apis[node].range_at(range(b"s/", b"s0", old)))
         .await??;
     assert_eq!(expected.kvs.len(), 6);
+    // Either voter can lead. Wait for both to compact the initial log so
+    // the late replica must install a checkpoint. Otherwise replay can
+    // finish before the first checkpoint and no install will ever follow.
+    let voters = [&*cluster.runtimes[0], &*cluster.runtimes[1]];
+    until(&voters, || async {
+        Ok(voters.iter().all(|runtime| runtime.status().borrow().snapshot_index > 0))
+    })
+    .await?;
     cluster.launch(2)?;
     let last = appended[appended.len() - 1];
     until(&[&cluster.runtimes[2]], || async {
