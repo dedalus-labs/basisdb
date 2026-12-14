@@ -191,7 +191,7 @@ Dedalus Machines.
 
 ## Storage on each replica
 
-By default each node keeps its Raft log, sorted files and checkpoints under
+By default each node keeps its Raft log, data files and checkpoints under
 its own `data_dir`. Give each replica its own persistent volume. A follower
 that falls behind the retained log receives the files from a peer. No shared
 mount is required.
@@ -217,15 +217,16 @@ compaction output and a staged copy of an incoming snapshot.
 - `backend = "memory"` keeps versions resident while the node still persists
   its Raft log and full snapshot images. For disposable SQL tables, use the
   standalone `bdb-sql serve` benchmark. Its writable tables disappear on exit.
-- Setting `run_store_dir` with the disk backend selects a dedicated filesystem
+- Setting `shared_dir` with the disk backend selects a dedicated filesystem
   mounted by all replicas. Each replica still needs a private `data_dir`.
   Snapshot transfers then carry a reference to files on the shared mount.
 
-Use the same backend on every replica. A file named `backend` in the data
-directory records the choice before the first write. Changing the setting
-cannot migrate a database. For existing nodes that predate this file, set
-`backend = "memory"` for the former default or preserve the original shared
-`run_store_dir`. Use a fresh cluster for local sorted runs.
+Use the same backend and volume layout on every replica. The `backend` file
+in each data directory records the layout before the first write. Changing
+the setting cannot migrate a database. For nodes that predate this file,
+set `backend = "memory"` for the former default or keep the original shared
+directory. The previous name `run_store_dir` remains valid for `shared_dir`.
+Use a fresh cluster for local volumes.
 
 The default per-range write limit is 4 GiB. Set `max_store_bytes` consistently
 across replicas. This is a storage admission limit. SQL can still materialize

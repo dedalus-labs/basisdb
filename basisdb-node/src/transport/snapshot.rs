@@ -305,7 +305,7 @@ mod tests {
     fn local_transfer_admits_a_full_range_plus_metadata() {
         let mut config = crate::tests::test_config(Path::new("."));
         config.store.max_bytes = 64 << 30;
-        config.backend = crate::Backend::Disk;
+        config.backend = crate::Backend::Disk(crate::Volume::Local);
         let expected = config.store.max_bytes + snapshot::Bundle::MAX_METADATA;
         assert_eq!(transfer_limit(&config), expected + MAX_ENVELOPE_BYTES as u64);
         config.backend = crate::Backend::Memory;

@@ -81,7 +81,7 @@ expiry after faults stop. Other workload properties remain enabled.
 Retention keys encode a Unix timestamp in milliseconds as eight big-endian
 bytes immediately after the configured prefix, followed by an optional
 suffix. Configure the same policies and disk layout on every replica.
-This harness uses a shared `storage.run_store_dir`. Local disk also supports
+This harness uses a shared `storage.shared_dir`. Local disk also supports
 retention. Changes to policies take effect when nodes restart. Logical
 expiry is replicated once per period; physical reclamation waits for the
 history watermark and for snapshots and transfers to release old runs.

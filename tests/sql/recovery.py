@@ -49,7 +49,7 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
             r"(?m)^snapshot_entries = \d+$", "snapshot_entries = 3", node.read_text()
         )
         if mode == "shared":
-            config = config.replace("[storage]", '[storage]\nrun_store_dir = "runs"')
+            config = config.replace("[storage]", '[storage]\nshared_dir = "runs"')
         if mode == "memory":
             config = config.replace('backend = "disk"', 'backend = "memory"')
         if tomllib.loads(config)["storage"]["snapshot_entries"] != 3:

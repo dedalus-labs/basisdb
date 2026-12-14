@@ -6,11 +6,11 @@ raft_port = 19091
 
 [storage]
 data_dir = "./basisdb-data"
-# The default "disk" stores sorted runs on this node's own volume.
+# The default "disk" stores data on this node's own volume.
 # For resident versions with durable Raft recovery, choose "memory".
 # backend = "disk"
 # Optional for disk only, when all replicas mount one dedicated directory.
-# run_store_dir = "./basisdb-runs"
+# shared_dir = "./basisdb-shared"
 
 # Optional retention for raw keys beginning with a prefix followed immediately
 # by an eight-byte big-endian Unix millisecond timestamp.

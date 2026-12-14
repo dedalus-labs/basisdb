@@ -84,7 +84,7 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let runs = temp.path().join("runs");
     let mut config = test_config(&temp.path().join("node"));
-    config.backend = crate::Backend::Shared(runs.clone());
+    config.backend = crate::Backend::Disk(crate::Volume::Shared(runs.clone()));
     config.snapshot_entries = 1;
     let now = u64::try_from(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),

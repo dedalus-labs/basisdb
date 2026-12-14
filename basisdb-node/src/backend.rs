@@ -17,23 +17,37 @@ use crate::range::RangeId;
 use crate::snapshot::SnapshotError;
 use crate::store::sync_dir;
 
-/// How the replica materializes its committed key history.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Where the replica keeps its versioned data. Raft always has its own journal.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Backend {
-    /// Sorted runs on this node's own volume. Snapshots carry the files.
-    #[default]
-    Disk,
-    /// Sorted runs on a dedicated, cluster-wide mount. Snapshots carry a digest.
-    Shared(PathBuf),
-    /// Resident versions with the same durable Raft log and full snapshot images.
+    /// Persist data on the selected volume.
+    Disk(Volume),
+    /// Keep data resident and recover from Raft snapshots and the journal.
     Memory,
 }
 
+/// Which replicas can read files on the volume.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Volume {
+    /// Each replica has its own volume under its data directory.
+    Local,
+    /// All replicas mount the same dedicated directory.
+    Shared(PathBuf),
+}
+
+impl Default for Backend {
+    fn default() -> Self {
+        Self::Disk(Volume::Local)
+    }
+}
+
 impl Backend {
-    fn name(&self) -> &'static str {
+    // These are persisted layout identifiers. Changing the public type
+    // must not invalidate a volume already initialized with one of them.
+    fn marker(&self) -> &'static str {
         match self {
-            Self::Disk => "disk",
-            Self::Shared(_) => "shared",
+            Self::Disk(Volume::Local) => "disk",
+            Self::Disk(Volume::Shared(_)) => "shared",
             Self::Memory => "memory",
         }
     }
@@ -41,13 +55,13 @@ impl Backend {
     /// Both disk layouts store a manifest reference in the Raft image.
     pub(crate) fn check_image(&self, state: &KvState) -> Result<(), SnapshotError> {
         match (self, state.snapshot_runs) {
-            (Self::Disk | Self::Shared(_), Some(_)) | (Self::Memory, None) => Ok(()),
+            (Self::Disk(_), Some(_)) | (Self::Memory, None) => Ok(()),
             _ => Err(SnapshotError::StoreMismatch),
         }
     }
 
     pub(crate) fn is_local(&self) -> bool {
-        matches!(self, Self::Disk)
+        matches!(self, Self::Disk(Volume::Local))
     }
 }
 
@@ -60,7 +74,7 @@ impl NodeConfig {
     ) -> Result<(), BackendError> {
         let home = Path::new(self.storage.data_dir.as_str());
         let path = home.join("backend");
-        let requested = self.backend.name();
+        let requested = self.backend.marker();
         match fs_err::read_to_string(&path) {
             Ok(recorded) if recorded == requested => return Ok(()),
             Ok(recorded) => return Err(BackendError::Mismatch { path, recorded, requested }),
@@ -95,8 +109,12 @@ impl NodeConfig {
     /// mount instead serves all ranges and must preserve its existing layout.
     pub(crate) fn run_directory(&self, range: RangeId) -> Option<PathBuf> {
         match &self.backend {
-            Backend::Disk => Some(Path::new(self.storage.data_dir.as_str()).join("runs")),
-            Backend::Shared(root) => Some(root.join("ranges").join(range.to_string())),
+            Backend::Disk(Volume::Local) => {
+                Some(Path::new(self.storage.data_dir.as_str()).join("runs"))
+            }
+            Backend::Disk(Volume::Shared(root)) => {
+                Some(root.join("ranges").join(range.to_string()))
+            }
             Backend::Memory => None,
         }
     }
@@ -107,7 +125,7 @@ pub(crate) enum BackendError {
     #[error("storage backend mismatch at {path}: recorded {recorded:?}, requested {requested}")]
     Mismatch { path: PathBuf, recorded: String, requested: &'static str },
     #[error(
-        "missing {0} for existing data. For a legacy node select backend = \"memory\" or restore its original run_store_dir. For a disk node restore its marker from backup"
+        "missing {0} for existing data. For a legacy node select backend = \"memory\" or restore its original shared directory. For a disk node restore its marker from backup"
     )]
     Unmarked(PathBuf),
     #[error("cannot bind storage backend: {0}")]

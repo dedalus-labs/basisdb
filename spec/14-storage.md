@@ -6,7 +6,10 @@ object-storage design below is the target architecture.
 
 ## Storage on the current node
 
-`Backend::Disk` is the default. Each node owns a volume. Each range writes
+The public storage choice is `Backend::Disk(Volume)` or `Backend::Memory`.
+The disk engine owns the file format and compaction policy.
+
+`Volume::Local` is the default. Each node owns a volume. Each range writes
 sorted runs under `data_dir/ranges/<id>/runs`. Its Raft images reference
 immutable manifests on that same volume. A size-tiered merge runs in the
 background at checkpoints. Expiration takes priority when advancing the
@@ -20,11 +23,13 @@ the manifest last. Only locally derived digest paths are used. Raft still
 decides whether to install the snapshot. The sender and receiver pin the
 objects against collection during transfer and installation.
 
-`Backend::Shared(path)` retains the shared filesystem layout for clusters
-configured with `run_store_dir`. Only the reference travels over Raft.
-`Backend::Memory` retains all versions in RAM and writes full snapshot
-images. All three modes recover from a checkpoint and the remaining Raft
-log. Durability and machine rollback protection are independent of the mode.
+`Volume::Shared(path)` uses the same disk engine with a directory mounted
+by all replicas. Only the reference travels over Raft. The on-disk layout
+markers remain `disk` for local volumes and `shared` for shared volumes.
+
+`Backend::Memory` keeps versions in RAM and writes full snapshot images.
+Both backends recover from a checkpoint and the remaining Raft log.
+Durability and machine rollback protection are independent of the backend.
 
 ## SQL on the current node
 
