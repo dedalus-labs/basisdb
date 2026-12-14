@@ -205,7 +205,16 @@ async fn invariant_full_table_update_conflicts_with_insert() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preserve_sql_grants_on_sorted_runs() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let cluster = Cluster::start_runs(dir.path(), &[]).await?;
+    verify_disk_failover(Cluster::start_runs(dir.path(), &[]).await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_indexes_survive_failover_on_separate_disks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    verify_disk_failover(Cluster::start_local(dir.path(), &[]).await?).await
+}
+
+async fn verify_disk_failover(cluster: Cluster) -> Result<()> {
     run(&cluster, &ALL, "CREATE TABLE grants (id BIGINT PRIMARY KEY, actor TEXT)").await?;
     run(&cluster, &ALL, "CREATE UNIQUE INDEX actors ON grants (actor DESC)").await?;
     for id in 1..=12 {
