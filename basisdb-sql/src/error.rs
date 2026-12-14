@@ -10,6 +10,12 @@ use crate::logical::LType;
 pub enum SqlError {
     #[error("The statement is not valid SQL: {0}")]
     Syntax(String),
+    /// A value has no valid textual representation for the target type.
+    #[error("Invalid input syntax for type {0}.")]
+    InvalidText(LType),
+    /// The supplied integer exceeds the target width.
+    #[error("Value exceeds the range of type {0}.")]
+    IntegerRange(LType),
     /// Valid SQL that BasisDB refuses rather than approximates.
     #[error("BasisDB does not support {construct}.")]
     Unsupported { construct: String },
@@ -42,6 +48,8 @@ impl SqlError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             Self::Syntax(_) => "42601",
+            Self::InvalidText(_) => "22P02",
+            Self::IntegerRange(_) => "22003",
             Self::Unsupported { .. } => "0A000",
             Self::UnknownTable(_) => "42P01",
             Self::UnknownColumn(_) => "42703",

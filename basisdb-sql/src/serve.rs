@@ -4,9 +4,11 @@
 //===----------------------------------------------------------------------===//
 
 //! Serves SQL over the Postgres wire protocol's simple-query flow: each
-//! statement runs through [`session::execute`](crate::session::execute), and
+//! connection owns its open transaction until commit, rollback or disconnect, and
 //! its rows go back in text encoding. A JSON column, such as `data` or
 //! `data -> 'commit'`, goes back as its JSON text.
+
+mod transaction;
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -27,9 +29,10 @@ use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse
 use pgwire::api::store::PortalStore;
 use pgwire::api::{ClientInfo, ClientPortalStore, NoopHandler, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::response::TransactionStatus;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
-use sqlparser::ast::Statement;
 use tokio::net::TcpListener;
+use transaction::Transaction;
 
 use crate::Error;
 use crate::kv::{Kv, KvError};
@@ -61,6 +64,12 @@ pub enum CatalogError {
 /// A statement that fails after it lowers.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    /// The connection requires a rollback after an earlier error.
+    #[error("The transaction is aborted. Roll it back before continuing.")]
+    Aborted,
+    /// A second transaction cannot share this connection.
+    #[error("A transaction is already in progress.")]
+    Nested,
     #[error(transparent)]
     Sql(#[from] Error),
     #[error(transparent)]
@@ -80,6 +89,8 @@ pub enum ServeError {
 impl ServeError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            Self::Aborted => "25P02",
+            Self::Nested => "25001",
             Self::Sql(e) => e.sqlstate(),
             Self::Catalog(CatalogError::Unavailable(_)) => "57P03",
             Self::Execute(ExecError::TooManyRows { .. }) => "54000",
@@ -120,65 +131,99 @@ impl<D: Catalog + Kv> Handler<D> {
     pub fn new(db: Arc<D>, login: Login) -> Self {
         Self { db, login }
     }
+}
 
-    async fn run(&self, statement: &Statement) -> Result<Response, ServeError> {
-        match session::execute(&*self.db, statement).await? {
-            Output::Rows { columns, rows } => {
-                let fields = Arc::new(fields(&columns));
-                let rows = encode(&fields, &rows)?;
-                Ok(Response::Query(QueryResponse::new(
-                    fields,
-                    stream::iter(rows.into_iter().map(Ok)),
-                )))
-            }
-            Output::Affected { tag, rows } => {
-                let rows = usize::try_from(rows).unwrap_or(usize::MAX);
-                let tag = match tag {
-                    // Postgres reports INSERT with the oid of a single row, always 0.
-                    session::Tag::Insert => Tag::new("INSERT").with_oid(0),
-                    session::Tag::Update => Tag::new("UPDATE"),
-                    session::Tag::Delete => Tag::new("DELETE"),
-                    session::Tag::CreateTable | session::Tag::DropTable => {
-                        return Err(ServeError::Rows(RowError::Unsupported(
-                            "a row count for DDL".into(),
-                        )));
-                    }
-                };
-                Ok(Response::Execution(tag.with_rows(rows)))
-            }
-            Output::Done { tag } => Ok(Response::Execution(Tag::new(match tag {
-                session::Tag::CreateTable => "CREATE TABLE",
-                session::Tag::DropTable => "DROP TABLE",
-                session::Tag::Insert => "INSERT",
-                session::Tag::Update => "UPDATE",
-                session::Tag::Delete => "DELETE",
-            }))),
+fn response(output: Output) -> Result<Response, ServeError> {
+    match output {
+        Output::Rows { columns, rows } => {
+            let fields = Arc::new(fields(&columns));
+            let rows = encode(&fields, &rows)?;
+            Ok(Response::Query(QueryResponse::new(fields, stream::iter(rows.into_iter().map(Ok)))))
         }
+        Output::Affected { tag, rows } => {
+            let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+            let tag = match tag {
+                // Postgres reports INSERT with the oid of a single row, always 0.
+                session::Tag::Insert => Tag::new("INSERT").with_oid(0),
+                session::Tag::Update => Tag::new("UPDATE"),
+                session::Tag::Delete => Tag::new("DELETE"),
+                session::Tag::CreateTable
+                | session::Tag::DropTable
+                | session::Tag::AlterTable
+                | session::Tag::CreateIndex
+                | session::Tag::DropIndex => {
+                    return Err(ServeError::Rows(RowError::Unsupported(
+                        "a row count for DDL".into(),
+                    )));
+                }
+            };
+            Ok(Response::Execution(tag.with_rows(rows)))
+        }
+        Output::Done { tag } => Ok(Response::Execution(Tag::new(match tag {
+            session::Tag::CreateTable => "CREATE TABLE",
+            session::Tag::DropTable => "DROP TABLE",
+            session::Tag::AlterTable => "ALTER TABLE",
+            session::Tag::CreateIndex => "CREATE INDEX",
+            session::Tag::DropIndex => "DROP INDEX",
+            session::Tag::Insert => "INSERT",
+            session::Tag::Update => "UPDATE",
+            session::Tag::Delete => "DELETE",
+        }))),
     }
 }
 
 #[async_trait]
 impl<D: Catalog + Kv> SimpleQueryHandler for Handler<D> {
-    async fn do_query<CI>(&self, _client: &mut CI, query: &str) -> PgWireResult<Vec<Response>>
+    async fn do_query<CI>(&self, client: &mut CI, query: &str) -> PgWireResult<Vec<Response>>
     where
         CI: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         CI::PortalStore: PortalStore,
         CI::Error: Debug,
         PgWireError: From<<CI as Sink<PgWireBackendMessage>>::Error>,
     {
-        let statements = match crate::parse(query) {
-            Ok(statements) => statements,
-            Err(e) => return Ok(vec![error(&ServeError::Sql(e.into()))]),
+        // Remove the previous state before any await. On an error or
+        // cancellation, dropping the pending query releases the pinned
+        // snapshot and the socket cannot recover a partially updated batch.
+        let mut transaction = match client.transaction_status() {
+            TransactionStatus::Idle => Transaction::Idle,
+            TransactionStatus::Error => {
+                client.session_extensions().insert(Transaction::Aborted);
+                Transaction::Aborted
+            }
+            TransactionStatus::Transaction => client
+                .session_extensions()
+                .insert(Transaction::Aborted)
+                .and_then(Arc::into_inner)
+                .ok_or(PgWireError::NotReadyForQuery)?,
         };
+        let statements =
+            match crate::index::parse_wire(query, !matches!(transaction, Transaction::Idle)) {
+                Ok(statements) => statements,
+                Err(e) => return Ok(vec![error(&ServeError::Sql(e.into()))]),
+            };
         let mut responses = Vec::with_capacity(statements.len());
-        for statement in &statements {
-            match self.run(statement).await {
-                Ok(response) => responses.push(response),
+        for statement in statements {
+            let committing = matches!(statement, sqlparser::ast::Statement::Commit { .. });
+            match transaction.run(&*self.db, statement).await {
+                Ok(output) => responses.push(output),
                 Err(e) => {
+                    // A failed commit ends the transaction. Returning an error
+                    // response in a live block would leave pgwire in failed state.
+                    if committing && matches!(transaction, Transaction::Idle) {
+                        client.set_transaction_status(TransactionStatus::Idle);
+                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                            "ERROR".into(),
+                            e.sqlstate().into(),
+                            e.to_string(),
+                        ))));
+                    }
                     responses.push(error(&e));
-                    break;
+                    return Ok(responses);
                 }
             }
+        }
+        if matches!(transaction, Transaction::Open { .. }) {
+            client.session_extensions().insert(transaction);
         }
         Ok(responses)
     }
@@ -288,7 +333,12 @@ fn fields(columns: &[(String, LType)]) -> Vec<FieldInfo> {
             let ty = match ty {
                 LType::Json => Type::JSON,
                 LType::Text | LType::Unknown => Type::TEXT,
-                LType::Int | LType::Timestamptz => Type::INT8,
+                LType::Int => Type::INT8,
+                LType::Int2 => Type::INT2,
+                LType::Int4 => Type::INT4,
+                LType::Timestamptz => Type::TIMESTAMPTZ,
+                LType::Timestamp => Type::TIMESTAMP,
+                LType::Bytea => Type::BYTEA,
                 LType::Numeric => Type::NUMERIC,
                 LType::Bool => Type::BOOL,
                 LType::Interval => Type::INTERVAL,
@@ -313,6 +363,21 @@ fn encode(
                     encoder.encode_field(&b.to_string())?;
                 }
                 Value::Bool(b) => encoder.encode_field(b)?,
+                Value::Bytes(bytes) => {
+                    encoder.encode_field(&format!("\\x{}", hex::encode(bytes)))?;
+                }
+                Value::Int(n)
+                    if matches!(*field.datatype(), Type::TIMESTAMP | Type::TIMESTAMPTZ) =>
+                {
+                    let dt = chrono::DateTime::from_timestamp_micros(*n)
+                        .ok_or_else(|| RowError::Overflow("timestamp".into()))?;
+                    let fmt = if *field.datatype() == Type::TIMESTAMPTZ {
+                        "%Y-%m-%d %H:%M:%S%.6f+00"
+                    } else {
+                        "%Y-%m-%d %H:%M:%S%.6f"
+                    };
+                    encoder.encode_field(&dt.format(fmt).to_string())?;
+                }
                 Value::Int(n) => encoder.encode_field(n)?,
                 Value::Float(x) => encoder.encode_field(&x.get())?,
                 Value::Str(s) => encoder.encode_field(s)?,

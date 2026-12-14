@@ -7,9 +7,9 @@
 //!
 //! A query over an ingested document table runs on the columnar plan. Every
 //! other statement reads one snapshot of the KV store: a query runs on the
-//! row engine, and a write commits one transaction.
+//! row engine. Explicit transactions stage each write for the eventual commit.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 use basisdb_columnar::exec::execute as execute_plan;
@@ -22,7 +22,7 @@ use crate::kv::Kv;
 use crate::logical::{Command, LType, Logical};
 use crate::rows::{self, RowError};
 use crate::serve::{Catalog, CatalogError, ServeError};
-use crate::write::{self, Plan};
+use crate::write::{self, Batch, Plan};
 use crate::{Error, bind, lower};
 
 /// What a statement returns.
@@ -41,6 +41,12 @@ pub enum Tag {
     Delete,
     CreateTable,
     DropTable,
+    /// A schema change to an existing table.
+    AlterTable,
+    /// A new index published with its entries.
+    CreateIndex,
+    /// An index removed together with its entries.
+    DropIndex,
 }
 
 /// Runs `statement`, reading only what it needs. Document tables and row
@@ -52,62 +58,107 @@ pub enum Tag {
 /// table. CREATE TABLE refuses a document table's name, but ingest does not
 /// yet refuse a row table's name.
 pub async fn execute<D: Catalog + Kv>(db: &D, statement: &Statement) -> Result<Output, ServeError> {
-    let (documents, pin) = tokio::join!(db.tables(), db.snapshot());
+    execute_in(db, statement, None).await
+}
 
-    // A query over a document table needs only the table list.
+/// Interactive statements share one snapshot and read their own writes.
+pub(crate) async fn execute_in<D: Catalog + Kv>(
+    db: &D,
+    statement: &Statement,
+    batch: Option<(&mut Batch, &SharedPin)>,
+) -> Result<Output, ServeError> {
+    if let Some((batch, snapshot)) = batch {
+        let documents = db.tables().await;
+        let mut plan = Plan::new(snapshot, batch, true);
+        return bind::START
+            .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents))
+            .await;
+    }
+    let (documents, pin) = tokio::join!(db.tables(), db.snapshot());
     if let Ok(names) = &documents {
         let document = |name: &str| names.contains(name).then_some(TableSchema::Documents);
         if let Ok(Command::Query(logical)) = bind(statement, &document) {
             return run_document_query(db, &logical).await;
         }
     }
-
-    // Everything else reads the row tables at one snapshot.
     let pin = pin?;
-    let command = bind_at(statement, &pin, &documents)?;
-    let mut plan = Plan::new(&pin);
-    let output = match command {
-        Command::Query(logical) => return run_row_query(&mut plan, &logical),
-        Command::CreateTable(desc) => {
-            // A new row table must not take a document table's name.
-            let documents = documents?;
-            write::create(&mut plan, &desc, &documents)?;
-            Output::Done { tag: Tag::CreateTable }
-        }
-        Command::DropTable { name } => {
-            write::drop(&mut plan, &name)?;
-            Output::Done { tag: Tag::DropTable }
-        }
-        Command::Insert { table, rows } => {
-            Output::Affected { tag: Tag::Insert, rows: write::insert(&mut plan, &table, &rows)? }
-        }
-        Command::Update { table, sets, filter } => Output::Affected {
-            tag: Tag::Update,
-            rows: write::update(&mut plan, &table, &sets, filter.as_ref())?,
-        },
-        Command::Delete { table, filter } => Output::Affected {
-            tag: Tag::Delete,
-            rows: write::delete(&mut plan, &table, filter.as_ref())?,
-        },
-    };
-    if let Some(txn) = plan.into_txn()
+    let mut batch = Batch::default();
+    let mut plan = Plan::new(&pin, &mut batch, false);
+    let output = bind::START
+        .scope(plan.timestamp(), run_statement(db, &mut plan, statement, &documents))
+        .await?;
+    commit(db, batch).await?;
+    Ok(output)
+}
+
+pub(crate) async fn commit(db: &impl Kv, batch: Batch) -> Result<(), ServeError> {
+    if let Some(txn) = batch.into_txn()
         && !db.commit(txn).await?
     {
         return Err(RowError::Conflict.into());
     }
-    Ok(output)
+    Ok(())
 }
 
-/// Binds `statement` against the row tables `pin` holds, then the document
+async fn run_statement(
+    db: &impl Kv,
+    plan: &mut Plan<'_>,
+    statement: &Statement,
+    documents: &Result<BTreeSet<String>, CatalogError>,
+) -> Result<Output, ServeError> {
+    if let Some(output) = crate::schema::ddl(plan, statement)? {
+        return Ok(output);
+    }
+    if let Some(output) = crate::bind::query::constants(statement)? {
+        return Ok(output);
+    }
+    let statement = crate::subquery::resolve(statement, |inner| {
+        let Command::Query(logical) = bind_at(inner, plan, documents)? else {
+            return Err(RowError::Unsupported("non-query subquery".into()).into());
+        };
+        run_row_query(plan, &logical)
+    })?;
+    let command = bind_at(&statement, plan, documents)?;
+    Ok(match command {
+        Command::Query(logical) => return run_row_query(plan, &logical),
+        Command::CreateTable(desc) => {
+            // A new row table must not take a document table's name.
+            let documents =
+                documents.as_ref().map_err(|e| CatalogError::Unavailable(e.to_string()))?;
+            write::create(plan, &desc, documents)?;
+            Output::Done { tag: Tag::CreateTable }
+        }
+        Command::DropTable { name } => {
+            write::drop(plan, &name)?;
+            Output::Done { tag: Tag::DropTable }
+        }
+        Command::Insert { table, mut rows, returning, on_conflict } => {
+            let desc = plan.require_table(&table)?;
+            crate::schema::reserve(db, plan, &desc, &mut rows).await?;
+            write::insert(plan, &desc, &rows, &returning, on_conflict.as_ref())?
+        }
+        Command::Update { table, sets, filter } => Output::Affected {
+            tag: Tag::Update,
+            rows: write::update(plan, &table, &sets, filter.as_ref())?,
+        },
+        Command::Delete { table, filter } => Output::Affected {
+            tag: Tag::Delete,
+            rows: write::delete(plan, &table, filter.as_ref())?,
+        },
+    })
+}
+
+/// Binds `statement` against the row tables in the plan, then the document
 /// tables. A name that is not a row table needs the document list, so an
 /// unreadable list refuses the statement.
 fn bind_at(
     statement: &Statement,
-    pin: &SharedPin,
+    plan: &mut Plan<'_>,
     documents: &Result<BTreeSet<String>, CatalogError>,
 ) -> Result<Command, ServeError> {
     let failure: Cell<Option<ServeError>> = Cell::new(None);
-    let lookup = |name: &str| match (Plan::new(pin).describe(name), documents) {
+    let plan = RefCell::new(plan);
+    let lookup = |name: &str| match (plan.borrow_mut().describe(name), documents) {
         (Ok(Some(desc)), _) => Some(TableSchema::Rows(desc)),
         (Ok(None), Ok(names)) => names.contains(name).then_some(TableSchema::Documents),
         (Ok(None), Err(e)) => {
@@ -119,7 +170,7 @@ fn bind_at(
             None
         }
     };
-    let command = bind(statement, &lookup);
+    let command = bind::bind_scoped(statement, &lookup);
     if let Some(e) = failure.take() {
         return Err(e);
     }

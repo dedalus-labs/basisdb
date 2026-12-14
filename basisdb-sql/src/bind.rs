@@ -15,16 +15,25 @@ use crate::catalog::TableSchema;
 use crate::error::{SqlError, unsupported};
 use crate::logical::Command;
 
-mod ddl;
+pub(crate) mod ddl;
 mod dml;
 mod expr;
-mod query;
+pub(crate) mod query;
+
+tokio::task_local! {
+    // Every expression in a statement sees the same transaction start.
+    pub(crate) static START: i64;
+}
 
 /// Resolves a table name to its schema, or `None` when no such table exists.
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<TableSchema>;
 
 /// Binds `statement`, resolving the tables it names through `lookup`.
 pub fn bind(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlError> {
+    START.sync_scope(chrono::Utc::now().timestamp_micros(), || bind_scoped(statement, lookup))
+}
+
+pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlError> {
     match statement {
         Statement::Query(query) => query::bind(query, lookup).map(Command::Query),
         Statement::CreateTable(create) => ddl::create(create),
@@ -53,7 +62,7 @@ fn row_table(name: &ObjectName, lookup: Lookup<'_>) -> Result<crate::catalog::Ta
     }
 }
 
-fn object_name(name: &ObjectName) -> Result<String, SqlError> {
+pub(crate) fn object_name(name: &ObjectName) -> Result<String, SqlError> {
     match name.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => Ok(ident_name(id)),
         _ => Err(unsupported(format!("the qualified name {name}"))),
@@ -61,7 +70,7 @@ fn object_name(name: &ObjectName) -> Result<String, SqlError> {
 }
 
 /// Postgres folds unquoted identifiers to lower case.
-fn ident_name(id: &Ident) -> String {
+pub(crate) fn ident_name(id: &Ident) -> String {
     match id.quote_style {
         None => id.value.to_lowercase(),
         Some(_) => id.value.clone(),

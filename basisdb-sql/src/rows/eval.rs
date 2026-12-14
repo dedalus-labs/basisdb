@@ -11,17 +11,39 @@ use std::cmp::Ordering;
 use basisdb_mvcc::Value;
 
 use super::RowError;
-use crate::logical::{ArithOp, CmpOp, LExpr, Literal};
+use crate::logical::{ArithOp, CmpOp, LExpr, LType, Literal};
 
 pub(crate) fn eval(expr: &LExpr, row: &[Value]) -> Result<Value, RowError> {
     match expr {
         LExpr::Column { index, .. } => Ok(row[*index].clone()),
         LExpr::Lit(lit) => Ok(to_value(lit)),
-        LExpr::Arith { op, left, right, .. } => {
-            compute_arith(*op, &eval(left, row)?, &eval(right, row)?)
+        LExpr::Arith { op, left, right, ty } => {
+            let value = compute_arith(*op, &eval(left, row)?, &eval(right, row)?)?;
+            if let Value::Int(n) = value {
+                ty.check_integer(n)?;
+            }
+            Ok(value)
+        }
+        LExpr::Abs(e) => match eval(e, row)? {
+            Value::Int(n) => checked_unary(expr, n.checked_abs()),
+            Value::Null => Ok(Value::Null),
+            _ => Err(RowError::Unsupported("abs over a non-integer".into())),
+        },
+        LExpr::Between { expr, low, high } => {
+            let (x, l, h) = (eval(expr, row)?, eval(low, row)?, eval(high, row)?);
+            if x == Value::Null {
+                return Ok(Value::Null);
+            }
+            if (l != Value::Null && x < l) || (h != Value::Null && x > h) {
+                return Ok(Value::Bool(false));
+            }
+            if l == Value::Null || h == Value::Null {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Bool(true))
         }
         LExpr::Neg(e) => match eval(e, row)? {
-            Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| overflow(expr)),
+            Value::Int(n) => checked_unary(expr, n.checked_neg()),
             _ => Ok(Value::Null),
         },
         LExpr::Cmp { op, left, right } => {
@@ -40,6 +62,11 @@ pub(crate) fn eval(expr: &LExpr, row: &[Value]) -> Result<Value, RowError> {
         LExpr::IsNull { expr, negated } => {
             Ok(Value::Bool((eval(expr, row)? == Value::Null) != *negated))
         }
+        LExpr::Like { expr, pattern } => match eval(expr, row)? {
+            Value::Str(s) => Ok(Value::Bool(like(&s, pattern))),
+            Value::Null => Ok(Value::Null),
+            _ => Err(RowError::Corrupt("LIKE expected text".into())),
+        },
         LExpr::In(e, list) => {
             let value = eval(e, row)?;
             if value == Value::Null {
@@ -63,30 +90,61 @@ pub(crate) fn eval(expr: &LExpr, row: &[Value]) -> Result<Value, RowError> {
             otherwise.as_ref().map_or(Ok(Value::Null), |e| eval(e, row))
         }
         LExpr::CastInt(e) => match eval(e, row)? {
-            Value::Str(s) => {
-                s.trim().parse().map(Value::Int).map_err(|_| RowError::InvalidInteger(s))
-            }
+            Value::Str(s) => Ok(Value::Int(crate::catalog::integer_text(&s, LType::Int)?)),
             other => Ok(other),
         },
-        LExpr::Get { .. }
-        | LExpr::Epoch
-        | LExpr::IntervalMicros(_)
-        | LExpr::ToTimestamp(_)
-        | LExpr::Extract { .. } => Err(RowError::Unsupported(expr.to_string())),
+        LExpr::Epoch => Ok(Value::Int(0)),
+        LExpr::IntervalMicros(n) => Ok(Value::Int(*n)),
+        LExpr::Get { .. } | LExpr::ToTimestamp(_) | LExpr::Extract { .. } => {
+            Err(RowError::Unsupported(expr.to_string()))
+        }
     }
 }
 
 pub(crate) fn to_value(lit: &Literal) -> Value {
     match lit {
         Literal::Text(s) => Value::Str(s.clone()),
-        Literal::Int(n) => Value::Int(*n),
+        Literal::Int(n) | Literal::Timestamp(n) => Value::Int(*n),
+        Literal::Bytes(data) => Value::Bytes(data.clone()),
         Literal::Bool(b) => Value::Bool(*b),
         Literal::Null => Value::Null,
     }
 }
 
-fn overflow(expr: &LExpr) -> RowError {
-    RowError::Overflow(expr.to_string())
+/// Match by Unicode scalar. On mismatch the last % can consume one
+/// more character, so this needs neither recursion nor a dynamic regex.
+fn like(text: &str, pattern: &str) -> bool {
+    let mut input = text.chars();
+    let mut tokens = pattern.chars();
+    let mut wildcard = None;
+    loop {
+        let token = tokens.next();
+        if token == Some('%') {
+            wildcard = Some((input.clone(), tokens.clone()));
+            continue;
+        }
+        match (token, input.next()) {
+            (None, None) => return true,
+            (Some('_'), Some(_)) => continue,
+            (Some('\\'), Some(c)) if tokens.next() == Some(c) => continue,
+            (Some(t), Some(c)) if t != '\\' && t == c => continue,
+            _ => {}
+        }
+        let Some((start, rest)) = &mut wildcard else {
+            return false;
+        };
+        if start.next().is_none() {
+            return false;
+        }
+        input = start.clone();
+        tokens = rest.clone();
+    }
+}
+
+fn checked_unary(expr: &LExpr, result: Option<i64>) -> Result<Value, RowError> {
+    let n = result.ok_or_else(|| RowError::Overflow(expr.to_string()))?;
+    expr.ty().check_integer(n)?;
+    Ok(Value::Int(n))
 }
 
 fn satisfies(op: CmpOp, ordering: Ordering) -> bool {

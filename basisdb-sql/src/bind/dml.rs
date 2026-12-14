@@ -6,8 +6,9 @@
 //! Binds `INSERT ... VALUES`, `UPDATE` and `DELETE` on a row table.
 
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, Delete, Expr, FromTable, Insert, ObjectName, Query, SetExpr,
-    TableFactor, TableObject, TableWithJoins, Update, Values,
+    Assignment, AssignmentTarget, ConflictTarget, Delete, Expr, FromTable, Insert, ObjectName,
+    OnConflict, OnConflictAction, OnInsert, Query, SelectItem, SetExpr, TableFactor, TableObject,
+    TableWithJoins, Update, Values,
 };
 
 use super::expr::{Exprs, boolean};
@@ -59,8 +60,6 @@ pub(super) fn insert(insert: &Insert, lookup: Lookup<'_>) -> Result<Command, Sql
         (!after_columns.is_empty(), "PARTITION"),
         (overriding.is_some(), "OVERRIDING"),
         (*has_table_keyword, "INSERT INTO TABLE"),
-        (on.is_some(), "ON CONFLICT"),
-        (returning.is_some(), "RETURNING"),
         (output.is_some(), "OUTPUT"),
         (*replace_into, "REPLACE INTO"),
         (priority.is_some(), "INSERT priorities"),
@@ -84,7 +83,47 @@ pub(super) fn insert(insert: &Insert, lookup: Lookup<'_>) -> Result<Command, Sql
         .iter()
         .map(|row| bind_row(&desc, &targets, row))
         .collect::<Result<_, _>>()?;
-    Ok(Command::Insert { table: desc.name, rows })
+    let returning = returning
+        .iter()
+        .flatten()
+        .map(|item| {
+            let SelectItem::UnnamedExpr(Expr::Identifier(id)) = item else {
+                return Err(unsupported("RETURNING expressions other than columns"));
+            };
+            find_column(&desc, &super::ident_name(id))
+        })
+        .collect::<Result<_, _>>()?;
+    let on_conflict = on.as_ref().map(|clause| conflict(&desc, clause)).transpose()?;
+    Ok(Command::Insert { table: desc.name, rows, returning, on_conflict })
+}
+
+/// Accept a single constant assignment on primary key conflict.
+fn conflict(desc: &TableDesc, clause: &OnInsert) -> Result<(usize, LExpr), SqlError> {
+    let OnInsert::OnConflict(OnConflict {
+        conflict_target: Some(ConflictTarget::Columns { columns, predicate: None }),
+        action: OnConflictAction::DoUpdate(update),
+    }) = clause
+    else {
+        return Err(unsupported("this ON CONFLICT action"));
+    };
+    let target = columns
+        .iter()
+        .map(|id| find_column(desc, &super::ident_name(id)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if target != desc.primary_key || update.selection.is_some() {
+        return Err(unsupported("this ON CONFLICT target"));
+    }
+    let [Assignment { target: AssignmentTarget::ColumnName(name), value }] =
+        update.assignments.as_slice()
+    else {
+        return Err(unsupported("this ON CONFLICT update"));
+    };
+    let index = find_column(desc, &object_name(name)?)?;
+    if desc.primary_key.contains(&index) {
+        return Err(unsupported("updating a primary key"));
+    }
+    let expr = Exprs::row(&[], "ON CONFLICT").bind(value)?;
+    Ok((index, assignment(desc, index, expr)?))
 }
 
 /// The column index each value of a row lands in.
@@ -134,8 +173,12 @@ fn take_values(source: &Query) -> Result<&[sqlparser::ast::Parens<Vec<Expr>>], S
     }
 }
 
-/// A row of constants, full width, with NULL in every column not named.
-fn bind_row(desc: &TableDesc, targets: &[usize], row: &[Expr]) -> Result<Vec<LExpr>, SqlError> {
+/// A missing expression uses the column default. Explicit NULL stays NULL.
+fn bind_row(
+    desc: &TableDesc,
+    targets: &[usize],
+    row: &[Expr],
+) -> Result<Vec<Option<LExpr>>, SqlError> {
     if row.len() != targets.len() {
         return Err(SqlError::Syntax(format!(
             "INSERT names {} columns but a row has {} values.",
@@ -143,11 +186,10 @@ fn bind_row(desc: &TableDesc, targets: &[usize], row: &[Expr]) -> Result<Vec<LEx
             row.len()
         )));
     }
-    let mut full = vec![LExpr::Lit(Literal::Null); desc.columns.len()];
+    let mut full = vec![None; desc.columns.len()];
     for (&index, expr) in targets.iter().zip(row) {
         let value = Exprs::row(&[], "VALUES").bind(expr)?;
-        check_assignable(desc, index, &value)?;
-        full[index] = value;
+        full[index] = Some(assignment(desc, index, value)?);
     }
     Ok(full)
 }
@@ -188,15 +230,14 @@ pub(super) fn update(update: &Update, lookup: Lookup<'_>) -> Result<Command, Sql
         };
         let name = object_name(name)?;
         let index = find_column(&desc, &name)?;
-        if index == desc.primary_key {
+        if desc.primary_key.contains(&index) {
             return Err(unsupported("updating a primary key"));
         }
         if sets.iter().any(|(i, _)| *i == index) {
             return Err(SqlError::DuplicateColumn(name));
         }
         let value = Exprs::row(&columns, "UPDATE").bind(value)?;
-        check_assignable(&desc, index, &value)?;
-        sets.push((index, value));
+        sets.push((index, assignment(&desc, index, value)?));
     }
     let filter = bind_filter(selection.as_ref(), &columns)?;
     Ok(Command::Update { table: desc.name, sets, filter })
@@ -273,16 +314,49 @@ fn find_column(desc: &TableDesc, name: &str) -> Result<usize, SqlError> {
         .ok_or_else(|| SqlError::UnknownColumn(name.to_owned()))
 }
 
-/// Whether `value` may be stored in column `index`: the same type, or NULL.
-fn check_assignable(desc: &TableDesc, index: usize, value: &LExpr) -> Result<(), SqlError> {
+/// pgx's simple protocol sends parameters as quoted literals. Resolve only
+/// literals of a known target type. Expressions must already match the column.
+fn assignment(desc: &TableDesc, index: usize, value: LExpr) -> Result<LExpr, SqlError> {
     let column = &desc.columns[index];
-    match value.ty() {
-        LType::Unknown => Ok(()),
-        ty if ty == column.ty => Ok(()),
-        ty => Err(SqlError::DatatypeMismatch {
-            column: column.name.clone(),
-            expected: column.ty,
-            found: ty,
-        }),
+    if value.ty() == LType::Unknown
+        || value.ty() == column.ty
+        || (column.ty.is_integer() && value.ty().is_integer())
+    {
+        return Ok(value);
     }
+    if let LExpr::Lit(Literal::Text(s)) = &value {
+        let invalid = || SqlError::InvalidText(column.ty);
+        let literal = match column.ty {
+            ty if ty.is_integer() => Some(Literal::Int(crate::catalog::integer_text(s, ty)?)),
+            LType::Bool => Some(Literal::Bool(match s.to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => true,
+                "false" | "f" | "0" => false,
+                _ => return Err(invalid()),
+            })),
+            LType::Bytea => Some(Literal::Bytes(
+                hex::decode(s.strip_prefix("\\x").ok_or_else(invalid)?).map_err(|_| invalid())?,
+            )),
+            LType::Timestamptz => {
+                let time = chrono::DateTime::parse_from_rfc3339(s)
+                    .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z"))
+                    .map_err(|_| invalid())?;
+                Some(Literal::Timestamp(time.timestamp_micros()))
+            }
+            LType::Timestamp => Some(Literal::Timestamp(
+                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                    .map_err(|_| invalid())?
+                    .and_utc()
+                    .timestamp_micros(),
+            )),
+            _ => None,
+        };
+        if let Some(literal) = literal {
+            return Ok(LExpr::Lit(literal));
+        }
+    }
+    Err(SqlError::DatatypeMismatch {
+        column: column.name.clone(),
+        expected: column.ty,
+        found: value.ty(),
+    })
 }

@@ -6,22 +6,60 @@
 //! Binds a `SELECT` over one table.
 
 use sqlparser::ast::{
-    Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
-    OrderBySort, Query, Select, SelectFlavor, SelectItem, SetExpr, TableFactor, TableWithJoins,
-    Value, WildcardAdditionalOptions,
+    Distinct, Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByExpr, OrderByKind,
+    OrderByOptions, OrderBySort, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement,
+    TableFactor, TableWithJoins, Value, WildcardAdditionalOptions,
 };
 
 use super::expr::{Exprs, boolean, column};
-use super::{Lookup, column_name, ident_name, reject, table};
+use super::{Lookup, column_name, ident_name, object_name, reject, table};
 use crate::error::{SqlError, unsupported};
 use crate::logical::{LAgg, LExpr, LType, Logical, SortKey};
+use crate::serve::ServeError;
+use crate::session::Output;
+use crate::{Error, rows};
 
-pub(super) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
+/// Evaluate a table-free projection (including driver liveness probes) over
+/// its single empty input row. It has no row or document catalog to resolve.
+pub(crate) fn constants(statement: &Statement) -> Result<Option<Output>, ServeError> {
+    let Statement::Query(query) = statement else { return Ok(None) };
+    let SetExpr::Select(select) = query.body.as_ref() else { return Ok(None) };
+    if !select.from.is_empty() {
+        return Ok(None);
+    }
+    check_query(query).map_err(Error::from)?;
+    check_select(select).map_err(Error::from)?;
+    let group = matches!(&select.group_by, GroupByExpr::Expressions(keys, mods) if keys.is_empty() && mods.is_empty());
+    if !group
+        || select.having.is_some()
+        || select.selection.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+    {
+        return Err(Error::from(unsupported("clauses on SELECT without FROM")).into());
+    }
+    let mut columns = Vec::new();
+    let mut row = Vec::new();
+    for item in &select.projection {
+        let expressions = select_items(item, &[]).map_err(Error::from)?;
+        if expressions.is_empty() {
+            return Err(Error::from(unsupported("SELECT * without FROM")).into());
+        }
+        for (name, expr) in expressions {
+            let bound = Exprs::row(&[], "constant projection").bind(&expr).map_err(Error::from)?;
+            columns.push((name, bound.ty()));
+            row.push(rows::eval(&bound, &[])?);
+        }
+    }
+    Ok(Some(Output::Rows { columns, rows: vec![row] }))
+}
+
+fn check_query(query: &Query) -> Result<(), SqlError> {
     let Query {
         with,
-        body,
-        order_by,
-        limit_clause,
+        body: _,
+        order_by: _,
+        limit_clause: _,
         fetch,
         locks,
         for_clause,
@@ -37,12 +75,16 @@ pub(super) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlErro
         (settings.is_some(), "SETTINGS"),
         (format_clause.is_some(), "FORMAT"),
         (!pipe_operators.is_empty(), "pipe operators"),
-    ])?;
-    let SetExpr::Select(select) = body.as_ref() else {
+    ])
+}
+
+pub(super) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
+    check_query(query)?;
+    let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("set operations, VALUES or nested queries"));
     };
-    let mut plan = bind_select(select, order_by.as_ref(), lookup)?;
-    let (limit, offset) = limit(limit_clause.as_ref())?;
+    let mut plan = bind_select(select, query.order_by.as_ref(), lookup)?;
+    let (limit, offset) = limit(query.limit_clause.as_ref())?;
     if limit.is_some() || offset > 0 {
         plan = Logical::Limit { input: Box::new(plan), limit, offset };
     }
@@ -67,7 +109,7 @@ fn bind_select(
     for item in &select.projection {
         items.extend(select_items(item, &columns)?);
     }
-    let group = group_keys(&select.group_by, &items, &columns)?;
+    let mut group = group_keys(&select.group_by, &items, &columns)?;
 
     let mut aggs = Vec::new();
     let mut exprs = Vec::with_capacity(items.len());
@@ -88,8 +130,17 @@ fn bind_select(
         sort.push((target, item.desc, item.nulls_first));
     }
 
+    let distinct = matches!(select.distinct, Some(Distinct::Distinct));
     let grouped = !group.is_empty() || !aggs.is_empty() || having.is_some();
-    if grouped {
+    if distinct {
+        if grouped {
+            return Err(unsupported("DISTINCT with aggregation"));
+        }
+        // Group by all projected expressions so equal rows, including
+        // duplicate NULLs, produce one result before ORDER BY and LIMIT.
+        group = exprs.iter().map(|(_, expr)| expr.clone()).collect();
+    }
+    if grouped || distinct {
         let regroup = |e: LExpr| regroup(e, &group, &columns, &table);
         for (_, expr) in &mut exprs {
             *expr = regroup(expr.clone())?;
@@ -105,15 +156,37 @@ fn bind_select(
             plan = Logical::Filter { input: Box::new(plan), pred };
         }
     }
-    let keys = sort
+    let visible = exprs.len();
+    let keys: Vec<_> = sort
         .into_iter()
-        .map(|(target, desc, nulls_first)| {
-            Ok(SortKey { column: target.column(&exprs)?, desc, nulls_first })
+        .map(|(target, desc, nulls_first)| SortKey {
+            column: target.column(&mut exprs),
+            desc,
+            nulls_first,
         })
-        .collect::<Result<Vec<_>, SqlError>>()?;
+        .collect();
+    // ORDER BY may name a column absent from the select list. Project
+    // hidden expressions once, sort on them, then remove them from output.
+    let projection = if exprs.len() == visible {
+        None
+    } else {
+        if distinct {
+            return Err(unsupported("DISTINCT with an unprojected sort key"));
+        }
+        Some(
+            exprs[..visible]
+                .iter()
+                .enumerate()
+                .map(|(index, (name, expr))| (name.clone(), LExpr::Column { index, ty: expr.ty() }))
+                .collect(),
+        )
+    };
     plan = Logical::Project { input: Box::new(plan), exprs };
     if !keys.is_empty() {
         plan = Logical::Sort { input: Box::new(plan), keys };
+    }
+    if let Some(exprs) = projection {
+        plan = Logical::Project { input: Box::new(plan), exprs };
     }
     Ok(plan)
 }
@@ -147,7 +220,7 @@ fn check_select(select: &Select) -> Result<(), SqlError> {
     } = select;
     reject(&[
         (!optimizer_hints.is_empty(), "optimizer hints"),
-        (distinct.is_some(), "SELECT DISTINCT"),
+        (matches!(distinct, Some(Distinct::On(_))), "SELECT DISTINCT ON"),
         (select_modifiers.is_some(), "SELECT modifiers"),
         (top.is_some(), "TOP"),
         (exclude.is_some(), "EXCLUDE"),
@@ -304,13 +377,14 @@ enum SortTarget {
 }
 
 impl SortTarget {
-    fn column(&self, exprs: &[(String, LExpr)]) -> Result<usize, SqlError> {
+    fn column(self, exprs: &mut Vec<(String, LExpr)>) -> usize {
         match self {
-            Self::Alias(column) => Ok(*column),
-            Self::Expr(expr) => exprs
-                .iter()
-                .position(|(_, e)| e == expr)
-                .ok_or_else(|| unsupported("ORDER BY an expression outside the select list")),
+            Self::Alias(column) => column,
+            Self::Expr(expr) => exprs.iter().position(|(_, e)| *e == expr).unwrap_or_else(|| {
+                let index = exprs.len();
+                exprs.push((String::new(), expr));
+                index
+            }),
         }
     }
 }
@@ -323,7 +397,25 @@ fn sort_target(
     aggs: &mut Vec<LAgg>,
 ) -> Result<SortTarget, SqlError> {
     match expr {
-        Expr::Value(_) => Err(unsupported("ORDER BY position")),
+        // The row engine compares UTF-8 bytes, which is the C collation.
+        Expr::Collate { expr, collation } if object_name(collation)? == "C" => {
+            let bound = Exprs::grouped(columns, aggs).bind(expr)?;
+            if bound.ty() != LType::Text {
+                return Err(unsupported("C collation on a non-text column"));
+            }
+            Ok(SortTarget::Expr(bound))
+        }
+        Expr::Value(v) if matches!(v.value, Value::Number(..)) => {
+            let Value::Number(n, _) = &v.value else {
+                return Err(unsupported("ORDER BY literal"));
+            };
+            let pos =
+                n.parse::<usize>().ok().filter(|p| (1..=items.len()).contains(p)).ok_or_else(
+                    || SqlError::Syntax("ORDER BY position outside the select list".into()),
+                )?;
+            Ok(SortTarget::Alias(pos - 1))
+        }
+        Expr::Value(_) => Err(unsupported("ORDER BY literal")),
         Expr::Identifier(id) => match items.iter().position(|(n, _)| *n == ident_name(id)) {
             Some(column) => Ok(SortTarget::Alias(column)),
             None => Exprs::grouped(columns, aggs).bind(expr).map(SortTarget::Expr),

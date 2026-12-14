@@ -11,18 +11,19 @@
 mod bind;
 pub mod catalog;
 mod error;
+mod index;
 pub mod kv;
 pub mod logical;
 mod lower;
 pub mod rows;
+mod schema;
 pub mod serve;
 pub mod session;
+mod subquery;
 mod write;
 
 use basisdb_columnar::plan::Plan;
 use sqlparser::ast::Statement;
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 pub use bind::{Lookup, bind};
 pub use error::SqlError;
@@ -48,7 +49,7 @@ impl Error {
 }
 
 pub fn parse(sql: &str) -> Result<Vec<Statement>, SqlError> {
-    Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| SqlError::Syntax(e.to_string()))
+    index::parse(sql)
 }
 
 /// The table the benchmark queries in `tests/queries.sql` read.
@@ -63,3 +64,6 @@ pub fn plan(statement: &Statement) -> Result<Plan, Error> {
         _ => Err(SqlError::Unsupported { construct: "statements other than SELECT".into() }.into()),
     }
 }
+
+#[cfg(test)]
+mod ir_cost;

@@ -28,7 +28,12 @@ pub enum Command {
     /// Each row is full width, in the table's column order.
     Insert {
         table: String,
-        rows: Vec<Vec<LExpr>>,
+        /// An omitted value takes its column default at execution.
+        rows: Vec<Vec<Option<LExpr>>>,
+        /// Column positions in output order.
+        returning: Vec<usize>,
+        /// The single assignment to apply on a primary key conflict.
+        on_conflict: Option<(usize, LExpr)>,
     },
     /// Each set names a column by its index in the table.
     Update {
@@ -133,11 +138,29 @@ pub enum LType {
     Timestamptz,
     Interval,
     Unknown,
+    /// An uninterpreted byte string.
+    Bytea,
+    /// A timestamp without a time zone.
+    Timestamp,
+    /// A signed 16-bit integer.
+    Int2,
+    /// A signed 32-bit integer.
+    Int4,
+}
+
+impl LType {
+    pub(crate) fn is_integer(self) -> bool {
+        matches!(self, Self::Int2 | Self::Int4 | Self::Int)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Literal {
     Text(String),
+    /// A UTC instant in microseconds since the Unix epoch.
+    Timestamp(i64),
+    /// The bytes decoded from a hexadecimal literal.
+    Bytes(Vec<u8>),
     Int(i64),
     Bool(bool),
     Null,
@@ -194,6 +217,14 @@ pub enum LExpr {
         ty: LType,
     },
     Neg(Box<LExpr>),
+    /// Checked integer absolute value.
+    Abs(Box<LExpr>),
+    /// Inclusive bounds with three-valued comparison semantics.
+    Between {
+        expr: Box<LExpr>,
+        low: Box<LExpr>,
+        high: Box<LExpr>,
+    },
     Cmp {
         op: CmpOp,
         left: Box<LExpr>,
@@ -207,6 +238,11 @@ pub enum LExpr {
         negated: bool,
     },
     In(Box<LExpr>, Vec<Literal>),
+    /// A text match against a literal pattern.
+    Like {
+        expr: Box<LExpr>,
+        pattern: String,
+    },
     /// `CASE WHEN c THEN v ... ELSE otherwise END`, of type `ty`.
     Case {
         arms: Vec<(LExpr, LExpr)>,
@@ -236,6 +272,9 @@ impl Literal {
     pub fn ty(&self) -> LType {
         match self {
             Self::Text(_) => LType::Text,
+            Self::Bytes(_) => LType::Bytea,
+            Self::Timestamp(_) => LType::Timestamptz,
+            Self::Int(n) if i32::try_from(*n).is_ok() => LType::Int4,
             Self::Int(_) => LType::Int,
             Self::Bool(_) => LType::Bool,
             Self::Null => LType::Unknown,
@@ -250,7 +289,8 @@ impl LExpr {
             Self::Get { text: false, .. } => LType::Json,
             Self::Get { text: true, .. } => LType::Text,
             Self::Lit(lit) => lit.ty(),
-            Self::CastInt(_) => LType::Int,
+            Self::Abs(e) if e.ty().is_integer() => e.ty(),
+            Self::CastInt(_) | Self::Abs(_) => LType::Int,
             Self::Neg(e) => e.ty(),
             Self::Epoch | Self::ToTimestamp(_) => LType::Timestamptz,
             Self::IntervalMicros(_) => LType::Interval,
@@ -259,6 +299,8 @@ impl LExpr {
             | Self::Or(_)
             | Self::Not(_)
             | Self::IsNull { .. }
+            | Self::Between { .. }
+            | Self::Like { .. }
             | Self::In(..) => LType::Bool,
             Self::Extract { .. } => LType::Numeric,
         }
@@ -276,6 +318,12 @@ impl LExpr {
             }
             Self::Get { base, key, text } => Self::Get { base: child(base, &mut f)?, key, text },
             Self::CastInt(e) => Self::CastInt(child(e, &mut f)?),
+            Self::Abs(e) => Self::Abs(child(e, &mut f)?),
+            Self::Between { expr, low, high } => Self::Between {
+                expr: child(expr, &mut f)?,
+                low: child(low, &mut f)?,
+                high: child(high, &mut f)?,
+            },
             Self::Neg(e) => Self::Neg(child(e, &mut f)?),
             Self::Not(e) => Self::Not(child(e, &mut f)?),
             Self::IsNull { expr, negated } => Self::IsNull { expr: child(expr, &mut f)?, negated },
@@ -285,6 +333,7 @@ impl LExpr {
             Self::Cmp { op, left, right } => {
                 Self::Cmp { op, left: child(left, &mut f)?, right: child(right, &mut f)? }
             }
+            Self::Like { expr, pattern } => Self::Like { expr: child(expr, &mut f)?, pattern },
             Self::In(e, list) => Self::In(child(e, &mut f)?, list),
             Self::ToTimestamp(e) => Self::ToTimestamp(child(e, &mut f)?),
             Self::Extract { field, expr } => Self::Extract { field, expr: child(expr, &mut f)? },
@@ -306,6 +355,7 @@ impl LAgg {
     pub fn ty(&self) -> LType {
         match self {
             Self::CountStar | Self::Count(_) | Self::CountDistinct(_) => LType::Int,
+            Self::Sum(e) if matches!(e.ty(), LType::Int2 | LType::Int4) => LType::Int,
             Self::Sum(_) => LType::Numeric,
             Self::Min(e) | Self::Max(e) => e.ty(),
         }
@@ -317,7 +367,11 @@ impl fmt::Display for LType {
         f.write_str(match self {
             Self::Json => "json",
             Self::Text => "text",
+            Self::Bytea => "bytea",
+            Self::Timestamp => "timestamp without time zone",
             Self::Int => "bigint",
+            Self::Int2 => "smallint",
+            Self::Int4 => "integer",
             Self::Numeric => "numeric",
             Self::Bool => "boolean",
             Self::Timestamptz => "timestamp with time zone",
@@ -332,6 +386,8 @@ impl fmt::Display for Literal {
         match self {
             Self::Text(s) => write!(f, "'{}'", s.replace('\'', "''")),
             Self::Int(n) => write!(f, "{n}"),
+            Self::Timestamp(us) => write!(f, "timestamp_micros({us})"),
+            Self::Bytes(bytes) => write!(f, "'\\x{}'", hex::encode(bytes)),
             Self::Bool(b) => f.write_str(if *b { "TRUE" } else { "FALSE" }),
             Self::Null => f.write_str("NULL"),
         }
@@ -368,6 +424,8 @@ impl fmt::Display for LExpr {
                     Literal::Text(key.clone())
                 )
             }
+            Self::Abs(e) => write!(f, "abs({e})"),
+            Self::Between { expr, low, high } => write!(f, "({expr} BETWEEN {low} AND {high})"),
             Self::Lit(lit) => write!(f, "{lit}"),
             Self::Epoch => f.write_str("TIMESTAMP WITH TIME ZONE 'epoch'"),
             Self::IntervalMicros(n) => write!(f, "INTERVAL '{n} microseconds'"),
@@ -392,6 +450,9 @@ impl fmt::Display for LExpr {
             Self::Not(e) => write!(f, "NOT ({e})"),
             Self::IsNull { expr, negated } => {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
+            }
+            Self::Like { expr, pattern } => {
+                write!(f, "{expr} LIKE {}", Literal::Text(pattern.clone()))
             }
             Self::In(e, list) => {
                 let list: Vec<String> = list.iter().map(ToString::to_string).collect();
