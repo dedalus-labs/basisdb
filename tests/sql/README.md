@@ -50,6 +50,23 @@ the JSON. Every check has a different purpose.
   restore it into a fresh PostgreSQL database, and check its row. Run both
   controls against PostgreSQL before interpreting the BasisDB result.
 
+## Crash recovery
+
+From the repository root with Python 3.11+, the pinned Rust toolchain,
+protoc and `psql`, run
+
+```sh
+python3 -B tests/sql/recovery.py
+```
+
+The test creates fresh loopback nodes for WAL replay, the default local
+disk checkpoint, a resident store with full images, and shared sorted
+runs. It kills each process after an acknowledged
+commit and reopens the original data directory. The new process must see
+the committed rows, keep a delete and a rollback, and enforce the unique
+index. This exercises process death on stable storage. It does not cover
+loss or rollback of the disk.
+
 ## Check the formal model
 
 With Lean 4.31.0 and Lake on your path, run this additional check from

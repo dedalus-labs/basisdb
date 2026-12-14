@@ -189,9 +189,53 @@ every node on all its addresses while peers reach it at its `--host`, and
 `--incarnation-store s3://<bucket>/<prefix>` sets up nodes whose disks may roll back, such as
 Dedalus Machines.
 
+## Storage on each replica
+
+By default each node keeps its Raft log, sorted files and checkpoints under
+its own `data_dir`. Give each replica its own persistent volume. A follower
+that falls behind the retained log receives the files from a peer. No shared
+mount is required.
+
+```toml
+[storage]
+data_dir = "/var/lib/basisdb"
+backend = "disk"
+```
+
+Use `[durability] disk = "stable"` only on a volume that preserves acknowledged
+writes across restarts. For machines that can restore an older disk image,
+configure rollback durability using the incarnation store described above.
+The incarnation store tracks node identity. It does not store the database.
+
+Set `sql_port` under `[node]` to serve SQL. Table definitions, rows, identity
+reservations and indexes use the same replicated log as KV writes. Restart
+with the original volume and configuration. Keep space for the log, temporary
+compaction output and a staged copy of an incoming snapshot.
+
+### Other configurations
+
+- `backend = "memory"` keeps versions resident while the node still persists
+  its Raft log and full snapshot images. For disposable SQL tables, use the
+  standalone `bdb-sql serve` benchmark. Its writable tables disappear on exit.
+- Setting `run_store_dir` with the disk backend selects a dedicated filesystem
+  mounted by all replicas. Each replica still needs a private `data_dir`.
+  Snapshot transfers then carry a reference to files on the shared mount.
+
+Use the same backend on every replica. A file named `backend` in the data
+directory records the choice before the first write. Changing the setting
+cannot migrate a database. For existing nodes that predate this file, set
+`backend = "memory"` for the former default or preserve the original shared
+`run_store_dir`. Use a fresh cluster for local sorted runs.
+
+The default per-range write limit is 4 GiB. Set `max_store_bytes` consistently
+across replicas. This is a storage admission limit. SQL can still materialize
+rows in memory, and document ingestion keeps the original JSON lines in RAM.
+See [crash recovery](https://github.com/dedalus-labs/basisdb/blob/main/tests/sql/README.md#crash-recovery)
+for the local restart test.
+
 ## JSON in, SQL out
 
-A BasisDB table needs no `CREATE TABLE`. Send newline-delimited JSON to any
+A document table needs no `CREATE TABLE`. Send newline-delimited JSON to any
 table name, and the node infers columns from the documents themselves. Ask it
 SQL over the Postgres wire protocol with `psql` or any Postgres client.
 

@@ -1,9 +1,45 @@
 # Storage and Durability
 
-The Raft log is the only write-ahead log. Every physical engine materializes a
-prefix of that log into immutable files, and one manifest per range replica
-names the files, the applied index and the range's timestamps. Files live in
-object storage. Apart from the Raft log, local disk and RAM hold only caches.
+The Raft log is the only write-ahead log. A durable manifest names the
+immutable files of a range replica and the log position they cover. The
+object-storage design below is the target architecture.
+
+## Storage on the current node
+
+`Backend::Disk` is the default. Each node owns a volume. Each range writes
+sorted runs under `data_dir/ranges/<id>/runs`. Its Raft images reference
+immutable manifests on that same volume. A size-tiered merge runs in the
+background at checkpoints. Expiration takes priority when advancing the
+history watermark makes part of a run reclaimable.
+
+If a follower needs a snapshot, the leader streams the reference, manifest
+and run contents in manifest order under one signature. The receiver bounds
+staging by its configured per-range storage limit plus metadata. It verifies
+the signature, validates lengths and digests, syncs each object, then publishes
+the manifest last. Only locally derived digest paths are used. Raft still
+decides whether to install the snapshot. The sender and receiver pin the
+objects against collection during transfer and installation.
+
+`Backend::Shared(path)` retains the shared filesystem layout for clusters
+configured with `run_store_dir`. Only the reference travels over Raft.
+`Backend::Memory` retains all versions in RAM and writes full snapshot
+images. All three modes recover from a checkpoint and the remaining Raft
+log. Durability and machine rollback protection are independent of the mode.
+
+## SQL on the current node
+
+The SQL adapter pins the active store after a linearizable read barrier.
+A transaction keeps this view until completion. The row interpreter
+requests point reads and ordered pages. A failed read must abort the
+statement, including when earlier pages succeeded. The synchronous
+interpreter bridges asynchronous sorted-run reads on the node's
+multithreaded Tokio runtime. A single-threaded host cannot serve those
+reads and returns SQLSTATE `57P03`.
+
+SQL row keys currently occupy a single range. Plans, join probes and
+temporary results live only for the query. A restart recovers committed
+tables and indexes without any planner cache. See the
+[restart test](../tests/sql/README.md#crash-recovery).
 
 ## Invariants
 
@@ -434,9 +470,11 @@ diverge.
 
 - A transaction carries at most 1,024 operations and 256 KiB of keys and
   inline values. A range delete counts as one operation whatever its span. Blob pointers count by their size, not their blob's.
-- `[storage] max_store_bytes` caps the bytes of every version the in-memory
-  store holds. Once sorted runs land it caps the memtable instead. Deletes,
-  compaction and flushes are always admitted, so a full store can recover.
+- The leader checks `[storage] max_store_bytes` against each range's stored
+  bytes and proposed writes. Disk accounts for active and frozen memtables
+  and live run files. Memory accounts for the versions it holds. The limit
+  excludes the Raft log, snapshot staging and temporary compaction output.
+  Deletes, compaction and flushes remain available to reclaim space.
 - A read or change stream below the watermark fails with `Compacted`.
 
 ## Encryption at Rest
