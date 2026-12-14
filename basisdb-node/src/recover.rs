@@ -87,11 +87,13 @@ impl Candidate {
 /// every range at once so the next boot resumes them together.
 pub async fn force_new_cluster(config: &NodeConfig) -> anyhow::Result<Vec<Recovered>> {
     let mut chosen = Vec::new();
-    for (range, _) in spans(&config.split_keys)? {
-        let range_config = config.for_range(range);
+    let ranges = spans(&config.split_keys)?;
+    for (range, _) in &ranges {
+        let range_config = config.for_range(*range);
         let candidate = most_advanced(&PathBuf::from(range_config.storage.data_dir.as_str()))?;
         chosen.push((range_config, candidate));
     }
+    config.bind_backend(ranges.into_iter().map(|(id, _)| id))?;
     let reservation = match &config.durability {
         Durability::Stable => None,
         Durability::Rollback(rollback) => Some(rollback.counter.reserve(config.slot).await?),

@@ -81,6 +81,8 @@ pub(crate) enum RangeError {
     LegacyLayout { data_dir: std::path::PathBuf },
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Backend(#[from] crate::backend::BackendError),
 }
 
 /// One range's runtime and the state it applies to.
@@ -110,6 +112,7 @@ impl Ranges {
         if data_dir.join(RAFT_DIR).exists() {
             return Err(RangeError::LegacyLayout { data_dir: data_dir.to_path_buf() });
         }
+        config.bind_backend(spans.iter().map(|(id, _)| *id))?;
         let transport = Arc::new(PeerTransport::new(
             config.raft_key.clone(),
             config.raft_addr,
