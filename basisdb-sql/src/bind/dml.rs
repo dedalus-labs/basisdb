@@ -261,14 +261,15 @@ pub(super) fn update(update: &Update, lookup: Lookup<'_>) -> Result<Command, Sql
         };
         let name = object_name(name)?;
         let index = find_column(&desc, &name)?;
-        if desc.primary_key.contains(&index) {
-            return Err(unsupported("updating a primary key"));
-        }
         if sets.iter().any(|(i, _)| *i == index) {
-            return Err(SqlError::DuplicateColumn(name));
+            return Err(SqlError::MultipleAssignments(name));
         }
         let value = Exprs::row(&columns, "UPDATE").bind_as(value, desc.columns[index].ty)?;
         sets.push((index, assignment(&desc, index, value)?));
+    }
+    // Validate the assignment list before checking whether its keys can move.
+    if sets.iter().any(|(index, _)| desc.primary_key.contains(index)) {
+        return Err(unsupported("updating a primary key"));
     }
     let filter = bind_filter(selection.as_ref(), &columns)?;
     Ok(Command::Update { table: desc.name, sets, filter })
