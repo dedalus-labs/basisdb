@@ -136,6 +136,15 @@ fn integer_type(op: BitOp, args: &[LExpr]) -> Option<LType> {
 fn check(op: BitOp, mut args: Vec<LExpr>) -> Result<LExpr, SqlError> {
     let numeric = |e: &LExpr| e.ty().is_integer() || e.ty() == LType::Unknown;
     let bits = |e: &LExpr| is_bit(e.ty()) || e.ty() == LType::Unknown;
+    if op == BitOp::Substring
+        && let [value, rest @ ..] = args.as_slice()
+        && value.ty() == LType::Text
+        && (1..=2).contains(&rest.len())
+        && rest.iter().all(numeric)
+    {
+        let function = crate::logical::Function::Catalog(crate::catalog::pg::Builtin::Substr);
+        return Ok(LExpr::Call { function, args });
+    }
     if let Some(ty) = integer_type(op, &args) {
         let function = crate::logical::Function::IntegerBits { op, ty };
         return Ok(LExpr::Call { function, args });

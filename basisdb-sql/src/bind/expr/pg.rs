@@ -7,7 +7,7 @@
 use super::Exprs;
 use crate::catalog::pg::{self, Builtin};
 use crate::error::{SqlError, unsupported};
-use crate::logical::{Function, LExpr, LType};
+use crate::logical::{Element, Function, LExpr, LType, Literal};
 use sqlparser::ast::{AccessExpr, ArrayElemTypeDef, FunctionArguments, Subscript};
 use sqlparser::ast::{BinaryOperator, DataType, Expr, FunctionArgExpr};
 
@@ -37,7 +37,46 @@ impl Exprs<'_> {
                 vec![self.bind_as(separator, LType::Text)?],
             )));
         }
+        if name == "current_setting"
+            && let [FunctionArgExpr::Expr(key)] = args
+            && crate::input::string(key).is_ok_and(|s| s.eq_ignore_ascii_case("timezone"))
+        {
+            return Ok(None);
+        }
+        if let ("unnest", [FunctionArgExpr::Expr(expr)]) = (name, args) {
+            let input = self.bind(expr)?;
+            return Ok(Some(unnest(input)?));
+        }
+        if let ("array_remove", [FunctionArgExpr::Expr(list), FunctionArgExpr::Expr(key)]) =
+            (name, args)
+        {
+            let list = self.bind(list)?;
+            let LType::Array(element) = list.ty() else {
+                return Err(unsupported("array_remove without array"));
+            };
+            let value = super::input::implicit(
+                self.bind_as(key, element.scalar())?,
+                element.scalar(),
+                key,
+            )?;
+            if value.ty() != element.scalar() && value.ty() != LType::Unknown {
+                return Err(unsupported("array_remove with incompatible element"));
+            }
+            return Ok(Some(call(Builtin::Remove(element), vec![list, value])));
+        }
         let op = match (name, args.len()) {
+            ("pg_encoding_to_char", 1) => Builtin::Encoding,
+            ("shobj_description", 2) => Builtin::SharedDescription,
+            ("current_database", 0) => Builtin::Database,
+            ("acldefault", 2) => Builtin::AclDefault,
+            ("quote_ident", 1) => Builtin::QuoteIdent,
+            ("quote_literal", 1) => Builtin::QuoteLiteral,
+            ("substr", 2 | 3) => Builtin::Substr,
+            ("pg_get_triggerdef", 1 | 2) => Builtin::Trigger,
+            ("set_config", 3) => Builtin::SetConfig,
+            ("current_setting", 1 | 2) => Builtin::GetConfig,
+            ("current_schemas", 1) => Builtin::Schemas,
+            ("pg_is_in_recovery", 0) => Builtin::InRecovery,
             ("pg_partition_ancestors", 1) => Builtin::Ancestors,
             ("pg_partition_root", 1) => Builtin::Root,
             ("pg_relation_is_publishable", 1) => Builtin::Publishable,
@@ -128,7 +167,9 @@ impl Exprs<'_> {
         let [AccessExpr::Subscript(Subscript::Index { index })] = chain else {
             return Err(unsupported("multi-dimensional array access"));
         };
-        Ok(call(Builtin::At, vec![self.bind(base)?, self.bind_as(index, LType::Int4)?]))
+        let base = self.bind(base)?;
+        let op = if base.ty() == LType::Text { Builtin::NameByte } else { Builtin::At };
+        Ok(call(op, vec![base, self.bind_as(index, LType::Int4)?]))
     }
 
     pub(super) fn any_eq(&mut self, left: &Expr, right: &Expr) -> Result<LExpr, SqlError> {
@@ -156,6 +197,13 @@ impl Exprs<'_> {
         if let DataType::Array(ArrayElemTypeDef::SquareBracket(element, None)) = data
             && let DataType::Custom(name, mods) = element.as_ref()
             && mods.is_empty()
+            && pg::name(name).as_deref() == Some("oid")
+        {
+            return array_input(crate::input::string(expr)?, Element::Oid).map(Some);
+        }
+        if let DataType::Array(ArrayElemTypeDef::SquareBracket(element, None)) = data
+            && let DataType::Custom(name, mods) = element.as_ref()
+            && mods.is_empty()
             && pg::name(name).as_deref() == Some("int2")
         {
             return Ok(Some(call(Builtin::IntArray, vec![self.bind(expr)?])));
@@ -168,12 +216,82 @@ impl Exprs<'_> {
             return Ok(None);
         }
         let op = match pg::name(name).as_deref() {
+            Some("char") if name.to_string().contains('"') => {
+                let s = crate::input::string(expr)?;
+                if !s.is_ascii() || s.len() > 1 {
+                    return Err(unsupported("wide catalog character"));
+                }
+                return Ok(Some(LExpr::Typed { value: Literal::Text(s.into()), ty: LType::Text }));
+            }
+            Some("int2") => return self.cast(expr, &DataType::Int2(None)).map(Some),
+            Some("int4") => return self.cast(expr, &DataType::Int4(None)).map(Some),
+            Some("int8") => return self.cast(expr, &DataType::Int8(None)).map(Some),
+            Some("regproc") => Builtin::Procedure,
             Some("regclass") => return self.relation_id(expr).map(Some),
-            Some("regnamespace") => Builtin::Namespace,
+            Some("regnamespace") => {
+                let arg = self.bind(expr)?;
+                let op = if arg.ty() == LType::Text {
+                    Builtin::NamespaceOid
+                } else {
+                    Builtin::Namespace
+                };
+                return Ok(Some(call(op, vec![arg])));
+            }
             Some("regtype") => Builtin::Type,
             Some("text") => return self.cast(expr, &DataType::Text).map(Some),
             _ => return Ok(None),
         };
         Ok(Some(call(op, vec![self.bind(expr)?])))
     }
+}
+
+pub(in crate::bind) fn unnest(input: LExpr) -> Result<LExpr, SqlError> {
+    let LType::Array(element) = input.ty() else {
+        return Err(unsupported("unnest on non-array"));
+    };
+    Ok(call(Builtin::Unnest(element), vec![input]))
+}
+impl Exprs<'_> {
+    pub(super) fn array(&mut self, items: &[Expr]) -> Result<LExpr, SqlError> {
+        let values = items.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>, _>>()?;
+        let mut ty = LType::Unknown;
+        for item in &values {
+            ty = super::unify("array", ty, item.ty())?;
+        }
+        let element = match ty {
+            LType::Oid => Element::Oid,
+            LType::Int => Element::Int8,
+            LType::Int4 => Element::Int4,
+            LType::Int2 => Element::Int2,
+            LType::Text | LType::Unknown => Element::Text,
+            LType::Bool => Element::Bool,
+            _ => return Err(unsupported(format!("array of {ty}"))),
+        };
+        Ok(call(Builtin::Array(element), values))
+    }
+}
+
+/// The numeric catalog vectors use the plain one-dimensional array
+/// syntax. A quoted element must go through a full array parser.
+pub(super) fn array_input(text: &str, element: Element) -> Result<LExpr, SqlError> {
+    let body = text
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| unsupported("array syntax"))?;
+    let mut items = Vec::new();
+    if !body.is_empty() {
+        if body.contains(['"', '\\', '{', '}']) {
+            return Err(unsupported("quoted or nested array input"));
+        }
+        for part in body.split(',') {
+            let item = if part.trim().eq_ignore_ascii_case("null") {
+                LExpr::Typed { value: Literal::Null, ty: element.scalar() }
+            } else {
+                crate::input::constant(part.trim(), element.scalar())?
+            };
+            items.push(item);
+        }
+    }
+    Ok(call(Builtin::Array(element), items))
 }

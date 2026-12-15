@@ -79,12 +79,13 @@ pub(super) async fn begin(
     db: &(impl Catalog + Kv),
     client: &impl ClientInfo,
     statement: &Statement,
-    transaction: Transaction,
+    mut transaction: Transaction,
 ) -> PgWireResult<Response> {
     let Statement::Copy { source, target, to, options, legacy_options, payload: None } = statement
     else {
         return Err(invalid("0A000", "COPY requires the streaming protocol"));
     };
+    transaction.authorize(statement).map_err(failure)?;
     let temp = super::temp::target(client, statement).await.map_err(failure)?;
     if temp.is_some() && !matches!(transaction, Transaction::Idle) {
         return Err(invalid("0A000", "temporary tables inside a transaction block"));
@@ -94,7 +95,10 @@ pub(super) async fn begin(
     }
     match (source, to, target) {
         (CopySource::Table { table_name, columns }, false, CopyTarget::Stdin) => {
-            let table = bind::object_name(table_name).map_err(sql_error)?;
+            let context = settings::active(client, &transaction)?;
+            let table = crate::settings::ACTIVE
+                .sync_scope(context, || bind::relation_name(table_name))
+                .map_err(sql_error)?;
             let columns = columns.iter().cloned().map(Into::into).collect::<Vec<_>>();
             load(db, client, &table, &columns, transaction, temp).await
         }
@@ -177,7 +181,7 @@ async fn export(
         }
         CopySource::Table { table_name, columns } => {
             let mut plan = Plan::new(&**snapshot, batch, true);
-            let name = bind::object_name(table_name).map_err(sql_error)?;
+            let name = bind::relation_name(table_name).map_err(sql_error)?;
             let table = plan.require_table(&name).map_err(failure)?;
             let names = columns.iter().cloned().map(Into::into).collect::<Vec<_>>();
             let targets = bind::bind_targets(&table, &names).map_err(sql_error)?;

@@ -70,7 +70,7 @@ pub(crate) fn ddl(plan: &mut Plan<'_>, statement: &Statement) -> Result<(), RowE
             let [name] = names.as_slice() else {
                 return Err(RowError::Unsupported("dropping multiple indexes".into()));
             };
-            let name = identifier(name)?;
+            let name = crate::bind::relation_name(name)?;
             match plan.get(metadata_key(&name))? {
                 Some(record) if matches!(&record.record.value,Value::Map(map) if map.get("constraint")==Some(&Value::Bool(true))) => {
                     Err(RowError::Unsupported(format!(
@@ -134,7 +134,7 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
         return Err(RowError::Unsupported(create.to_string()));
     }
 
-    let table = plan.require_table(&identifier(table_name)?)?;
+    let table = plan.require_table(&crate::bind::relation_name(table_name)?)?;
     let mut fields =
         columns.iter().map(|field| bind_key(field, &table)).collect::<Result<Vec<_>, _>>()?;
     let name = match name {

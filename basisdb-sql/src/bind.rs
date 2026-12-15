@@ -41,6 +41,14 @@ pub fn bind(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlErr
 }
 
 pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlError> {
+    // Only the catalog boundary consults search_path. Common-table names
+    // and catalog relations resolve in their own lexical scopes first.
+    let public = crate::settings::current().search_path.public();
+    let lookup: Lookup<'_> = &|name| match name.strip_prefix("public.") {
+        Some(name) => lookup(name),
+        None if public => lookup(name),
+        None => None,
+    };
     match statement {
         Statement::Query(query) => query::bind(query, lookup).map(Command::Query),
         Statement::Explain { .. } => crate::explain::bind(statement, lookup),
@@ -65,8 +73,9 @@ pub(crate) fn routine_scalar(
 
 /// The schema of the table `name` names.
 fn table(name: &ObjectName, lookup: Lookup<'_>) -> Result<(String, TableSchema), SqlError> {
-    let table = object_name(name)?;
-    let schema = lookup(&table).ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
+    let (table, qualified) = relation_parts(name)?;
+    let schema = if qualified { lookup(&format!("public.{table}")) } else { lookup(&table) };
+    let schema = schema.ok_or_else(|| SqlError::UnknownTable(name.to_string()))?;
     Ok((table, schema))
 }
 
@@ -78,6 +87,30 @@ fn row_table(name: &ObjectName, lookup: Lookup<'_>) -> Result<crate::catalog::Ta
         (table, TableSchema::Documents) => {
             Err(unsupported(format!("writes to the document table {table}")))
         }
+    }
+}
+
+/// Public is the only writable schema. Keep schema qualification distinct
+/// from quoted identifiers that happen to contain a dot.
+pub(crate) fn relation_parts(name: &ObjectName) -> Result<(String, bool), SqlError> {
+    use ObjectNamePart::Identifier;
+    match name.0.as_slice() {
+        [Identifier(id)] if !id.value.contains('.') => Ok((ident_name(id), false)),
+        [Identifier(schema), Identifier(id)]
+            if ident_name(schema) == "public" && !id.value.contains('.') =>
+        {
+            Ok((ident_name(id), true))
+        }
+        _ => Err(SqlError::UnknownTable(name.to_string())),
+    }
+}
+
+pub(crate) fn relation_name(name: &ObjectName) -> Result<String, SqlError> {
+    let (table, qualified) = relation_parts(name)?;
+    if qualified || crate::settings::current().search_path.public() {
+        Ok(table)
+    } else {
+        Err(SqlError::UnknownTable(table))
     }
 }
 

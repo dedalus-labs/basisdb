@@ -146,7 +146,12 @@ impl<D: Catalog + Kv> ExtendedQueryHandler for Handler<D> {
         if matches!(prepared.statement, Statement::Copy { .. }) {
             return super::copy::begin(&*self.db, client, &prepared.statement, transaction).await;
         }
-        if let Some(reply) = settings::apply(client, &prepared.statement, &mut transaction)? {
+        if let Some(reply) = settings::apply(
+            client,
+            &prepared.statement,
+            &mut transaction,
+            &portal.result_column_format,
+        )? {
             if matches!(transaction, Transaction::Open { .. }) {
                 client.session_extensions().insert(transaction);
             }

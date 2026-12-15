@@ -4,7 +4,7 @@
 //===----------------------------------------------------------------------===//
 
 //! Schema mutations share the row transaction and publish atomically.
-use crate::bind::{ddl::bind_column, object_name};
+use crate::bind::{ddl::bind_column, relation_name};
 use crate::catalog::{ColumnDefault, TableDesc};
 use crate::kv::{Kv, keys};
 use crate::rows::RowError;
@@ -30,7 +30,7 @@ pub(crate) fn ddl(
             let [target] = t.table_names.as_slice() else {
                 return Err(RowError::Unsupported("truncating multiple tables".into()).into());
             };
-            let name = object_name(&target.name).map_err(Error::from)?;
+            let name = relation_name(&target.name).map_err(Error::from)?;
             plan.require_table(&name)?;
             index::truncate(plan, &name)?;
             Tag::Truncate
@@ -53,7 +53,7 @@ pub(crate) fn ddl(
             table_type: None,
             end_token: _,
         }) => {
-            let name = object_name(name).map_err(Error::from)?;
+            let name = relation_name(name).map_err(Error::from)?;
             let key = keys::descriptor(&name);
             let seen =
                 plan.get(key.clone())?.ok_or_else(|| RowError::UndefinedTable(name.clone()))?;

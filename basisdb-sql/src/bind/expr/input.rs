@@ -120,6 +120,7 @@ fn validate_cast(from: LType, ty: LType, operand: &Expr) -> Result<(), SqlError>
         | (LType::Interval, LType::Time(_))
         | (LType::Oid, LType::Int4 | LType::Int | LType::Text)
         | (LType::Int2 | LType::Int4 | LType::Int, LType::Oid)
+        | (LType::Array(_), LType::Text)
         | (LType::Bytea, LType::Uuid)
         | (LType::Uuid, LType::Bytea)
         | (LType::Text, _)
@@ -151,6 +152,9 @@ fn validate_cast(from: LType, ty: LType, operand: &Expr) -> Result<(), SqlError>
 pub(super) fn implicit(expr: LExpr, ty: LType, source: &Expr) -> Result<LExpr, SqlError> {
     if ty == LType::Oid && expr.ty().is_integer() {
         return Ok(LExpr::Cast { expr: Box::new(expr), ty });
+    }
+    if let (LType::Array(element), LExpr::Lit(Literal::Text(text))) = (ty, &expr) {
+        return super::pg::array_input(text, element);
     }
     if ty.is_float() {
         match &expr {

@@ -32,6 +32,9 @@ pub(in crate::bind) fn unify(
     match (acc, next) {
         (LType::Unknown, ty) | (ty, LType::Unknown) => Ok(ty),
         (a, b) if a == b => Ok(a),
+        (LType::Oid, LType::Int4 | LType::Int2) | (LType::Int4 | LType::Int2, LType::Oid) => {
+            Ok(LType::Oid)
+        }
         (a, b) if a.is_integer() && b.is_integer() => Ok(a.wider(b)),
         (a, b) if is_numeric(a) && is_numeric(b) => {
             if a == LType::Double || b == LType::Double {

@@ -72,9 +72,55 @@ impl<'a> Execution<'a> {
         self.deliver(plan, None)
     }
 
+    /// UNION deduplicates across the entire result. Only the newly
+    /// admitted rows are visible to the next evaluation of the step.
+    fn recursive(
+        &mut self,
+        seed: &Arc<Logical>,
+        step: &Logical,
+        all: bool,
+    ) -> Result<Rows, RowError> {
+        let mut frontier = self.run(seed)?;
+        let mut result = Rows::new();
+        let mut seen = HashSet::new();
+        let mut rounds = 0;
+        loop {
+            let mut fresh = Vec::new();
+            for row in frontier {
+                if !all
+                    && !seen
+                        .insert(super::numeric::key(&row, seed.columns().iter().map(|c| c.1.ty()))?)
+                {
+                    continue;
+                }
+                super::join::check_size(result.len(), row.len())?;
+                result.push(row.clone());
+                fresh.push(row);
+            }
+            if fresh.is_empty() {
+                return Ok(result);
+            }
+            rounds += 1;
+            if rounds > 65_536 {
+                return Err(RowError::Limit("recursive steps"));
+            }
+            let mark = self.common.len();
+            self.common.push((seed.clone(), fresh));
+            let next = self.run(step);
+            self.common.truncate(mark);
+            frontier = next?;
+        }
+    }
+
     fn deliver(&mut self, plan: &Logical, prefix: Option<usize>) -> Result<Rows, RowError> {
         match plan {
             Logical::Unit => Ok(vec![Vec::new()]),
+            Logical::Expand { op, args, .. } => {
+                let values =
+                    args.iter().map(|arg| self.eval(arg, &[])).collect::<Result<Vec<_>, _>>()?;
+                op.rows(&values, prefix, |table| (self.read)(table, None))
+            }
+            Logical::Recursive { seed, step, all } => self.recursive(seed, step, *all),
             Logical::Common(binding) => {
                 if let Some((_, rows)) = self.common.iter().find(|(p, _)| Arc::ptr_eq(p, binding)) {
                     return Ok(rows.clone());

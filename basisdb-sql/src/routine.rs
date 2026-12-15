@@ -23,7 +23,7 @@ use crate::rows::RowError;
 use crate::session::{Output, Tag};
 use crate::write::Plan;
 use crate::{SqlError, bind};
-pub(crate) use format::format;
+pub(crate) use format::{format, quote};
 pub(crate) use program::Program;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -65,8 +65,10 @@ pub(crate) fn lookup(name: &str, arity: usize) -> Result<Option<Arc<Program>>, S
     Ok(Some(program))
 }
 
+const ROUTINES: &[u8] = b"sql/f/";
+
 fn key(name: &str) -> Vec<u8> {
-    [b"sql/f/", name.as_bytes()].concat()
+    [ROUTINES, name.as_bytes()].concat()
 }
 
 pub(crate) fn load(plan: &mut Plan<'_>, statement: &Statement) -> Result<Definitions, RowError> {
@@ -101,6 +103,23 @@ fn decode(value: &Value) -> Result<(Vec<String>, &str), RowError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((names, source))
+}
+
+pub(crate) struct Definition {
+    pub name: String,
+    pub source: String,
+    pub arguments: Vec<String>,
+}
+
+pub(crate) fn catalog(plan: &mut Plan<'_>) -> Result<Vec<Definition>, RowError> {
+    let mut functions = Vec::new();
+    for record in plan.scan(basisdb_mvcc::txn::prefix_range(ROUTINES.to_vec()))? {
+        let name = std::str::from_utf8(&record.key[ROUTINES.len()..])
+            .map_err(|_| RowError::Corrupt("invalid function name".into()))?;
+        let (arguments, source) = decode(&record.record.value)?;
+        functions.push(Definition { name: name.into(), source: source.into(), arguments });
+    }
+    Ok(functions)
 }
 
 pub(crate) fn ddl(plan: &mut Plan<'_>, statement: &Statement) -> Result<Option<Output>, RowError> {

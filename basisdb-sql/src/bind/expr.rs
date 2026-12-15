@@ -10,6 +10,7 @@ mod call;
 mod input;
 mod membership;
 mod pg;
+pub(super) use pg::unnest;
 mod temporal;
 mod types;
 mod window;
@@ -83,6 +84,22 @@ impl<'a> Exprs<'a> {
                 ) =>
             {
                 self.bind(expr)
+            }
+            Expr::Array(array) => self.array(&array.elem),
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                let a = self.bind(left)?;
+                let b = self.bind_as(right, a.ty())?;
+                let a = input::implicit(a, b.ty(), left)?;
+                let b = input::implicit(b, a.ty(), right)?;
+                if !is_compatible(a.ty(), b.ty()) {
+                    return Err(unsupported("incompatible IS DISTINCT FROM arguments"));
+                }
+                let negated = matches!(expr, Expr::IsNotDistinctFrom(..));
+                let op = crate::catalog::pg::Builtin::Distinct { negated };
+                Ok(LExpr::Call {
+                    function: crate::logical::Function::Catalog(op),
+                    args: vec![a, b],
+                })
             }
             Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => {
                 self.any_eq(left, right)
@@ -328,7 +345,16 @@ impl<'a> Exprs<'a> {
             ty = unify("CASE", ty, then.ty())?;
             arms.push((when, then));
         }
-        let mut otherwise = otherwise.map(|e| self.bind(e)).transpose()?;
+        let mut otherwise = otherwise
+            .map(|e| {
+                let value = self.bind(e)?;
+                if matches!(ty, LType::Array(_)) {
+                    input::implicit(value, ty, e)
+                } else {
+                    Ok(value)
+                }
+            })
+            .transpose()?;
         if let Some(e) = &otherwise {
             ty = unify("CASE", ty, e.ty())?;
         }
@@ -377,7 +403,10 @@ impl<'a> Exprs<'a> {
 
 /// A common output slot must have the same representation on every path.
 pub(super) fn coerce(expr: &mut LExpr, ty: LType) {
-    if (ty.is_float() || ty == LType::Numeric) && expr.ty() != ty && expr.ty() != LType::Unknown {
+    if (ty.is_float() || matches!(ty, LType::Numeric | LType::Oid))
+        && expr.ty() != ty
+        && expr.ty() != LType::Unknown
+    {
         let input = std::mem::replace(expr, LExpr::Lit(Literal::Null));
         *expr = LExpr::Cast { expr: Box::new(input), ty };
     }

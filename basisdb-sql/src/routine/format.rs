@@ -41,7 +41,7 @@ pub(super) fn text(value: &Value, ty: LType) -> Result<String, RowError> {
     })
 }
 
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let quoted = text.replace('\'', "''");
     if quoted.contains('\\') {
         format!("E'{}'", quoted.replace('\\', "\\\\"))

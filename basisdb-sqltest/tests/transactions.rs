@@ -386,3 +386,80 @@ async fn reject_the_whole_message_after_a_duplicate() -> Result<()> {
     assert_eq!(labels(&b).await?, ["first", "second"]);
     Ok(())
 }
+
+/// A dump can keep reading its original descriptor and rows while another
+/// connection modifies and even replaces the live table.
+#[tokio::test]
+async fn a_read_only_dump_pins_the_relation_and_its_contents() -> Result<()> {
+    use futures::{TryStreamExt, pin_mut};
+
+    let (_, reader, writer) = setup().await?;
+    writer.batch_execute(CREATE).await?;
+    writer.batch_execute("INSERT INTO items VALUES (1,'original')").await?;
+    reader
+        .batch_execute("BEGIN; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await?;
+    reader.batch_execute("LOCK TABLE public.items IN ACCESS SHARE MODE").await?;
+    let row = reader.query_one("SELECT current_setting('transaction_read_only'), current_setting('transaction_isolation')", &[]).await?;
+    assert_eq!(row.try_get::<_, &str>(0)?, "on");
+    assert_eq!(row.try_get::<_, &str>(1)?, "repeatable read");
+    writer.batch_execute("DROP TABLE items; CREATE TABLE items (replacement BIGINT)").await?;
+    assert_eq!(labels(&reader).await?, ["original"]);
+    let stream = reader.copy_out("COPY public.items (id, label) TO STDOUT").await?;
+    pin_mut!(stream);
+    let mut bytes = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        bytes.extend_from_slice(&row);
+    }
+    assert_eq!(bytes, b"1\toriginal\n");
+    reader.batch_execute("COMMIT; SELECT replacement FROM items").await?;
+    refused(&reader, "LOCK TABLE public.items IN ACCESS SHARE MODE", "25P01").await;
+    reader.batch_execute("BEGIN").await?;
+    refused(&reader, "LOCK TABLE public.unknown IN ACCESS SHARE MODE", "42P01").await;
+    reader.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_rejects_writes_before_reserving_identity_values() -> Result<()> {
+    let (_, db, _) = setup().await?;
+    db.batch_execute("CREATE TABLE ids(id BIGSERIAL PRIMARY KEY, label TEXT)").await?;
+    let insert = db.prepare("INSERT INTO ids (label) VALUES ($1)").await?;
+    for command in [
+        "INSERT INTO ids (label) VALUES ('x')",
+        "UPDATE ids SET label='x'",
+        "DELETE FROM ids",
+        "SELECT * FROM ids FOR UPDATE",
+        "CREATE TABLE unwanted (n INT)",
+        "TRUNCATE ids",
+        "DROP TABLE ids",
+    ] {
+        db.batch_execute("BEGIN READ ONLY").await?;
+        refused(&db, command, "25006").await;
+        refused(&db, "SELECT 1", "25P02").await;
+        db.batch_execute("ROLLBACK").await?;
+    }
+    db.batch_execute("BEGIN; SET TRANSACTION READ ONLY").await?;
+    let error = db.execute(&insert, &[&"prepared"]).await.expect_err("read-only prepared write");
+    assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("25006"));
+    db.batch_execute("ROLLBACK; BEGIN READ ONLY").await?;
+    let Err(error) = db.copy_in::<_, &[u8]>("COPY ids(label) FROM STDIN").await else {
+        return Err("COPY must fail before accepting data".into());
+    };
+    assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("25006"));
+    db.batch_execute("ROLLBACK").await?;
+    db.execute(&insert, &[&"first"]).await?;
+    assert_eq!(db.query_one("SELECT id FROM ids", &[]).await?.try_get::<_, i64>(0)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_cannot_be_disabled_after_the_first_query() -> Result<()> {
+    let (_, db, _) = setup().await?;
+    db.batch_execute("BEGIN READ ONLY; SELECT 1").await?;
+    refused(&db, "SET TRANSACTION READ WRITE", "25001").await;
+    db.batch_execute("ROLLBACK; BEGIN READ ONLY; RESET ALL").await?;
+    refused(&db, CREATE, "25006").await;
+    db.batch_execute("ROLLBACK").await?;
+    Ok(())
+}

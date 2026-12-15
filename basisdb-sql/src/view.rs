@@ -18,7 +18,7 @@ use sqlparser::ast::{
     CreateTableOptions, CreateView, ObjectType, Query, SetExpr, Statement, TableFactor,
 };
 
-use crate::bind::{ddl::check_table_name, object_name};
+use crate::bind::ddl::check_table_name;
 use crate::catalog::{ColumnDesc, TableSchema};
 use crate::error::unsupported;
 use crate::logical::{LType, Logical};
@@ -65,7 +65,7 @@ pub(crate) fn ddl(
             let [name] = names.as_slice() else {
                 return Err(Error::from(unsupported("dropping multiple views")).into());
             };
-            let name = object_name(name).map_err(Error::from)?;
+            let name = bind::relation_name(name).map_err(Error::from)?;
             if let Some(record) = plan.get(key(&name))? {
                 check_drop(plan, &name, "view")?;
                 plan.delete(&record);
@@ -119,7 +119,7 @@ fn create(
     {
         return Err(RowError::DuplicateTable(name));
     }
-    let (logical, base) = projection(plan, query, BTreeSet::new())?;
+    let (logical, base) = projection(plan, query, BTreeSet::new(), false)?;
     let mut aliases = BTreeSet::new();
     for (column, _) in logical.columns() {
         if !aliases.insert(column) {
@@ -146,6 +146,7 @@ fn projection(
     plan: &mut Plan<'_>,
     query: &Query,
     mut path: BTreeSet<String>,
+    stored: bool,
 ) -> Result<(Logical, Option<Source>), RowError> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(unsupported("views over set expressions").into());
@@ -159,7 +160,9 @@ fn projection(
             let TableFactor::Table { name, args: None, .. } = &item.relation else {
                 return Err(unsupported("this view source").into());
             };
-            let name = object_name(name)?;
+            // A stored dependency was resolved at CREATE VIEW time.
+            let name =
+                if stored { bind::relation_parts(name)?.0 } else { bind::relation_name(name)? };
             let schema = if let Some(desc) = plan.describe(&name)? {
                 TableSchema::Rows(desc)
             } else {
@@ -176,7 +179,10 @@ fn projection(
         }
         _ => return Err(unsupported("views over joins").into()),
     };
-    let lookup = |name: &str| base.as_ref().filter(|s| s.name == name).map(|s| s.schema.clone());
+    let lookup = |name: &str| {
+        let name = name.strip_prefix("public.").unwrap_or(name);
+        base.as_ref().filter(|s| s.name == name).map(|s| s.schema.clone())
+    };
     let logical = bind::query::bind(query, &lookup)?;
     Ok((logical, base))
 }
@@ -202,7 +208,7 @@ fn decode(
     let (Some(Statement::Query(query)), None) = (statements.next(), statements.next()) else {
         return Err(RowError::Corrupt("invalid stored view query".into()));
     };
-    let (logical, base) = projection(plan, &query, path)?;
+    let (logical, base) = projection(plan, &query, path, true)?;
     match (source, &base) {
         (Value::Str(expected), Some(table)) if table.name == *expected => {}
         (Value::Null, None) => {}
@@ -215,7 +221,11 @@ fn decode(
 }
 
 pub(crate) fn lookup(plan: &mut Plan<'_>, name: &str) -> Result<Option<TableSchema>, RowError> {
-    lookup_in(plan, name, BTreeSet::new())
+    let schema = lookup_in(plan, name, BTreeSet::new())?;
+    if schema.is_some() && crate::settings::current().restrictions.views {
+        return Err(RowError::Unsupported("a view under restrict_nonsystem_relation_kind".into()));
+    }
+    Ok(schema)
 }
 
 fn lookup_in(
@@ -244,6 +254,7 @@ pub(crate) fn check_drop(
 }
 
 pub(crate) struct View {
+    pub base: Option<String>,
     pub name: String,
     pub columns: Vec<ColumnDesc>,
     pub definition: String,
@@ -267,7 +278,12 @@ pub(crate) fn catalog(plan: &mut Plan<'_>) -> Result<Vec<View>, RowError> {
                 max_chars: None,
             })
             .collect();
-        rows.push(View { name: name.into(), columns, definition });
+        let base = match parts(&record.record.value)?.0 {
+            Value::Str(name) => Some(name.clone()),
+            Value::Null => None,
+            _ => return Err(RowError::Corrupt("invalid view dependency".into())),
+        };
+        rows.push(View { name: name.into(), base, columns, definition });
     }
     Ok(rows)
 }

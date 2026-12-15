@@ -8,6 +8,10 @@
 /// A statement that fails while it reads or computes rows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
+    #[error(r#"unrecognized configuration parameter "{0}""#)]
+    UnknownSetting(String),
+    #[error(r#"invalid value for parameter "{name}": "{value}""#)]
+    InvalidSetting { name: &'static str, value: String },
     #[error(transparent)]
     Interval(#[from] crate::interval::IntervalError),
     #[error(transparent)]
@@ -62,6 +66,8 @@ impl RowError {
     /// The Postgres error code a client sees.
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            Self::UnknownSetting(_) => "42704",
+            Self::InvalidSetting { .. } => "22023",
             Self::Interval(e) => e.sqlstate(),
             Self::Bit(e) => e.sqlstate(),
             Self::Read(e) => e.sqlstate(),

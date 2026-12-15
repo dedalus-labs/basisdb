@@ -242,6 +242,40 @@ pub(crate) fn convert(value: Value, from: LType, to: LType) -> Result<Value, Row
     let from =
         if from == LType::Numeric && matches!(value, Value::Int(_)) { LType::Int } else { from };
     Ok(match (value, from, to) {
+        (Value::List(values), LType::Array(element), LType::Text) => {
+            let mut fields = Vec::with_capacity(values.len());
+            for v in values {
+                let token = match v {
+                    Value::Null => "NULL".into(),
+                    Value::Str(s)
+                        if s.is_empty()
+                            || s.eq_ignore_ascii_case("NULL")
+                            || s.contains([',', '{', '}', '"', '\\'])
+                            || s.chars().any(char::is_whitespace) =>
+                    {
+                        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                        format!("\"{escaped}\"")
+                    }
+                    Value::Str(s) => s,
+                    Value::Int(n) => n.to_string(),
+                    Value::Bool(b) => {
+                        if b {
+                            "t".into()
+                        } else {
+                            "f".into()
+                        }
+                    }
+                    _ => {
+                        return Err(RowError::Corrupt(format!(
+                            "invalid {} array",
+                            element.scalar()
+                        )));
+                    }
+                };
+                fields.push(token);
+            }
+            Value::Str(format!("{{{}}}", fields.join(",")))
+        }
         (Value::Str(s), LType::Numeric, target) if target.is_integer() => {
             use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
             let n = s

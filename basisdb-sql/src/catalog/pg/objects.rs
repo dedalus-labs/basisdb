@@ -5,7 +5,10 @@
 
 //! Derive names and attributes from the transaction's visible descriptors.
 
-use super::{Bool, CATALOG, Int, Null, PUBLIC, RELATIONS, RowError, Rows, Str, Value, types};
+mod dependencies;
+use super::{
+    Bool, CATALOG, Int, Null, OWNER, PUBLIC, RowError, Rows, Str, Value, schema::RELATIONS, types,
+};
 use crate::catalog::{ColumnDefault, ColumnDesc, TableDesc};
 use crate::{index, kv::keys, write::Plan};
 use std::collections::BTreeSet;
@@ -23,10 +26,32 @@ struct Index {
     hashed: bool,
     unique: bool,
     keys: Vec<(ColumnDesc, bool)>,
+    positions: Vec<i16>,
     predicate: String,
 }
 
 impl Index {
+    fn row(&self) -> Result<Vec<Value>, RowError> {
+        let count = i16::try_from(self.positions.len())
+            .map_err(|_| RowError::Overflow("index width".into()))?;
+        let keys = self.positions.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+        Ok(vec![
+            Int(object_id(&self.name)),
+            Int(object_id(&self.table)),
+            Bool(self.primary),
+            Bool(self.unique),
+            Bool(false),
+            Bool(true),
+            Bool(false),
+            Str(keys),
+            Null,
+            Int(count.into()),
+            Int(count.into()),
+            Bool(false),
+            Bool(true),
+        ])
+    }
+
     fn definition(&self) -> String {
         let unique = if self.unique { "UNIQUE " } else { "" };
         let keys = self
@@ -75,19 +100,28 @@ pub(super) fn object_id(name: &str) -> i64 {
     i64::from(u32::from_be_bytes([a, b, c, d]) % 2_147_467_647) + 16_384
 }
 
-fn class(name: &str, kind: &str, indexed: bool, method: i64) -> Vec<Value> {
-    relation(name, object_id(name), PUBLIC, kind, indexed, method)
+fn positions(columns: &[usize]) -> Result<Vec<i16>, RowError> {
+    columns
+        .iter()
+        .map(|index| {
+            i16::try_from(index + 1).map_err(|_| RowError::Overflow("key position".into()))
+        })
+        .collect()
 }
 
 fn relation(
     name: &str,
-    id: i64,
-    namespace: i64,
+    fixed: Option<i64>,
     kind: &str,
     indexed: bool,
     method: i64,
-) -> Vec<Value> {
-    vec![
+    width: usize,
+) -> Result<Vec<Value>, RowError> {
+    let id = fixed.unwrap_or_else(|| object_id(name));
+    let namespace = if fixed.is_some() { CATALOG } else { PUBLIC };
+    let reltype = if kind == "i" || fixed.is_some() { 0 } else { id };
+    let width = i16::try_from(width).map_err(|_| RowError::Overflow("relation width".into()))?;
+    Ok(vec![
         Int(id),
         Int(namespace),
         Str(name.into()),
@@ -102,12 +136,24 @@ fn relation(
         Int(0),
         Int(0),
         Str("p".into()),
-        Str("d".into()),
+        Str(if kind == "r" { "d" } else { "n" }.into()),
         Int(method),
         Int(0),
         Null,
+        Int(OWNER),
+        Int(reltype),
+        // No page statistics or heap transaction IDs exist in this engine.
+        Int(0),
+        Value::Float(basisdb_mvcc::OrderedF64::new(-1.0)),
+        Int(0),
+        Int(0),
         Null,
-    ]
+        Int(0),
+        Null,
+        Bool(true),
+        Int(0),
+        Int(width.into()),
+    ])
 }
 
 impl Objects {
@@ -126,6 +172,7 @@ impl Objects {
                     primary: true,
                     hashed: false,
                     unique: true,
+                    positions: positions(&desc.primary_key)?,
                     keys,
                     predicate: String::new(),
                 });
@@ -151,6 +198,7 @@ impl Objects {
                 primary: false,
                 hashed: index.hashed,
                 unique: index.unique,
+                positions: positions(&index.columns)?,
                 keys: columns,
                 predicate,
             });
@@ -170,6 +218,34 @@ impl Objects {
         Ok(Self { tables, views, indexes })
     }
 
+    fn classes(&self) -> Result<Rows, RowError> {
+        let mut rows = vec![];
+        for catalog in RELATIONS {
+            if let Some(id) = catalog.oid {
+                rows.push(relation(
+                    catalog.name,
+                    Some(id),
+                    "r",
+                    false,
+                    2,
+                    catalog.columns.len() - 1,
+                )?);
+            }
+        }
+        for table in &self.tables {
+            let indexed = self.indexes.iter().any(|i| i.table == table.name);
+            rows.push(relation(&table.name, None, "r", indexed, 2, table.columns.len())?);
+        }
+        for view in &self.views {
+            rows.push(relation(&view.name, None, "v", false, 0, view.columns.len())?);
+        }
+        for index in &self.indexes {
+            let method = if index.hashed { 405 } else { 403 };
+            rows.push(relation(&index.name, None, "i", false, method, index.keys.len())?);
+        }
+        Ok(rows)
+    }
+
     pub(super) fn rows(&self, table: &str) -> Result<Rows, RowError> {
         Ok(match table {
             "pg_views" => self
@@ -179,40 +255,18 @@ impl Objects {
                     vec![
                         Str("public".into()),
                         Str(view.name.clone()),
-                        Null,
+                        Str(crate::settings::current().role),
                         Str(view.definition.clone()),
                     ]
                 })
                 .collect(),
-            "pg_class" => RELATIONS
-                .iter()
-                .map(|&(oid, name)| relation(name, oid, CATALOG, "r", false, 2))
-                .chain(self.tables.iter().map(|t| {
-                    class(&t.name, "r", self.indexes.iter().any(|i| i.table == t.name), 2)
-                }))
-                .chain(self.views.iter().map(|v| class(&v.name, "v", false, 0)))
-                .chain(
-                    self.indexes
-                        .iter()
-                        .map(|i| class(&i.name, "i", false, if i.hashed { 405 } else { 403 })),
-                )
-                .collect(),
+            "pg_class" => self.classes()?,
+            "pg_type" => self.types(),
+            "pg_depend" => self.dependencies()?,
+            "pg_rewrite" => self.rules(),
+            "pg_sequence" => self.sequences()?,
             "pg_attribute" | "pg_attrdef" => self.attributes(table == "pg_attrdef")?,
-            "pg_index" => self
-                .indexes
-                .iter()
-                .map(|i| {
-                    vec![
-                        Int(object_id(&i.name)),
-                        Int(object_id(&i.table)),
-                        Bool(i.primary),
-                        Bool(i.unique),
-                        Bool(false),
-                        Bool(true),
-                        Bool(false),
-                    ]
-                })
-                .collect(),
+            "pg_index" => self.indexes.iter().map(Index::row).collect::<Result<_, _>>()?,
             "pg_indexes" => self
                 .indexes
                 .iter()
@@ -280,7 +334,12 @@ impl Objects {
                     .map_err(|_| RowError::Overflow("column number".into()))?);
                 if defaults {
                     if let Some(text) = types::expression(col) {
-                        rows.push(vec![oid.clone(), number, Str(text)]);
+                        rows.push(vec![
+                            oid.clone(),
+                            number,
+                            Str(text),
+                            Int(dependencies::default_id(name, &col.name)),
+                        ]);
                     }
                     continue;
                 }
@@ -289,12 +348,13 @@ impl Objects {
         }
         // Indexes are relations, with columns numbered by key order.
         if !defaults {
-            for &(id, name) in RELATIONS {
-                let columns = super::columns(name).ok_or_else(|| {
-                    RowError::Corrupt(format!("missing catalog schema for {name}"))
-                })?;
-                for (position, &(column, ty)) in columns.iter().enumerate() {
-                    let number = i64::try_from(position + 1)
+            for relation in RELATIONS {
+                let Some(id) = relation.oid else { continue };
+                for (idx, &(column, ty)) in relation.columns.iter().enumerate() {
+                    if column == "tableoid" {
+                        continue;
+                    }
+                    let number = i64::try_from(idx + 1)
                         .map_err(|_| RowError::Overflow("catalog column number".into()))?;
                     let desc = ColumnDesc {
                         name: column.to_owned(),
@@ -321,6 +381,9 @@ impl Objects {
 
 fn attribute(oid: Value, number: Value, col: &ColumnDesc, index: bool) -> Vec<Value> {
     let (ty, modifier) = types::pg_type(col);
+    let layout = types::layout(&ty);
+    let generated =
+        if !index && matches!(col.default, Some(ColumnDefault::Generated(_))) { "s" } else { "" };
     let identity = if !index && col.default == Some(ColumnDefault::Identity) { "d" } else { "" };
     vec![
         oid,
@@ -332,8 +395,18 @@ fn attribute(oid: Value, number: Value, col: &ColumnDesc, index: bool) -> Vec<Va
         Bool(!index && col.not_null),
         Int(types::collation(&ty)),
         Str(identity.into()),
+        Str(generated.into()),
+        Bool(false),
+        Int(-1),
+        Str(layout.storage.into()),
+        Int(layout.length),
+        Str(layout.alignment.into()),
+        Bool(true),
+        Null,
+        Null,
         Str(String::new()),
         Bool(false),
+        Null,
     ]
 }
 

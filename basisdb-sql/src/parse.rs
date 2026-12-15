@@ -59,6 +59,7 @@ fn parse_sql(sql: &str) -> Result<(Vec<Statement>, bool), SqlError> {
         true
     });
     let mut normalized = normalize_keywords(tokens);
+    normalize_equality(&mut normalized);
     normalize_precision(&mut normalized);
     normalize_time_zone(&mut normalized);
     // A nested predicate group consumes multiple parser frames.
@@ -69,6 +70,43 @@ fn parse_sql(sql: &str) -> Result<(Vec<Statement>, bool), SqlError> {
         .map(|statements| (statements, concurrent_drop))
         .map_err(|e| SqlError::Syntax(e.to_string()))
 }
+/// sqlparser accepts an OPERATOR expression but refuses it before ANY.
+/// Resolve the built-in equality token, retaining all other operators.
+fn normalize_equality(tokens: &mut [sqlparser::tokenizer::TokenWithSpan]) {
+    use sqlparser::tokenizer::Whitespace;
+    let mut indices = [0usize; 6];
+    let mut count = 0;
+    for i in 0..tokens.len() {
+        if matches!(tokens[i].token, Token::Whitespace(_)) {
+            continue;
+        }
+        let expected = match count {
+            0 => matches!(&tokens[i].token,Token::Word(w) if w.keyword==Keyword::OPERATOR),
+            1 => tokens[i].token == Token::LParen,
+            2 => {
+                matches!(&tokens[i].token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("pg_catalog"))
+            }
+            3 => tokens[i].token == Token::Period,
+            4 => tokens[i].token == Token::Eq,
+            _ => tokens[i].token == Token::RParen,
+        };
+        if !expected {
+            count = 0;
+            continue;
+        }
+        indices[count] = i;
+        count += 1;
+        if count == indices.len() {
+            for pos in indices {
+                if pos != indices[4] {
+                    tokens[pos].token = Token::Whitespace(Whitespace::Space);
+                }
+            }
+            count = 0;
+        }
+    }
+}
+
 fn normalize_keywords(
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
 ) -> Vec<sqlparser::tokenizer::TokenWithSpan> {

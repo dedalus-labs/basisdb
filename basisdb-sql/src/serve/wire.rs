@@ -26,6 +26,7 @@ pub(crate) fn datatype(ty: LType) -> Type {
     match ty {
         LType::Json => Type::JSON,
         LType::Array(element) => match element {
+            Element::Oid => Type::OID_ARRAY,
             Element::Int2 => Type::INT2_ARRAY,
             Element::Int4 => Type::INT4_ARRAY,
             Element::Int8 => Type::INT8_ARRAY,
@@ -247,6 +248,9 @@ fn encode_array(encoder: &mut impl Encoder, values: &[Value], ty: &Type) -> Resu
         _ => None,
     };
     match *ty {
+        Type::OID_ARRAY => {
+            encoder.encode_field(&elements(values, |v| u32::try_from(int(v)?).ok())?)?;
+        }
         Type::INT2_ARRAY => {
             encoder.encode_field(&elements(values, |v| i16::try_from(int(v)?).ok())?)?;
         }

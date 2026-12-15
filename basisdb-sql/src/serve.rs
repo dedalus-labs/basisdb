@@ -68,6 +68,12 @@ pub enum CatalogError {
 /// A statement that fails after it lowers.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    #[error("cannot execute {0} in a read-only transaction")]
+    ReadOnly(&'static str),
+    #[error("{0} can only be used in transaction blocks")]
+    OutsideTransaction(&'static str),
+    #[error("transaction characteristics must be set before any query")]
+    TransactionStarted,
     /// The connection requires a rollback after an earlier error.
     #[error("The transaction is aborted. Roll it back before continuing.")]
     Aborted,
@@ -94,7 +100,9 @@ impl ServeError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             Self::Aborted => "25P02",
-            Self::Nested => "25001",
+            Self::Nested | Self::TransactionStarted => "25001",
+            Self::OutsideTransaction(_) => "25P01",
+            Self::ReadOnly(_) => "25006",
             Self::Sql(e) => e.sqlstate(),
             Self::Catalog(CatalogError::Unavailable(_)) => "57P03",
             Self::Execute(ExecError::TooManyRows { .. }) => "54000",
@@ -216,7 +224,9 @@ impl<D: Catalog + Kv> SimpleQueryHandler for Handler<D> {
                 }
             }
             let committing = matches!(statement, sqlparser::ast::Statement::Commit { .. });
-            if let Some(reply) = settings::apply(client, &statement, &mut transaction)? {
+            if let Some(reply) =
+                settings::apply(client, &statement, &mut transaction, &Format::UnifiedText)?
+            {
                 responses.push(reply);
                 continue;
             }

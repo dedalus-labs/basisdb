@@ -45,6 +45,7 @@ impl WindowFunction {
 /// Element types for transient one-dimensional SQL arrays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Element {
+    Oid,
     Int2,
     Int4,
     Int8,
@@ -55,6 +56,7 @@ pub enum Element {
 impl Element {
     pub(crate) fn scalar(self) -> LType {
         match self {
+            Self::Oid => LType::Oid,
             Self::Int2 => LType::Int2,
             Self::Int4 => LType::Int4,
             Self::Int8 => LType::Int,

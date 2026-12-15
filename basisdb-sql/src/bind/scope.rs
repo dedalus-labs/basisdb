@@ -110,6 +110,24 @@ fn scan(
     sibling: Option<&Scope<'_>>,
     outer: Option<&Scope<'_>>,
 ) -> Result<(Logical, Vec<Field>), SqlError> {
+    if let TableFactor::UNNEST {
+        alias,
+        array_exprs,
+        with_offset: false,
+        with_offset_alias: None,
+        with_ordinality: false,
+    } = relation
+    {
+        let [item] = array_exprs.as_slice() else {
+            return Err(unsupported("multiple UNNEST arguments"));
+        };
+        let scope = Scope { lookup: Some(lookup), outer, ..Scope::default() };
+        let array = Exprs::row(&scope, "UNNEST").bind(item)?;
+        let expr = super::expr::unnest(array)?;
+        let label = alias.as_ref().map_or_else(|| "unnest".into(), |a| ident_name(&a.name));
+        let plan = Logical::Project { input: Box::new(Logical::Unit), exprs: vec![(label, expr)] };
+        return named_plan(plan, alias.as_ref(), "unnest");
+    }
     if let TableFactor::NestedJoin { table_with_joins, alias } = relation {
         let (plan, mut scope) =
             bind(std::slice::from_ref(table_with_joins.as_ref()), lookup, outer)?;
@@ -249,6 +267,25 @@ fn table_function(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut binder = Exprs::row(scope, "FROM");
+    if let ("pg_options_to_table", [sqlparser::ast::FunctionArgExpr::Expr(input)]) =
+        (name.as_str(), args.as_slice())
+    {
+        let input = binder.bind(input)?;
+        if !matches!(input.ty(), LType::Array(crate::logical::Element::Text) | LType::Unknown) {
+            return Err(unsupported("options require text[]"));
+        }
+        let columns = ["option_name", "option_value"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.into(), LExpr::Column { index, ty: LType::Text }))
+            .collect();
+        let plan = Logical::Expand {
+            op: crate::catalog::pg::Builtin::Options,
+            args: vec![input],
+            columns,
+        };
+        return named_plan(plan, alias, &name);
+    }
     let expr = match binder.pg_function(&name, &args)? {
         Some(expr) => expr,
         None => binder

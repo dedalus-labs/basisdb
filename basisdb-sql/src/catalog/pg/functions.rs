@@ -12,6 +12,14 @@ use super::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Builtin {
+    Database,
+    Encoding,
+    SharedDescription,
+    Procedure,
+    GetConfig,
+    SetConfig,
+    Schemas,
+    InRecovery,
     Visible,
     Ancestors,
     Root,
@@ -19,6 +27,17 @@ pub enum Builtin {
     Statistics,
     Series(LType),
     AnyEq,
+    Options,
+    Unnest(crate::logical::Element),
+    Array(crate::logical::Element),
+    Remove(crate::logical::Element),
+    NameByte,
+    Distinct { negated: bool },
+    QuoteIdent,
+    QuoteLiteral,
+    Substr,
+    Trigger,
+    AclDefault,
     Upper,
     At,
     IntArray,
@@ -31,6 +50,7 @@ pub enum Builtin {
     User,
     Relation,
     Namespace,
+    NamespaceOid,
     Type,
     Regex,
 }
@@ -38,16 +58,24 @@ pub enum Builtin {
 impl Builtin {
     pub(crate) fn ty(&self) -> LType {
         match self {
-            Self::Visible | Self::Regex | Self::AnyEq | Self::Publishable => LType::Bool,
+            Self::Distinct { .. }
+            | Self::InRecovery
+            | Self::Visible
+            | Self::Regex
+            | Self::AnyEq
+            | Self::Publishable => LType::Bool,
+            Self::AclDefault | Self::Schemas => LType::Array(crate::logical::Element::Text),
+            Self::Unnest(e) => e.scalar(),
+            Self::Array(e) | Self::Remove(e) => LType::Array(*e),
             Self::Series(ty) => *ty,
-            Self::Ancestors | Self::Root | Self::Relation => LType::Oid,
+            Self::NamespaceOid | Self::Ancestors | Self::Root | Self::Relation => LType::Oid,
             Self::At | Self::Upper => LType::Int4,
             _ => LType::Text,
         }
     }
 
     pub(crate) fn returns_set(&self) -> bool {
-        matches!(self, Self::Series(_) | Self::Ancestors)
+        matches!(self, Self::Series(_) | Self::Ancestors | Self::Unnest(_))
     }
 
     pub(crate) fn rows(
@@ -60,6 +88,24 @@ impl Builtin {
             return Ok(Vec::new());
         }
         match (self, values) {
+            (Self::Unnest(_), [Value::List(values)]) => Ok(values
+                .iter()
+                .take(limit.unwrap_or(values.len()))
+                .map(|v| vec![v.clone()])
+                .collect()),
+            (Self::Options, [Value::List(values)]) => values
+                .iter()
+                .take(limit.unwrap_or(values.len()))
+                .map(|item| {
+                    let Str(text) = item else {
+                        return Err(RowError::Unsupported("non-text option".into()));
+                    };
+                    let (k, v) = text
+                        .split_once('=')
+                        .map_or((text.as_str(), Null), |(k, v)| (k, Str(v.into())));
+                    Ok(vec![Str(k.into()), v])
+                })
+                .collect(),
             (Self::Series(ty), args) => {
                 let values = series(*ty, args, limit)?;
                 Ok(values.into_iter().map(|n| vec![Int(n)]).collect())
@@ -105,11 +151,68 @@ impl Builtin {
         values: &[Value],
         mut read: impl FnMut(&str) -> Result<Rows, RowError>,
     ) -> Result<Value, RowError> {
+        match (self, values) {
+            (Self::Array(_), values) => return Ok(Value::List(values.to_vec())),
+            (Self::Remove(_), [Value::List(v), key]) => {
+                return Ok(Value::List(v.iter().filter(|x| *x != key).cloned().collect()));
+            }
+
+            _ => {}
+        }
+        if let (Self::SetConfig, [Str(name), value, Bool(local)]) = (self, values) {
+            let setting = match value {
+                Str(s) => Some(s.as_str()),
+                Null => None,
+                _ => return Err(RowError::Unsupported("non-text setting".into())),
+            };
+            return crate::settings::set(name, setting, *local);
+        }
         if values.contains(&Null) && !matches!(self, Self::FormatType) {
             return Ok(Null);
         }
         let answer = match (self, values) {
-            (Self::Visible, [id]) => Bool(read("pg_class")?.iter().any(|row| row[0] == *id)),
+            (Self::Encoding, [Int(6)]) => Str("UTF8".into()),
+            // There is no COMMENT ON for shared objects yet.
+            (Self::SharedDescription, [Int(_), Str(_)]) => Null,
+            (Self::Database, []) => Str(crate::settings::current().database),
+            (Self::QuoteIdent, [Str(s)]) => Str(identifier(s)),
+            (Self::QuoteLiteral, [Str(s)]) => Str(crate::routine::quote(s)),
+            (Self::Substr, [Str(s), Int(pos), rest @ ..]) => substring(s, *pos, rest)?,
+            (Self::NameByte, [Str(s), Int(index)]) => usize::try_from(*index)
+                .ok()
+                .and_then(|i| s.as_bytes().get(i))
+                .map_or(Null, |&b| Str(char::from(b).to_string())),
+            (Self::Trigger, [id, ..]) => {
+                if read("pg_trigger")?.iter().any(|row| row.first() == Some(id)) {
+                    return Err(RowError::Unsupported("trigger definition".into()));
+                }
+                Null
+            }
+            (Self::AclDefault, [Str(kind), Int(id)]) => acl(kind, *id, &read("pg_roles")?)?,
+            (Self::Procedure, [Int(id)]) => match *id {
+                0 => Str("-".into()),
+                3 => Str("heap_tableam_handler".into()),
+                330 => Str("bthandler".into()),
+                331 => Str("hashhandler".into()),
+                _ => read("pg_proc")?
+                    .into_iter()
+                    .find(|row| row[0] == Int(*id))
+                    .map_or_else(|| Str(id.to_string()), |row| row[1].clone()),
+            },
+            (Self::GetConfig, [Str(key)]) => crate::settings::get(key, false)?,
+            (Self::GetConfig, [Str(key), Bool(missing)]) => crate::settings::get(key, *missing)?,
+            (Self::InRecovery, []) => Bool(crate::settings::in_recovery()),
+            (Self::Schemas, [Bool(implicit)]) => {
+                crate::settings::current().search_path.schemas(*implicit)
+            }
+            (Self::Visible, [id]) => {
+                let public = crate::settings::current().search_path.public();
+                Bool(
+                    read("pg_class")?
+                        .iter()
+                        .any(|row| row[0] == *id && (public || row[1] == Int(super::CATALOG))),
+                )
+            }
             (Self::GetExpr, [Str(text), ..]) => Str(text.clone()),
             (Self::GetView, [id] | [id, Bool(_)]) => {
                 let oid = relation(id, &read("pg_class")?)?;
@@ -144,6 +247,14 @@ impl Builtin {
             (Self::AnyEq | Self::Upper | Self::At | Self::IntArray, _) => {
                 self.collection(values)?
             }
+            (Self::User, [id]) => {
+                read("pg_roles")?.into_iter().find(|r| r[0] == *id).map_or(Null, |r| r[1].clone())
+            }
+            (Self::NamespaceOid, [name]) => read("pg_namespace")?
+                .into_iter()
+                .find(|r| r[1] == *name)
+                .map(|r| r[0].clone())
+                .ok_or_else(|| RowError::Unsupported("unknown namespace".into()))?,
             (Self::Namespace, [id]) => read("pg_namespace")?
                 .into_iter()
                 .find(|r| r[0] == *id)
@@ -261,4 +372,50 @@ fn constraint(id: i64, usages: Rows) -> Value {
         }
     }
     if columns.is_empty() { Null } else { Str(format!("PRIMARY KEY ({})", columns.join(", "))) }
+}
+
+/// PostgreSQL 16 defaults for owner and PUBLIC privileges. An ACL element
+/// has the form grantee=privileges/grantor. An empty grantee means PUBLIC.
+fn acl(kind: &str, owner: i64, roles: &Rows) -> Result<Value, RowError> {
+    let role = roles
+        .iter()
+        .find(|r| r[0] == Int(owner))
+        .and_then(|r| match &r[1] {
+            Str(s) => Some(identifier(s)),
+            _ => None,
+        })
+        .unwrap_or_else(|| owner.to_string());
+    let (public, private) = match kind {
+        "r" => ("", "arwdDxt"),
+        "n" => ("", "UC"),
+        "f" => ("X", "X"),
+        "s" => ("", "rwU"),
+        "S" | "F" => ("", "U"),
+        "T" | "l" => ("U", "U"),
+        "d" => ("Tc", "CTc"),
+        "t" => ("", "C"),
+        "c" => ("", ""),
+        _ => return Err(RowError::Unsupported(format!("ACL kind {kind}"))),
+    };
+    let mut entries = Vec::new();
+    if !public.is_empty() {
+        entries.push(Str(format!("={public}/{role}")));
+    }
+    if !private.is_empty() {
+        entries.push(Str(format!("{role}={private}/{role}")));
+    }
+    Ok(Value::List(entries))
+}
+
+fn substring(text: &str, start: i64, rest: &[Value]) -> Result<Value, RowError> {
+    let offset = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
+    let length = match rest {
+        [] => usize::MAX,
+        [Int(n)] if *n >= 0 => {
+            usize::try_from(n.saturating_add(start.saturating_sub(1).min(0))).unwrap_or(0)
+        }
+        [Int(_)] => return Err(crate::bits::BitError::NegativeLength.into()),
+        _ => return Err(RowError::Unsupported("substring length".into())),
+    };
+    Ok(Str(text.chars().skip(offset).take(length).collect()))
 }

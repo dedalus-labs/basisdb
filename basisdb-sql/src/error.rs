@@ -8,6 +8,8 @@ use crate::logical::LType;
 /// A statement that does not parse or bind.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SqlError {
+    #[error("no schema has been selected to create in")]
+    MissingSchema,
     #[error(
         r#"table "{name}" has {available} columns available but {specified} columns specified"#
     )]
@@ -128,6 +130,7 @@ impl SqlError {
             | Self::FloatRange(_) => "22003",
             Self::Unsupported { .. } => "0A000",
             Self::ReadOnlyView(_) => "55000",
+            Self::MissingSchema => "3F000",
             Self::UnknownTable(_) => "42P01",
             Self::Ambiguous(_) => "42702",
             Self::DuplicateRelation(_) => "42712",

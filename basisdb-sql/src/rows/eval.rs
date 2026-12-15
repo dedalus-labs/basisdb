@@ -173,6 +173,17 @@ impl Execution<'_> {
         let Function::Catalog(op) = function else {
             return super::function::eval(function, args, &values);
         };
+        if let crate::catalog::pg::Builtin::Distinct { negated } = op {
+            let [left, right] = values.as_slice() else {
+                return Err(RowError::Corrupt("distinct arity".into()));
+            };
+            let equal = if *left == Value::Null || *right == Value::Null {
+                left == right
+            } else {
+                numeric::compare(left, args[0].ty(), right, args[1].ty())?.is_eq()
+            };
+            return Ok(Value::Bool(equal == *negated));
+        }
         if let crate::catalog::pg::Builtin::JoinArray(input) = op {
             let [Value::Str(delimiter)] = values.as_slice() else {
                 return Ok(Value::Null);

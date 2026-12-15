@@ -96,10 +96,22 @@ pub enum Logical {
     Unit,
     /// References to the same WITH binding share one materialization.
     Common(std::sync::Arc<Logical>),
+    /// A recursive term reads the preceding frontier by the seed's identity.
+    Recursive {
+        seed: std::sync::Arc<Logical>,
+        step: Box<Logical>,
+        all: bool,
+    },
     Scan {
         table: String,
         alias: Option<String>,
         width: usize,
+    },
+    /// A function returning named rows in FROM.
+    Expand {
+        op: crate::catalog::pg::Builtin,
+        args: Vec<LExpr>,
+        columns: Vec<(String, LExpr)>,
     },
     /// Slots in ON follow the left input, then the right input.
     Join {
@@ -157,6 +169,8 @@ impl Logical {
     pub fn table(&self) -> Option<&str> {
         match self {
             Self::Unit
+            | Self::Expand { .. }
+            | Self::Recursive { .. }
             | Self::Common(_)
             | Self::Window { .. }
             | Self::Join { .. }
@@ -175,11 +189,13 @@ impl Logical {
     pub fn width(&self) -> usize {
         match self {
             Self::Unit => 0,
-            Self::Common(plan) => plan.width(),
+            Self::Common(plan) | Self::Recursive { seed: plan, .. } => plan.width(),
             Self::Window { input, windows } => input.width() + windows.len(),
             Self::Scan { width, .. } => *width,
             Self::Join { left, right, .. } => left.width() + right.width(),
-            Self::Set { columns, .. } | Self::Values { columns, .. } => columns.len(),
+            Self::Expand { columns, .. }
+            | Self::Set { columns, .. }
+            | Self::Values { columns, .. } => columns.len(),
             Self::Filter { input, .. } | Self::Sort { input, .. } | Self::Limit { input, .. } => {
                 input.width()
             }
@@ -193,6 +209,8 @@ impl Logical {
         match self {
             Self::Filter { input, pred } if matches!(**input, Self::Scan { .. }) => Some(pred),
             Self::Unit
+            | Self::Expand { .. }
+            | Self::Recursive { .. }
             | Self::Common(_)
             | Self::Window { .. }
             | Self::Join { .. }
@@ -212,8 +230,10 @@ impl Logical {
         match self {
             Self::Limit { input, .. } | Self::Sort { input, .. } => input.columns(),
             Self::Project { exprs, .. } => exprs,
-            Self::Common(plan) => plan.columns(),
-            Self::Set { columns, .. } | Self::Values { columns, .. } => columns,
+            Self::Common(plan) | Self::Recursive { seed: plan, .. } => plan.columns(),
+            Self::Expand { columns, .. }
+            | Self::Set { columns, .. }
+            | Self::Values { columns, .. } => columns,
             Self::Join { .. }
             | Self::Unit
             | Self::Scan { .. }

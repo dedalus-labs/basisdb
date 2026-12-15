@@ -4,21 +4,54 @@
 //===----------------------------------------------------------------------===//
 
 //! `pg_type` and `format_type` share PostgreSQL's wire OID registry.
-use super::{CATALOG, Int, LType, Rows, Str};
+use super::{Bool, CATALOG, Int, LType, Null, OWNER, PUBLIC, Rows, Str, Value};
 use crate::catalog::{ColumnDefault, ColumnDesc};
 use crate::serve::wire::datatype;
 use pgwire::api::Type;
 
+/// The storage codes are those of PostgreSQL's type catalog. They describe
+/// SQL output and default column options, not the layout of a KV record.
+pub(super) struct Layout {
+    pub storage: &'static str,
+    pub length: i64,
+    pub alignment: &'static str,
+}
+
+pub(super) fn layout(ty: &Type) -> Layout {
+    let (storage, length, alignment) = match *ty {
+        Type::BOOL => ("p", 1, "c"),
+        Type::INT2 => ("p", 2, "s"),
+        Type::INT4 | Type::OID | Type::DATE | Type::FLOAT4 => ("p", 4, "i"),
+        Type::INT8 | Type::FLOAT8 | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ => {
+            ("p", 8, "d")
+        }
+        Type::INTERVAL => ("p", 16, "d"),
+        Type::TIMETZ => ("p", 12, "d"),
+        Type::UUID => ("p", 16, "c"),
+        Type::NUMERIC => ("m", -1, "i"),
+        Type::INT8_ARRAY => ("x", -1, "d"),
+        _ => ("x", -1, "i"),
+    };
+    Layout { storage, length, alignment }
+}
+
 pub(super) fn all() -> Rows {
-    [
-        Type::BOOL,
+    let arrays = [
+        (Type::OID, Type::OID_ARRAY),
+        (Type::INT2, Type::INT2_ARRAY),
+        (Type::INT4, Type::INT4_ARRAY),
+        (Type::INT8, Type::INT8_ARRAY),
+        (Type::BOOL, Type::BOOL_ARRAY),
+        (Type::TEXT, Type::TEXT_ARRAY),
+    ];
+    let mut rows = vec![];
+    for (ty, array) in arrays {
+        rows.push(scalar(&ty, 0, array.oid()));
+        rows.push(scalar(&array, ty.oid(), 0));
+    }
+    for ty in [
         Type::BYTEA,
-        Type::INT2,
-        Type::INT4,
-        Type::INT8,
-        Type::OID,
         Type::JSON,
-        Type::TEXT,
         Type::VARCHAR,
         Type::FLOAT4,
         Type::FLOAT8,
@@ -32,16 +65,55 @@ pub(super) fn all() -> Rows {
         Type::VARBIT,
         Type::INTERVAL,
         Type::UUID,
+    ] {
+        rows.push(scalar(&ty, 0, 0));
+    }
+    rows
+}
+
+fn scalar(ty: &Type, element: u32, array: u32) -> Vec<Value> {
+    let layout = layout(ty);
+    vec![
+        Int(i64::from(ty.oid())),
+        Str(ty.name().into()),
+        Int(collation(ty)),
+        Int(CATALOG),
+        Null,
+        Int(OWNER),
+        Int(element.into()),
+        Int(0),
+        Int(array.into()),
+        Str("b".into()),
+        Bool(true),
+        Str(layout.storage.into()),
+        Int(layout.length),
+        Str(layout.alignment.into()),
     ]
-    .iter()
-    .map(|ty| {
-        vec![Int(i64::from(ty.oid())), Str(ty.name().into()), Int(collation(ty)), Int(CATALOG)]
-    })
-    .collect()
+}
+
+pub(super) fn composite(name: &str, oid: i64) -> Vec<Value> {
+    // OIDs are scoped to their containing catalog. The table and its
+    // composite type share an identity across pg_class and pg_type.
+    vec![
+        Int(oid),
+        Str(name.into()),
+        Int(0),
+        Int(PUBLIC),
+        Null,
+        Int(OWNER),
+        Int(0),
+        Int(oid),
+        Int(0),
+        Str("c".into()),
+        Bool(true),
+        Str("x".into()),
+        Int(-1),
+        Str("d".into()),
+    ]
 }
 
 pub(super) fn collation(ty: &Type) -> i64 {
-    if matches!(*ty, Type::TEXT | Type::VARCHAR) { 100 } else { 0 }
+    if matches!(*ty, Type::TEXT | Type::VARCHAR | Type::TEXT_ARRAY) { 100 } else { 0 }
 }
 
 pub(super) fn pg_type(column: &ColumnDesc) -> (Type, i64) {

@@ -61,6 +61,24 @@ impl Prepared {
                     Transaction::Aborted => Err(ServeError::Aborted),
                 }
             }
+            // COPY IN switches the frontend to a streaming protocol.
+            // Reject a forbidden transfer before it opens an input stream.
+            // Execution also checks portals prepared in a different block.
+            Statement::Copy { .. } if types.is_empty() => {
+                Transaction::check_access(&self.statement, crate::settings::current().read_only)
+            }
+            Statement::ShowVariable { variable } if types.is_empty() && variable.len() == 1 => {
+                let key = &variable[0].value;
+                let (name, _) = crate::settings::display(&crate::settings::current(), key)
+                    .ok_or_else(|| {
+                        super::invalid(
+                            "42704",
+                            &format!("unrecognized configuration parameter \"{key}\""),
+                        )
+                    })?;
+                self.columns = vec![(name.into(), LType::Text)].into();
+                Ok(())
+            }
             _ if types.is_empty() => Ok(()),
             _ => {
                 return Err(super::invalid(

@@ -331,3 +331,144 @@ async fn invariant_oid_casts_and_keys_use_unsigned_range() -> TestResult<()> {
     }
     Ok(())
 }
+
+/// Catalog rows describe the same physical columns and key order the
+/// executor wrote, including type modifiers, defaults and dropped objects.
+#[tokio::test]
+async fn invariant_catalog_exposes_table_and_index_layout() -> TestResult<()> {
+    let client = connect().await?;
+    client.batch_execute(
+        "CREATE TABLE orders(id BIGINT, Label VARCHAR(26) NOT NULL DEFAULT 'hello', zone INTEGER, PRIMARY KEY (zone,id));
+         CREATE INDEX orders_label ON orders(label DESC)"
+    ).await?;
+    let row = client
+        .query_one(
+            "SELECT c.tableoid, c.relowner=r.oid, t.oid=c.reltype, t.typrelid=c.oid
+        FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner JOIN pg_type t ON t.oid=c.reltype
+        WHERE c.relname='orders'",
+            &[],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, u32>(0)?, 1259);
+    for i in 1..4 {
+        assert!(row.try_get::<_, bool>(i)?);
+    }
+    let rows=client.query("SELECT a.attname, a.attstorage, a.attalign, a.attlen, a.attnotnull, a.attislocal, a.atthasdef,
+        pg_catalog.format_type(t.oid,a.atttypmod)
+        FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid
+        WHERE a.attrelid='orders'::regclass ORDER BY a.attnum",&[]).await?;
+    assert_eq!(rows.len(), 3);
+    for (row, (name, storage, align, width, default, ty)) in rows.iter().zip([
+        ("id", "p", "d", 8, false, "bigint"),
+        ("label", "x", "i", -1, true, "character varying(26)"),
+        ("zone", "p", "i", 4, false, "integer"),
+    ]) {
+        assert_eq!(row.try_get::<_, String>(0)?, name);
+        assert_eq!(row.try_get::<_, String>(1)?, storage);
+        assert_eq!(row.try_get::<_, String>(2)?, align);
+        assert_eq!(row.try_get::<_, i16>(3)?, width);
+        assert!(row.try_get::<_, bool>(4)?);
+        assert!(row.try_get::<_, bool>(5)?);
+        assert_eq!(row.try_get::<_, bool>(6)?, default);
+        assert_eq!(row.try_get::<_, String>(7)?, ty);
+    }
+    let keys = client
+        .query(
+            "SELECT i.indkey,i.indnatts,i.indisready,pg_get_constraintdef(c.oid)
+        FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid
+        WHERE i.indrelid='orders'::regclass ORDER BY i.indisprimary",
+            &[],
+        )
+        .await?;
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].try_get::<_, String>(0)?, "2");
+    assert_eq!(keys[1].try_get::<_, String>(0)?, "3 1");
+    assert_eq!(keys[1].try_get::<_, i16>(1)?, 2);
+    assert!(keys[1].try_get::<_, bool>(2)?);
+    assert_eq!(keys[1].try_get::<_, String>(3)?, "PRIMARY KEY (zone, id)");
+    Ok(())
+}
+
+/// Defaults, views and stored routines must remain visible through a single
+/// transaction's snapshot. No catalog may retain a rolled-back definition.
+#[tokio::test]
+async fn invariant_catalog_dependencies_follow_transaction_visibility() -> TestResult<()> {
+    let client = connect().await?;
+    let objects = "SELECT count(*) FROM pg_class WHERE relname IN ('tasks','worklist')";
+    let procedures = "SELECT proname,proargtypes,prosrc FROM pg_proc WHERE proname='echo_text'";
+    client.batch_execute(
+        "BEGIN;
+        CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT DEFAULT 'new');
+        CREATE VIEW worklist AS SELECT id, title FROM tasks;
+        CREATE FUNCTION echo_text(x text) RETURNS text AS $$ BEGIN RETURN x; END $$ LANGUAGE plpgsql"
+    ).await?;
+    let row = client.query_one(procedures, &[]).await?;
+    assert_eq!(row.try_get::<_, String>(0)?, "echo_text");
+    assert_eq!(row.try_get::<_, String>(1)?, "25");
+    assert!(row.try_get::<_, String>(2)?.contains("RETURN x"));
+    let row = client
+        .query_one(
+            "SELECT d.refobjsubid, a.adbin FROM pg_depend d JOIN pg_attrdef a
+         ON a.tableoid=d.classid AND a.oid=d.objid
+         WHERE d.refobjid='tasks'::regclass",
+            &[],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, i32>(0)?, 2);
+    assert_eq!(row.try_get::<_, String>(1)?, "'new'::text");
+    let row = client
+        .query_one(
+            "SELECT r.rulename, d.deptype FROM pg_rewrite r JOIN pg_depend d
+         ON d.classid=r.tableoid AND d.objid=r.oid
+         WHERE r.ev_class='worklist'::regclass AND d.refobjid='tasks'::regclass",
+            &[],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, String>(0)?, "_RETURN");
+    assert_eq!(row.try_get::<_, String>(1)?, "n");
+    assert_eq!(client.query_one(objects, &[]).await?.try_get::<_, i64>(0)?, 2);
+    client.batch_execute("ROLLBACK").await?;
+    assert_eq!(client.query_one(objects, &[]).await?.try_get::<_, i64>(0)?, 0);
+    assert_eq!(client.query(procedures, &[]).await?.len(), 0);
+    Ok(())
+}
+
+/// A descriptor with an identity is not a database without sequences.
+/// Fail the unsupported export and preserve the row and its reservation.
+#[tokio::test]
+async fn invariant_catalog_rejects_partial_identity_exports() -> TestResult<()> {
+    let client = connect().await?;
+    let sequences = client.prepare("SELECT seqrelid, seqmax FROM pg_sequence").await?;
+    assert_eq!(client.query(&sequences, &[]).await?.len(), 0);
+    client.batch_execute("CREATE TABLE events (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, label TEXT);
+        INSERT INTO events(label) VALUES ('first')").await?;
+    let Err(error) = client.query(&sequences, &[]).await else {
+        return Err("silently omitted a live identity counter".into());
+    };
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED));
+    let row =
+        client.query_one("INSERT INTO events(label) VALUES ('second') RETURNING id", &[]).await?;
+    assert_eq!(row.try_get::<_, i64>(0)?, 2);
+    let rows = client.query("SELECT label FROM events ORDER BY id", &[]).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].try_get::<_, String>(0)?, "first");
+    Ok(())
+}
+
+/// Explicitly empty catalogs still carry a schema. Unknown names are
+/// rejected so a new feature cannot disappear behind an empty result.
+#[tokio::test]
+async fn invariant_catalog_distinguishes_empty_from_unknown() -> TestResult<()> {
+    use tokio_postgres::types::Type;
+    let client = connect().await?;
+    let policies =
+        client.prepare("SELECT tableoid, polname, polroles, polpermissive FROM pg_policy").await?;
+    let types = policies.columns().iter().map(tokio_postgres::Column::type_).collect::<Vec<_>>();
+    assert_eq!(types, [&Type::OID, &Type::TEXT, &Type::OID_ARRAY, &Type::BOOL]);
+    assert_eq!(client.query(&policies, &[]).await?.len(), 0);
+    let Err(error) = client.prepare("SELECT * FROM pg_missing_catalog").await else {
+        return Err("accepted an unrecognized catalog".into());
+    };
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE));
+    Ok(())
+}

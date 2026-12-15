@@ -88,6 +88,7 @@ impl Exprs<'_> {
         let element = match value.ty() {
             LType::Int => Element::Int8,
             LType::Int4 => Element::Int4,
+            LType::Oid => Element::Oid,
             LType::Int2 => Element::Int2,
             LType::Bool => Element::Bool,
             LType::Text => Element::Text,

@@ -159,13 +159,16 @@ pub(super) fn drop(statement: &Statement) -> Result<Command, SqlError> {
     {
         return Err(unsupported(format!("the statement {statement}")));
     }
-    let names = names.iter().map(object_name).collect::<Result<_, _>>()?;
+    let names = names.iter().map(super::relation_name).collect::<Result<_, _>>()?;
     Ok(Command::DropTable { names, if_exists: *if_exists })
 }
 
 /// A table name keys its rows, so it is limited to what needs no escaping.
 pub(crate) fn check_table_name(name: &ObjectName) -> Result<String, SqlError> {
-    let name = object_name(name)?;
+    let (name, qualified) = super::relation_parts(name)?;
+    if !qualified && !crate::settings::current().search_path.public() {
+        return Err(SqlError::MissingSchema);
+    }
     let mut chars = name.chars();
     let first = chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '_');
     let rest = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
