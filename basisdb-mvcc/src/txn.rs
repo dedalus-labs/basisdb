@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::ops::{Bound, RangeBounds};
+use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -283,16 +283,61 @@ fn order_numbers(int: i64, float: f64) -> Ordering {
     int.cmp(&truncated).then_with(|| whole.total_cmp(&float))
 }
 
+/// A half-open interval over key positions. The position immediately
+/// after a key precedes every proper extension, including a trailing NUL.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut<'a> {
+    First,
+    Key(&'a [u8], bool),
+    Last,
+}
+
+/// For each start, keep the furthest end seen up to that start. Searching
+/// this prefix maximum handles overlapping and nested deletes without a
+/// quadratic pass over all writes. Visit puts in the original order so the
+/// first conflicting key is independent of the index.
+struct Deletes<'a>(Vec<(Cut<'a>, Cut<'a>)>);
+
+impl<'a> Deletes<'a> {
+    fn new(ops: &'a [Op]) -> Self {
+        use Cut::{First, Key, Last};
+        let mut spans = Vec::new();
+        for op in ops {
+            let Op::DeleteRange { keys: (start, end) } = op else { continue };
+            let lo = match start {
+                Bound::Included(key) => Key(key, false),
+                Bound::Excluded(key) => Key(key, true),
+                Bound::Unbounded => First,
+            };
+            let hi = match end {
+                Bound::Included(key) => Key(key, true),
+                Bound::Excluded(key) => Key(key, false),
+                Bound::Unbounded => Last,
+            };
+            if lo < hi {
+                spans.push((lo, hi));
+            }
+        }
+        spans.sort_unstable();
+        let mut furthest = First;
+        for (_, end) in &mut spans {
+            furthest = furthest.max(*end);
+            *end = furthest;
+        }
+        Self(spans)
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let point = Cut::Key(key, false);
+        let i = self.0.partition_point(|&(start, _)| start <= point);
+        i > 0 && point < self.0[i - 1].1
+    }
+}
+
 /// etcd's rule: a branch writes each key at most once, so one version holds
 /// at most one entry per key and the branch's order cannot matter to writes.
 pub fn check_writes(ops: &[Op]) -> Result<(), Conflict> {
-    let deletes: Vec<&KeyRange> = ops
-        .iter()
-        .filter_map(|op| match op {
-            Op::DeleteRange { keys } => Some(keys),
-            _ => None,
-        })
-        .collect();
+    let deletes = Deletes::new(ops);
     let mut puts = HashSet::with_capacity(ops.len());
     for op in ops {
         let (Op::Put { key, .. }
@@ -302,8 +347,7 @@ pub fn check_writes(ops: &[Op]) -> Result<(), Conflict> {
         else {
             continue;
         };
-        let deleted = deletes.iter().any(|keys| keys.contains(key));
-        if deleted || !puts.insert(key.as_slice()) {
+        if deletes.contains(key) || !puts.insert(key.as_slice()) {
             return Err(Conflict::DuplicateKey { key: key.clone() });
         }
     }

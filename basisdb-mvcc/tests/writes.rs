@@ -169,3 +169,25 @@ fn large_branch_conflict_detection_is_exact(tc: TestCase) {
         assert!(actual.is_ok(), "unique 1024-op branch was refused: {actual:?}");
     }
 }
+
+/// A shorter nested delete cannot shorten an earlier delete. Even with
+/// overlapping bounds, conflicts are reported in the original write order.
+#[test]
+fn nested_deletes_keep_the_longest_covering_span() {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let put = |key: &[u8]| Op::Put { key: key.to_vec(), value: Value::Null };
+    let mut ops = vec![
+        Op::DeleteRange { keys: (Unbounded, Excluded(b"a".to_vec())) },
+        Op::DeleteRange { keys: (Excluded(b"a".to_vec()), Included(b"y".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"b".to_vec()), Excluded(b"c".to_vec())) },
+        Op::DeleteRange { keys: (Excluded(b"z".to_vec()), Unbounded) },
+        put(b"a"),
+        put(b"z"),
+    ];
+    assert_eq!(basisdb_mvcc::txn::check_writes(&ops), Ok(()));
+    ops.extend([put(b"y"), put(b"a\0"), put(b"z\0")]);
+    assert_eq!(
+        basisdb_mvcc::txn::check_writes(&ops),
+        Err(Conflict::DuplicateKey { key: b"y".to_vec() })
+    );
+}
