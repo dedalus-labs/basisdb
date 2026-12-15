@@ -23,6 +23,7 @@ struct Index {
     table: String,
     name: String,
     primary: bool,
+    constraint: bool,
     hashed: bool,
     unique: bool,
     keys: Vec<(ColumnDesc, bool)>,
@@ -170,6 +171,7 @@ impl Objects {
                     table: desc.name.clone(),
                     name: format!("{}_pkey", desc.name),
                     primary: true,
+                    constraint: true,
                     hashed: false,
                     unique: true,
                     positions: positions(&desc.primary_key)?,
@@ -196,6 +198,7 @@ impl Objects {
                 table: desc.name.clone(),
                 name: index.name,
                 primary: false,
+                constraint: index.constraint,
                 hashed: index.hashed,
                 unique: index.unique,
                 positions: positions(&index.columns)?,
@@ -284,13 +287,13 @@ impl Objects {
             "pg_constraint" => self
                 .indexes
                 .iter()
-                .filter(|i| i.primary)
+                .filter(|i| i.constraint)
                 .map(|i| {
                     vec![
                         Int(object_id(&i.name)),
                         Int(object_id(&i.table)),
                         Int(object_id(&i.name)),
-                        Str("p".into()),
+                        Str(if i.primary { "p" } else { "u" }.into()),
                         Str(i.name.clone()),
                         Bool(false),
                         Bool(false),
@@ -306,15 +309,15 @@ impl Objects {
 
     fn key_columns(&self) -> Result<Rows, RowError> {
         let mut rows = vec![];
-        for table in &self.tables {
-            for (position, &index) in table.primary_key.iter().enumerate() {
+        for index in self.indexes.iter().filter(|i| i.constraint) {
+            for (position, (column, _)) in index.keys.iter().enumerate() {
                 let ordinal = i64::try_from(position + 1)
                     .map_err(|_| RowError::Overflow("key ordinal".into()))?;
                 rows.push(vec![
-                    Str(format!("{}_pkey", table.name)),
+                    Str(index.name.clone()),
                     Str("public".into()),
-                    Str(table.name.clone()),
-                    Str(table.columns[index].name.clone()),
+                    Str(index.table.clone()),
+                    Str(column.name.clone()),
                     Int(ordinal),
                     Str("public".into()),
                 ]);

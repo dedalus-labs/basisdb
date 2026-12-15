@@ -345,6 +345,7 @@ pub(crate) struct Index {
     pub(crate) hashed: bool,
     pub(crate) name: String,
     pub(crate) unique: bool,
+    pub(crate) constraint: bool,
     pub(crate) columns: Vec<usize>,
     pub(crate) descending: Vec<bool>,
     // Non-injective order keys need their original fields for projection.
@@ -462,6 +463,11 @@ impl Index {
             name: name.to_owned(),
             hashed,
             unique: *unique,
+            constraint: match fields.get("constraint") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) if *unique => true,
+                _ => return Err(invalid()),
+            },
             columns,
             descending,
             suffix,

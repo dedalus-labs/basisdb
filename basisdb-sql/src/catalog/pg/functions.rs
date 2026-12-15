@@ -259,9 +259,11 @@ impl Builtin {
                 .into_iter()
                 .find(|r| r[0] == *id)
                 .map_or(Null, |r| r[1].clone()),
-            (Self::GetConstraint, [Int(id), ..]) => {
-                constraint(*id, read("information_schema.key_column_usage")?)
-            }
+            (Self::GetConstraint, [Int(id), ..]) => constraint(
+                *id,
+                read("pg_constraint")?,
+                read("information_schema.key_column_usage")?,
+            ),
             (Self::GetIndex, [Int(id), options @ ..]) => {
                 let index = read("pg_indexes")?
                     .into_iter()
@@ -362,7 +364,15 @@ fn index_column(id: i64, number: &Value, attributes: Rows) -> Value {
     Str(String::new())
 }
 
-fn constraint(id: i64, usages: Rows) -> Value {
+fn constraint(id: i64, definitions: Rows, usages: Rows) -> Value {
+    let Some(row) = definitions.iter().find(|row| row[0] == Int(id)) else {
+        return Null;
+    };
+    let kind = match &row[3] {
+        Str(code) if code == "p" => "PRIMARY KEY",
+        Str(code) if code == "u" => "UNIQUE",
+        _ => return Null,
+    };
     let mut columns = vec![];
     for row in usages {
         if let [Str(name), _, _, Str(column), ..] = row.as_slice()
@@ -371,7 +381,7 @@ fn constraint(id: i64, usages: Rows) -> Value {
             columns.push(identifier(column));
         }
     }
-    if columns.is_empty() { Null } else { Str(format!("PRIMARY KEY ({})", columns.join(", "))) }
+    if columns.is_empty() { Null } else { Str(format!("{kind} ({})", columns.join(", "))) }
 }
 
 /// PostgreSQL 16 defaults for owner and PUBLIC privileges. An ACL element

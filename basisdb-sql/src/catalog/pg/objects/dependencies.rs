@@ -54,7 +54,7 @@ impl Objects {
         for index in &self.indexes {
             let id = object_id(&index.name);
             let parent = object_id(&index.table);
-            let class = if index.primary {
+            let class = if index.constraint {
                 rows.push(dependency((CLASS, id), (CONSTRAINT, id, 0), "i"));
                 CONSTRAINT
             } else {

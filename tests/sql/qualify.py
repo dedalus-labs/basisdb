@@ -329,10 +329,14 @@ def archive_roundtrip(
         CREATE UNIQUE INDEX label_key ON labels (label);
         INSERT INTO labels VALUES (42,7,'Acme'), (15,1,'café'), (15,2,NULL),
                                   (42,3,'quote''s'), (49,1,'a\\b');
-        CREATE TABLE empty_table (flag boolean, token uuid);
+        CREATE TABLE empty_table (flag boolean, token uuid UNIQUE);
+        CREATE VIEW names AS SELECT label FROM labels WHERE tenant=15;
     """
     check = """
         SELECT count(*) FROM empty_table;
+        SELECT label FROM names WHERE label IS NOT NULL;
+        SELECT pg_get_constraintdef(oid) FROM pg_constraint
+          WHERE conrelid='empty_table'::regclass AND contype='u';
         SELECT tenant, item, coalesce(label, '<null>') FROM labels ORDER BY 1,2;
         SELECT pg_get_constraintdef(oid) FROM pg_constraint
           WHERE conrelid='labels'::regclass AND contype='p';
@@ -342,7 +346,7 @@ def archive_roundtrip(
           WHERE attrelid='empty_table'::regclass AND attnum > 0 ORDER BY attnum;
     """
     expected = (
-        "0\n15|1|café\n15|2|<null>\n42|3|quote's\n42|7|Acme\n49|1|a\\b\n"
+        "0\ncafé\nUNIQUE (token)\n15|1|café\n15|2|<null>\n42|3|quote's\n42|7|Acme\n49|1|a\\b\n"
         "PRIMARY KEY (tenant, item)\n"
         "CREATE UNIQUE INDEX label_key ON public.labels USING btree (label)\n"
         "flag|boolean\ntoken|uuid\n"

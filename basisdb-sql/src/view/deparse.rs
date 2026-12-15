@@ -208,12 +208,15 @@ fn source(
         Logical::Filter { input, pred } if table.is_some() => (input.as_ref(), Some(pred)),
         input => (input, None),
     };
+    // A stored dependency belongs to public. A caller with an empty
+    // search path must still receive SQL it can execute after restore.
+    let schema = if settings.search_path.public() { "" } else { "public." };
     let mut from = match (source, table) {
         (Logical::Unit, None) => String::new(),
         (Logical::Scan { table: name, .. }, Some(desc)) if *name == desc.name => {
-            format!("\n   FROM {}", reference(name))
+            format!("\n   FROM {schema}{}", reference(name))
         }
-        (Logical::Common(_), Some(desc)) => format!("\n   FROM {}", reference(&desc.name)),
+        (Logical::Common(_), Some(desc)) => format!("\n   FROM {schema}{}", reference(&desc.name)),
         _ => return Err(unsupported("this view input").into()),
     };
     if let Some(predicate) = predicate {
