@@ -72,10 +72,13 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
                 if proc.poll() is not None or time.monotonic() >= deadline:
                     raise AssertionError(f"{mode} checkpoint not published")
                 time.sleep(0.05)
+        check(client, "CREATE TABLE readings (id INTEGER PRIMARY KEY, code INTEGER)")
+        check(client, "CREATE UNIQUE INDEX codes ON readings(code)")
         check(client, "BEGIN; INSERT INTO grants VALUES (5,'blue','Eve'); ROLLBACK")
         check(
             client,
-            "BEGIN; DELETE FROM grants WHERE id=2; INSERT INTO grants VALUES (4,'blue','Dan'); COMMIT",
+            "BEGIN; DELETE FROM grants WHERE id=2; INSERT INTO grants VALUES (4,'blue','Dan');"
+            " INSERT INTO readings SELECT n, -n FROM generate_series(1,12345) AS src(n); COMMIT",
         )
         proc.kill()
         if proc.wait(timeout=10) != -signal.SIGKILL:
@@ -90,6 +93,11 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
     if mode == "memory" and local.exists():
         raise AssertionError("memory mode created sorted runs")
     with serve_node(bdb, node, client):
+        check(
+            client, "SELECT count(*), min(id), max(id) FROM readings", "12345|1|12345\n"
+        )
+        check(client, "SELECT id FROM readings WHERE code=-12345", "12345\n")
+        check(client, "INSERT INTO readings VALUES (0,-1)", state="23505")
         check(client, READ, "1\n4\n")
         check(client, DUPLICATE, state="23505")
         check(client, "SELECT id FROM grants ORDER BY id", "1\n3\n4\n")

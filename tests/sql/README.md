@@ -52,7 +52,8 @@ the JSON. Every check has a different purpose.
   restore it into a fresh PostgreSQL database, and check its row. Also
   restore a whole custom-format archive with `pg_restore`. Check the
   composite primary key, unique index, empty table types, Unicode, NULL,
-  quotes and backslashes. Verify that a dependent view resolves with an
+  quotes and backslashes. Check the complete key range and every value
+  of an 8,193-row indexed insert. Verify that a dependent view resolves with an
   empty search path, a UNIQUE constraint remains a constraint, and the
   next generated identity respects a rolled-back reservation. Both formats
   omit owners and ACLs. Run the same checks against PostgreSQL first.
@@ -86,8 +87,13 @@ The test covers WAL replay, local disk checkpoints, memory with full
 images, and a shared checkpoint directory. It checks that live files stay
 on the local volume, kills each process after an acknowledged commit and
 reopens the original data directory. The new process must see
-the committed rows, keep a delete and a rollback, and enforce the unique
-index. This exercises process death on stable storage. It does not cover
+the committed rows, keep a delete and a rollback, and enforce both unique
+indexes. The last transaction mixes small edits with a 12,345-row insert.
+The node tests also verify that a pinned reader sees the old state, a
+replacement leader sees all 50,000 row and index keys at one revision,
+and a late conflict or oversized batch leaves no prefix.
+
+This exercises process death on stable storage. It does not cover
 loss or rollback of the disk.
 
 ## Check the formal model
