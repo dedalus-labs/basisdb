@@ -102,6 +102,26 @@ fn column_type(ty: LType) -> DefaultColumnType {
     }
 }
 
+/// The upstream SQLite adapter reads I columns via `sqlite3_column_int`,
+/// even when a query returns text. Consume the signed decimal prefix and
+/// clamp the magnitude at the signed 64-bit boundary before narrowing.
+fn text_integer(text: &str) -> i64 {
+    let text = text.trim_ascii_start();
+    let negative = text.starts_with('-');
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let mut result = 0i64;
+    for digit in digits.bytes().take_while(u8::is_ascii_digit) {
+        let number = i64::from(digit - b'0');
+        result = result.saturating_mul(10).saturating_add(if negative { -number } else { number });
+    }
+    result
+}
+
+fn narrow(value: i64) -> String {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d]).to_string()
+}
+
 /// A value as the corpus writes it, which follows SQLite: truth values are
 /// integers and an empty string is spelled out.
 fn format_value(value: &Value, ty: LType, dest: Option<&DefaultColumnType>) -> String {
@@ -110,16 +130,23 @@ fn format_value(value: &Value, ty: LType, dest: Option<&DefaultColumnType>) -> S
         Value::Bool(b) => u8::from(*b).to_string(),
         // The reference adapters request integer or three-place real
         // conversion from the query's I/R header, before sorting or hashing.
+        Value::Int(n) if dest == Some(&DefaultColumnType::Integer) => narrow(*n),
         Value::Int(n) if dest == Some(&DefaultColumnType::FloatingPoint) => format!("{n}.000"),
         Value::Int(n) => n.to_string(),
         Value::Float(x) if dest == Some(&DefaultColumnType::Integer) => {
-            let integer = x.get().trunc();
-            if integer == 0.0 { "0".into() } else { integer.to_string() }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "SQLite's integer column accessor truncates toward zero"
+            )]
+            let integer = x.get() as i64;
+            narrow(integer)
         }
         Value::Float(x) => format!("{:.3}", x.get()),
-        Value::Str(s) if ty == LType::Numeric && dest == Some(&DefaultColumnType::Integer) => {
-            let whole = s.split_once('.').map_or(s.as_str(), |(whole, _)| whole);
-            if whole == "-0" { "0".into() } else { whole.to_owned() }
+        Value::Str(s)
+            if matches!(ty, LType::Numeric | LType::Text)
+                && dest == Some(&DefaultColumnType::Integer) =>
+        {
+            narrow(text_integer(s))
         }
         Value::Str(s) if s.is_empty() => "(empty)".into(),
         Value::Str(s) => s.clone(),
@@ -388,7 +415,38 @@ mod tests {
         assert_eq!(format_value(&real, LType::Real, float), "-7.875");
         assert_eq!(format_value(&Value::Int(7), LType::Int, float), "7.000");
         assert_eq!(format_value(&Value::Null, LType::Unknown, integer), "NULL");
-        assert_eq!(format_value(&Value::Str("7.875".into()), LType::Text, integer), "7.875");
+        assert_eq!(
+            format_value(&Value::Str("7.875".into()), LType::Text, Some(&DefaultColumnType::Text)),
+            "7.875"
+        );
         assert_eq!(format_value(&Value::Str("7.875".into()), LType::Numeric, integer), "7");
+    }
+
+    #[test]
+    fn text_as_integer_matches_the_reference_accessor() -> rusqlite::Result<()> {
+        let oracle = rusqlite::Connection::open_in_memory()?;
+        let mut cast = oracle.prepare("SELECT CAST(?1 AS INTEGER)")?;
+        for sample in [
+            "",
+            "abc",
+            "7.875",
+            "1e6",
+            " -7.5",
+            "+032K",
+            "--7",
+            "2147483648",
+            "-9223372036854775809",
+            "9223372036854775808",
+        ] {
+            let number: i64 = cast.query_row([sample], |row| row.get(0))?;
+            assert_eq!(text_integer(sample), number);
+            let text = Value::Str(sample.to_owned());
+            assert_eq!(
+                format_value(&text, LType::Text, Some(&DefaultColumnType::Integer)),
+                narrow(number)
+            );
+        }
+        assert_eq!(narrow(2_147_483_648), "-2147483648");
+        Ok(())
     }
 }
