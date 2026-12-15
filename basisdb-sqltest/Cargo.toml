@@ -24,6 +24,7 @@ basisdb-sql = { workspace = true }
 clap = { workspace = true }
 miette = { workspace = true }
 rand = "0.10"
+rayon = "1.12"
 serde = { workspace = true }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = { workspace = true }

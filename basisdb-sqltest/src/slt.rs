@@ -15,8 +15,8 @@ use basisdb_mvcc::Value;
 use basisdb_sql::logical::LType;
 use basisdb_sql::session::Output;
 use sqllogictest::{
-    Condition, Control, DB, DBOutput, DefaultColumnType, ParseError, Record, RecordOutput,
-    ResultMode, Runner, TestError, TestErrorKind,
+    Condition, Control, DB, DBOutput, DefaultColumnType, ParseError, QueryExpect, Record,
+    RecordOutput, ResultMode, Runner, TestError, TestErrorKind,
 };
 
 use crate::engine::{InProcess, StatementError};
@@ -36,6 +36,12 @@ const REFUSED_SETUP: &str = "Its table was not created, because an earlier state
 
 /// The error a record carries, which the crate does not export by name.
 type AnyError = Arc<dyn std::error::Error + Send + Sync>;
+
+// The DB callback receives SQL alone. Scope the requested display types
+// to one record. The formatter never sees the expected result values.
+tokio::task_local! {
+    static DISPLAY: Vec<DefaultColumnType>;
+}
 
 /// BasisDB's session as the runner's database.
 pub struct Session(InProcess);
@@ -57,7 +63,16 @@ impl DB for Session {
         Ok(match self.0.execute(sql)? {
             Output::Rows { columns, rows } => DBOutput::Rows {
                 types: columns.iter().map(|(_, ty)| column_type(*ty)).collect(),
-                rows: rows.iter().map(|row| row.iter().map(format_value).collect()).collect(),
+                rows: DISPLAY.with(|formats| {
+                    rows.iter()
+                        .map(|row| {
+                            row.iter()
+                                .enumerate()
+                                .map(|(i, v)| format_value(v, columns[i].1, formats.get(i)))
+                                .collect()
+                        })
+                        .collect()
+                }),
             },
             Output::Affected { rows, .. } => DBOutput::StatementComplete(rows),
             Output::Done { .. } => DBOutput::StatementComplete(0),
@@ -82,18 +97,30 @@ fn column_type(ty: LType) -> DefaultColumnType {
             DefaultColumnType::Integer
         }
         LType::Text => DefaultColumnType::Text,
+        LType::Double | LType::Real => DefaultColumnType::FloatingPoint,
         _ => DefaultColumnType::Any,
     }
 }
 
 /// A value as the corpus writes it, which follows SQLite: truth values are
 /// integers and an empty string is spelled out.
-fn format_value(value: &Value) -> String {
+fn format_value(value: &Value, ty: LType, dest: Option<&DefaultColumnType>) -> String {
     match value {
         Value::Null => "NULL".into(),
         Value::Bool(b) => u8::from(*b).to_string(),
+        // The reference adapters request integer or three-place real
+        // conversion from the query's I/R header, before sorting or hashing.
+        Value::Int(n) if dest == Some(&DefaultColumnType::FloatingPoint) => format!("{n}.000"),
         Value::Int(n) => n.to_string(),
+        Value::Float(x) if dest == Some(&DefaultColumnType::Integer) => {
+            let integer = x.get().trunc();
+            if integer == 0.0 { "0".into() } else { integer.to_string() }
+        }
         Value::Float(x) => format!("{:.3}", x.get()),
+        Value::Str(s) if ty == LType::Numeric && dest == Some(&DefaultColumnType::Integer) => {
+            let whole = s.split_once('.').map_or(s.as_str(), |(whole, _)| whole);
+            if whole == "-0" { "0".into() } else { whole.to_owned() }
+        }
         Value::Str(s) if s.is_empty() => "(empty)".into(),
         Value::Str(s) => s.clone(),
         other => format!("{other:?}"),
@@ -159,7 +186,14 @@ pub fn run_file(path: &Path, reasons: &mut Reasons) -> Result<FileReport, SltErr
             Record::Halt { .. } => {}
             Record::Statement { conditions, .. } | Record::Query { conditions, .. } => {
                 halts.strip(conditions);
-                let verdict = judge(runner.run(record), refused_before);
+                let formats = match &record {
+                    Record::Query { expected: QueryExpect::Results { types, .. }, .. } => {
+                        types.clone()
+                    }
+                    _ => Vec::new(),
+                };
+                let result = DISPLAY.sync_scope(formats, || runner.run(record));
+                let verdict = judge(result, refused_before);
                 refused_before |= matches!(verdict, Verdict::Refused(_));
                 report.count(verdict, reasons);
             }
@@ -338,4 +372,23 @@ fn write_row(f: &mut fmt::Formatter<'_>, name: &str, r: &FileReport, line: &str)
         "| {name} | {} | {} | {} | {} | {} | {line} |",
         r.records, r.passed, r.failed, r.refused, r.skipped
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use basisdb_mvcc::OrderedF64;
+
+    #[test]
+    fn query_header_controls_numeric_rendering() {
+        let real = Value::Float(OrderedF64::new(-7.875));
+        let integer = Some(&DefaultColumnType::Integer);
+        let float = Some(&DefaultColumnType::FloatingPoint);
+        assert_eq!(format_value(&real, LType::Real, integer), "-7");
+        assert_eq!(format_value(&real, LType::Real, float), "-7.875");
+        assert_eq!(format_value(&Value::Int(7), LType::Int, float), "7.000");
+        assert_eq!(format_value(&Value::Null, LType::Unknown, integer), "NULL");
+        assert_eq!(format_value(&Value::Str("7.875".into()), LType::Text, integer), "7.875");
+        assert_eq!(format_value(&Value::Str("7.875".into()), LType::Numeric, integer), "7");
+    }
 }
