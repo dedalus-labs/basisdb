@@ -11,7 +11,7 @@ use std::future;
 use std::sync::{Arc, Mutex};
 
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Events, Store, Txn};
+use basisdb_mvcc::{Events, Store};
 
 use super::{Kv, KvError, Pinned};
 use crate::serve::{Catalog, CatalogError};
@@ -45,14 +45,14 @@ impl Kv for Memory {
         )
     }
 
-    async fn commit(&self, txn: Txn) -> Result<bool, KvError> {
+    async fn commit(&self, batch: super::WriteBatch) -> Result<bool, KvError> {
         if self.racing {
             tokio::task::yield_now().await;
         }
         let _applier = self.commit.lock().map_err(|e| KvError::Internal(e.to_string()))?;
         let version = self.store.applied() + 1;
         self.store
-            .apply(version, txn, Events::Skip)
+            .apply(version, batch.into_txn(), Events::Skip)
             .map(|outcome| outcome.succeeded)
             .map_err(|e| KvError::Internal(e.to_string()))
     }

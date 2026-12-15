@@ -18,7 +18,10 @@ use crate::catalog::TableDesc;
 use crate::kv::keys;
 use crate::logical::{CmpOp, LExpr, LType, Literal};
 use crate::rows::{RowError, to_value};
-use crate::write::{MAX_STATEMENT_ROWS, Plan};
+use crate::write::Plan;
+
+// The fan-out budget bounds planning work independently of write admission.
+const MAX_PROBES: usize = 1000;
 
 #[derive(Default)]
 struct Terms {
@@ -167,7 +170,7 @@ impl<'a> Seek<'a> {
             probes = probes.saturating_mul(values.len());
             // A large Cartesian product isn't selective. Stop at the
             // preceding prefix and leave the rest to the residual filter.
-            if probes > MAX_STATEMENT_ROWS {
+            if probes > MAX_PROBES {
                 break;
             }
             non_null &= !values.contains(&Value::Null);
@@ -309,7 +312,7 @@ fn tuple_keys(
     let Some(items) = alternatives(pred) else {
         return Ok(None);
     };
-    if desc.primary_key.is_empty() || items.len() > MAX_STATEMENT_ROWS {
+    if desc.primary_key.is_empty() || items.len() > MAX_PROBES {
         return Ok(None);
     }
     let mut keys = BTreeSet::new();

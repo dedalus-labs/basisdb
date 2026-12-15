@@ -536,6 +536,7 @@ dependencies = [
  "miette",
  "num-integer",
  "pgwire",
+ "postcard",
  "postgres-types",
  "regex-lite",
  "serde",

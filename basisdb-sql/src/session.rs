@@ -113,7 +113,7 @@ pub(crate) async fn execute_in<D: Catalog + Kv>(
 
 pub(crate) async fn commit(db: &impl Kv, batch: Batch) -> Result<(), ServeError> {
     if let Some(txn) = batch.into_txn()
-        && !db.commit(txn).await?
+        && !db.commit(crate::kv::WriteBatch::try_from(txn)?).await?
     {
         return Err(RowError::Conflict.into());
     }

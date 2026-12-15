@@ -3,24 +3,19 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! SQL tables on the replicated store: a statement reads a linearizable
-//! snapshot of the range holding every SQL key and commits through the same
-//! path as the Txn RPC, so admission, limits, routing and dedup apply.
+//! A linearizable snapshot and a single native write batch cover the same
+//! SQL range. The public KV wire format is independent of this internal API.
 
-use std::ops::Bound;
-
-use basisdb_mvcc::{CompareResult, KeyRange, KeyValue, Op, Page, Target, Txn, Version};
-use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::compare::TargetUnion;
-use basisdb_proto::generated::basisdb::kv::v1::{
-    Compare as WireCompare, DeleteRangeOp, Op as WireOp, PutOp, TxnRequest, compare,
-};
-use basisdb_sql::kv::{Kv, KvError, Pinned, Snapshot, keys};
+use basisdb_mvcc::{KeyRange, KeyValue, Page, Version};
+use basisdb_sql::kv::{Kv, KvError, Pinned, Snapshot, WriteBatch, keys};
 use basisdb_storage::{EnginePin, Snapshot as Read};
 use connectrpc::{ConnectError, ErrorCode};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
+use crate::command::{KvApplyResult, KvCommand};
 use crate::read_store::ReadStore;
-use crate::service::KvApi;
+use crate::service::{KvApi, admit_puts};
+use crate::txn::TxnCommand;
 
 impl Kv for KvApi {
     async fn snapshot(&self) -> Result<Pinned, KvError> {
@@ -39,10 +34,15 @@ impl Kv for KvApi {
         }
     }
 
-    async fn commit(&self, txn: Txn) -> Result<bool, KvError> {
-        let request = request_of(&txn)?;
-        let response = self.txn_apply(request).await.map_err(|e| commit_error(&e))?;
-        Ok(response.succeeded)
+    async fn commit(&self, batch: WriteBatch) -> Result<bool, KvError> {
+        let range = self.ranges.for_span(&keys::all()).map_err(|e| internal(&e))?;
+        admit_puts(range, batch.put_bytes()).await.map_err(|e| commit_error(&e))?;
+        let txn = TxnCommand::write(batch);
+        let command = KvCommand::Txn { client_id: 0, sequence: 0, txn };
+        match range.runtime.propose(command).await.map_err(|e| commit_error(&e))? {
+            KvApplyResult::Txn(response) => Ok(response.succeeded),
+            _ => Err(KvError::Internal("SQL transaction result mismatch".into())),
+        }
     }
 }
 
@@ -81,81 +81,6 @@ fn read_run<T>(
 fn read_error(error: &basisdb_storage::Error) -> KvError {
     tracing::error!(%error, "SQL sorted-run read failed");
     KvError::Internal("SQL sorted-run read failed".into())
-}
-
-/// The Txn RPC request that runs `txn`. SQL writes only put typed values,
-/// delete ranges, and compare revisions.
-pub(crate) fn request_of(txn: &Txn) -> Result<TxnRequest, KvError> {
-    if !txn.failure.is_empty() {
-        return Err(KvError::Internal("a SQL transaction has no failure branch".into()));
-    }
-    let compare = txn.compares.iter().map(compare_of).collect::<Result<_, _>>()?;
-    let success = txn.success.iter().map(op_of).collect::<Result<_, _>>()?;
-    Ok(TxnRequest { compare, success, ..Default::default() })
-}
-
-fn compare_of(compare: &basisdb_mvcc::Compare) -> Result<WireCompare, KvError> {
-    let (target, target_union) = match compare.target {
-        Target::Create(revision) => {
-            (compare::Target::TARGET_CREATE, TargetUnion::CreateRevision(revision))
-        }
-        Target::Mod(revision) => (compare::Target::TARGET_MOD, TargetUnion::ModRevision(revision)),
-        Target::Version(version) => {
-            (compare::Target::TARGET_VERSION, TargetUnion::Version(version))
-        }
-        Target::Value(_) | Target::Field { .. } => {
-            return Err(KvError::Internal("SQL never compares values".into()));
-        }
-    };
-    let result = match compare.result {
-        CompareResult::Equal => compare::Result::RESULT_EQUAL,
-        CompareResult::NotEqual => compare::Result::RESULT_NOT_EQUAL,
-        CompareResult::Greater => compare::Result::RESULT_GREATER,
-        CompareResult::Less => compare::Result::RESULT_LESS,
-    };
-    let (key, range_end) = wire_range(&compare.keys)?;
-    Ok(WireCompare {
-        result: result.into(),
-        target: target.into(),
-        key,
-        range_end,
-        target_union: Some(target_union),
-        ..Default::default()
-    })
-}
-
-fn op_of(op: &Op) -> Result<WireOp, KvError> {
-    match op {
-        Op::Put { key, value } => {
-            let typed_value = Some(crate::value::wire_value(value.clone()));
-            let put =
-                PutOp { key: key.clone(), typed_value: typed_value.into(), ..Default::default() };
-            Ok(WireOp { request: put.into(), ..Default::default() })
-        }
-        Op::DeleteRange { keys } => {
-            let (key, range_end) = wire_range(keys)?;
-            let delete = DeleteRangeOp { key, range_end, ..Default::default() };
-            Ok(WireOp { request: delete.into(), ..Default::default() })
-        }
-        Op::Atomic { .. }
-        | Op::Range { .. }
-        | Op::CounterAdd { .. }
-        | Op::PutRef { .. }
-        | Op::JsonUpdate { .. }
-        | Op::PutRefPatched { .. } => Err(KvError::Internal(format!("SQL never writes {op:?}"))),
-    }
-}
-
-/// The etcd form of a key range: one key has an empty end, else the end is
-/// exclusive.
-fn wire_range(keys: &KeyRange) -> Result<(Vec<u8>, Vec<u8>), KvError> {
-    match keys {
-        (Bound::Included(key), Bound::Included(last)) if key == last => {
-            Ok((key.clone(), Vec::new()))
-        }
-        (Bound::Included(start), Bound::Excluded(end)) => Ok((start.clone(), end.clone())),
-        other => Err(KvError::Internal(format!("SQL never names the key range {other:?}"))),
-    }
 }
 
 /// A refusal before the entry is appended wrote nothing. After the append a

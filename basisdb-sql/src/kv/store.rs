@@ -5,7 +5,7 @@
 
 //! SQL consumes one fallible snapshot and commits through the node's KV API.
 
-use basisdb_mvcc::{KeyRange, KeyValue, Page, SharedPin, Txn, Version};
+use basisdb_mvcc::{KeyRange, KeyValue, Page, SharedPin, Version};
 
 /// An owned read view of the active store, held through transaction completion.
 pub type Pinned = Box<dyn Snapshot>;
@@ -37,9 +37,12 @@ pub trait Kv: Send + Sync + 'static {
     /// A snapshot that sees every write acknowledged before the call.
     fn snapshot(&self) -> impl Future<Output = Result<Pinned, KvError>> + Send;
 
-    /// Commits `txn` atomically. `Ok(false)` means a compare failed and
+    /// Commits `batch` atomically. `Ok(false)` means a compare failed and
     /// nothing was written.
-    fn commit(&self, txn: Txn) -> impl Future<Output = Result<bool, KvError>> + Send;
+    fn commit(
+        &self,
+        batch: super::WriteBatch,
+    ) -> impl Future<Output = Result<bool, KvError>> + Send;
 }
 
 /// A store that cannot read or commit.

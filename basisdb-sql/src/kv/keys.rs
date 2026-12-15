@@ -22,6 +22,8 @@ use crate::catalog::{ColumnDefault, ColumnDesc, TableDesc};
 use crate::logical::LType;
 use crate::rows::RowError;
 
+pub(super) const PREFIX: &[u8] = b"sql/";
+pub(super) const END: &[u8] = b"sql0";
 const DESCRIPTORS: &[u8] = b"sql/c/";
 const ROWS: &[u8] = b"sql/r/";
 const INT: u8 = 0x01;
@@ -31,7 +33,7 @@ const INTERVAL: u8 = 0x04;
 
 /// Every key SQL writes: `[sql/, sql0)`, since `0` follows `/`.
 pub fn all() -> KeyRange {
-    (Bound::Included(b"sql/".to_vec()), Bound::Excluded(b"sql0".to_vec()))
+    (Bound::Included(PREFIX.to_vec()), Bound::Excluded(END.to_vec()))
 }
 
 pub(crate) fn descriptors() -> KeyRange {

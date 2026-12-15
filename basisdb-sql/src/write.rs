@@ -36,9 +36,9 @@ use crate::{
     session::{Output, Tag},
 };
 
-/// The most rows one statement changes: each takes a compare and an op, and
-/// a transaction holds at most 1,024 of each.
-pub const MAX_STATEMENT_ROWS: usize = 1000;
+/// Maximum rows buffered for one write statement. The final physical
+/// write set, including indexes and earlier statements, has its own budget.
+pub const MAX_STATEMENT_ROWS: usize = 32 * 1024;
 
 /// Rows read from the store per page.
 const ROW_PAGE: usize = 1000;
@@ -329,9 +329,6 @@ pub(crate) fn insert(
     returning: &[usize],
     conflict: Option<&(usize, LExpr)>,
 ) -> Result<Output, RowError> {
-    if rows.len() > MAX_STATEMENT_ROWS {
-        return Err(RowError::TooManyRows { rows: rows.len(), limit: MAX_STATEMENT_ROWS });
-    }
     let indexes = index::load(plan, desc)?;
     let generated = crate::bind::generated::Generated::bind(desc)?;
     let mut inserted = BTreeSet::new();
