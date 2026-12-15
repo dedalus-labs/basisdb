@@ -23,7 +23,7 @@ use crate::token::ClientAuth;
 use crate::transport::MAX_IN_FLIGHT_PER_PEER;
 use crate::watch::CHANGES_BUFFER;
 
-/// Command bytes per append, so the largest one stays under the transport's message limit.
+/// Target command bytes when batching multiple log entries.
 const MAX_APPEND_COMMAND_BYTES: u64 = 128 * 1024;
 
 /// Runtime configuration derived from CLI flags and config files.
@@ -213,7 +213,12 @@ pub const STALE_PREFIX: &str = "stale-";
 /// Build the Raft configuration required by the current node runtime.
 pub fn raft_config(slot: Slot) -> ConsensusConfig {
     let mut config = ConsensusConfig::new(MemberId::first(slot).node());
-    // JSON spends up to four bytes per command byte and a batch may overshoot by one entry.
+    // A large append and its WAL sync can span multiple heartbeat periods.
+    // Allow three missed beats and a fourth round trip before campaigning.
+    let election = 5 * config.heartbeat_interval;
+    config.election_timeout = (election, 2 * election);
+    // Raft sends one entry even when it exceeds the batching target.
+    // The transport budgets for a full command plus base64 framing.
     config.max_bytes_per_msg = MAX_APPEND_COMMAND_BYTES;
     config.max_inflight_msgs = MAX_IN_FLIGHT_PER_PEER;
     config

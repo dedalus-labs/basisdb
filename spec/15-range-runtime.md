@@ -39,6 +39,12 @@ The applier and the image writer run at a lower scheduling priority than the
 Ready loop and the WAL writer, so a node short of CPU still ticks, heartbeats
 and syncs inside an election timeout.
 
+Heartbeats run every 75 ms. A large append and its WAL sync can outlast
+several heartbeats. The election window spans five to ten heartbeat
+intervals (375–750 ms). The minimum also sets the leader's quorum check.
+This gives a delayed fourth heartbeat time to arrive without changing
+what a replica must persist before acknowledging an append.
+
 - **`inputs`**: `Propose`, `Message`, `Install` (a snapshot streamed to
   `snapshot/incoming`), `SnapshotReport`, `ReadIndex`, `Configure`,
   `Transfer`, `CaughtUp`, `Applied(index)`, `Written(seq, index)`,
