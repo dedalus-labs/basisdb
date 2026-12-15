@@ -22,10 +22,8 @@ pub(super) struct Objects {
 struct Index {
     table: String,
     name: String,
-    primary: bool,
-    constraint: bool,
+    kind: index::Kind,
     hashed: bool,
-    unique: bool,
     keys: Vec<(ColumnDesc, bool)>,
     positions: Vec<i16>,
     predicate: String,
@@ -39,8 +37,8 @@ impl Index {
         Ok(vec![
             Int(object_id(&self.name)),
             Int(object_id(&self.table)),
-            Bool(self.primary),
-            Bool(self.unique),
+            Bool(self.kind == index::Kind::Primary),
+            Bool(self.kind.is_unique()),
             Bool(false),
             Bool(true),
             Bool(false),
@@ -54,7 +52,7 @@ impl Index {
     }
 
     fn definition(&self) -> String {
-        let unique = if self.unique { "UNIQUE " } else { "" };
+        let unique = if self.kind.is_unique() { "UNIQUE " } else { "" };
         let keys = self
             .keys
             .iter()
@@ -170,10 +168,8 @@ impl Objects {
                 indexes.push(Index {
                     table: desc.name.clone(),
                     name: format!("{}_pkey", desc.name),
-                    primary: true,
-                    constraint: true,
+                    kind: index::Kind::Primary,
                     hashed: false,
-                    unique: true,
                     positions: positions(&desc.primary_key)?,
                     keys,
                     predicate: String::new(),
@@ -197,10 +193,8 @@ impl Objects {
             indexes.push(Index {
                 table: desc.name.clone(),
                 name: index.name,
-                primary: false,
-                constraint: index.constraint,
+                kind: index.kind,
                 hashed: index.hashed,
-                unique: index.unique,
                 positions: positions(&index.columns)?,
                 keys: columns,
                 predicate,
@@ -287,13 +281,13 @@ impl Objects {
             "pg_constraint" => self
                 .indexes
                 .iter()
-                .filter(|i| i.constraint)
+                .filter(|i| i.kind.is_constraint())
                 .map(|i| {
                     vec![
                         Int(object_id(&i.name)),
                         Int(object_id(&i.table)),
                         Int(object_id(&i.name)),
-                        Str(if i.primary { "p" } else { "u" }.into()),
+                        Str(if i.kind == index::Kind::Primary { "p" } else { "u" }.into()),
                         Str(i.name.clone()),
                         Bool(false),
                         Bool(false),
@@ -309,7 +303,7 @@ impl Objects {
 
     fn key_columns(&self) -> Result<Rows, RowError> {
         let mut rows = vec![];
-        for index in self.indexes.iter().filter(|i| i.constraint) {
+        for index in self.indexes.iter().filter(|i| i.kind.is_constraint()) {
             for (position, (column, _)) in index.keys.iter().enumerate() {
                 let ordinal = i64::try_from(position + 1)
                     .map_err(|_| RowError::Overflow("key ordinal".into()))?;

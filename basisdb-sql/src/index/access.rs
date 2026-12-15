@@ -177,8 +177,10 @@ impl<'a> Seek<'a> {
             .get(count)
             .copied()
             .filter(|i| !index.is_some_and(|ix| ix.hashed) && terms.bounds.contains_key(i));
-        let point =
-            non_null && count > 0 && count == columns.len() && index.is_none_or(|ix| ix.unique);
+        let point = non_null
+            && count > 0
+            && count == columns.len()
+            && index.is_none_or(|ix| ix.kind.is_unique());
         Self { index, prefix: &columns[..count], range, point }
     }
 

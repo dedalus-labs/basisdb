@@ -365,7 +365,7 @@ fn index_column(id: i64, number: &Value, attributes: Rows) -> Value {
 }
 
 fn constraint(id: i64, definitions: Rows, usages: Rows) -> Value {
-    let Some(row) = definitions.iter().find(|row| row[0] == Int(id)) else {
+    let Some(row) = definitions.into_iter().find(|row| row[0] == Int(id)) else {
         return Null;
     };
     let kind = match &row[3] {

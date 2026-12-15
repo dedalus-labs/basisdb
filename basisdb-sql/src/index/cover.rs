@@ -41,7 +41,7 @@ pub(crate) fn ordered(plan: &mut Plan<'_>, query: &Logical) -> Result<Option<Ord
     for index in super::load(plan, &table)?.0 {
         if index.filter.is_some()
             || index.hashed
-            || index.unique
+            || index.kind.is_unique()
             || !index.provides(keys, &columns, &table)
         {
             continue;

@@ -45,7 +45,7 @@ impl Index {
             return Ok(None);
         }
         let mut out = self.prefix();
-        let mut enforce = self.unique;
+        let mut enforce = self.kind.is_unique();
         for (&i, &desc) in self.columns.iter().zip(&self.descending) {
             enforce &= row[i] != Value::Null;
             self.append(&mut out, &row[i], desc)?;
@@ -130,7 +130,7 @@ impl Index {
             data = data.get(8..).ok_or_else(invalid)?;
         }
         let mut parts = vec![std::borrow::Cow::Borrowed(&[][..]); desc.columns.len()];
-        let mut unique = self.unique;
+        let mut unique = self.kind.is_unique();
         for (&i, &desc) in self.columns.iter().zip(&self.descending) {
             parts[i] = keys::take_component(&mut data, desc)?;
             unique &= parts[i].as_ref() != [0xff];

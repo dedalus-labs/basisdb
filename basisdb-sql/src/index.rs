@@ -159,7 +159,8 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
     }
     let filter = predicate.as_ref().map(bind_predicate).transpose()?.unwrap_or(Value::Null);
     let rows = plan.read(&table, None)?;
-    let mut fields = definition(&table, fields, *unique, filter, false);
+    let kind = if *unique { Kind::Unique } else { Kind::Secondary };
+    let mut fields = definition(&table, fields, kind, filter);
     // A stale size estimate can affect cost, never visibility.
     let count = i64::try_from(rows.len()).map_err(|_| RowError::Limit("index cardinality"))?;
     fields.insert("rows".into(), Value::Int(count));
@@ -199,15 +200,14 @@ fn bind_predicate(expr: &Expr) -> Result<Value, RowError> {
 fn definition(
     table: &TableDesc,
     fields: Vec<Value>,
-    unique: bool,
+    kind: Kind,
     filter: Value,
-    constraint: bool,
 ) -> BTreeMap<String, Value> {
     BTreeMap::from([
-        ("constraint".into(), Value::Bool(constraint)),
+        ("constraint".into(), Value::Bool(kind.is_constraint())),
         ("table".into(), Value::Str(table.name.clone())),
         ("columns".into(), Value::List(fields)),
-        ("unique".into(), Value::Bool(unique)),
+        ("unique".into(), Value::Bool(kind.is_unique())),
         ("filter".into(), filter),
     ])
 }
@@ -224,7 +224,7 @@ pub(crate) fn declare_unique(
     {
         return Err(RowError::DuplicateTable(name));
     }
-    let metadata = Value::Map(definition(table, fields, true, Value::Null, true));
+    let metadata = Value::Map(definition(table, fields, Kind::UniqueConstraint, Value::Null));
     Index::bind(&name, table, &metadata)?;
     plan.put(metadata_key(&name), metadata, None);
     Ok(())
@@ -341,11 +341,29 @@ impl Indexes {
     }
 }
 
+/// The catalog and the writer must agree about the source of uniqueness.
+/// A standalone unique index cannot be restored as a table constraint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Primary,
+    UniqueConstraint,
+    Unique,
+    Secondary,
+}
+
+impl Kind {
+    pub(crate) fn is_constraint(self) -> bool {
+        matches!(self, Self::Primary | Self::UniqueConstraint)
+    }
+    pub(crate) fn is_unique(self) -> bool {
+        self != Self::Secondary
+    }
+}
+
 pub(crate) struct Index {
     pub(crate) hashed: bool,
     pub(crate) name: String,
-    pub(crate) unique: bool,
-    pub(crate) constraint: bool,
+    pub(crate) kind: Kind,
     pub(crate) columns: Vec<usize>,
     pub(crate) descending: Vec<bool>,
     // Non-injective order keys need their original fields for projection.
@@ -462,10 +480,10 @@ impl Index {
             labels: columns.iter().map(|&i| table.columns[i].name.clone()).collect(),
             name: name.to_owned(),
             hashed,
-            unique: *unique,
-            constraint: match fields.get("constraint") {
-                None | Some(Value::Bool(false)) => false,
-                Some(Value::Bool(true)) if *unique => true,
+            kind: match (unique, fields.get("constraint")) {
+                (true, Some(Value::Bool(true))) => Kind::UniqueConstraint,
+                (true, None | Some(Value::Bool(false))) => Kind::Unique,
+                (false, None | Some(Value::Bool(false))) => Kind::Secondary,
                 _ => return Err(invalid()),
             },
             columns,
