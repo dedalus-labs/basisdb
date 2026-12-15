@@ -24,16 +24,21 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 PG = "postgresql-19.0"
 DIGEST = "a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d"
-# Standalone upstream files. Run the same driver against the reference first.
+# Unmodified upstream files. Run the same driver against the reference first.
 REGRESSION = (
     "boolean",
     "uuid",
     "date",
     "time",
+    "timetz",
     "timestamp",
     "timestamptz",
     "bit",
     "interval",
+    "int2",
+    "int4",
+    "int8",
+    "varchar",
 )
 HOST = "127.0.0.1"
 SEEDS = 200
@@ -64,6 +69,19 @@ def corpus(tmp: Path) -> Path:
     regress = Path(PG) / "src/test/regress"
     subprocess.run(["tar", "-xjf", archive, "-C", tmp, regress], check=True)
     return tmp / regress
+
+
+def regression_tables(source: Path) -> str:
+    """Load the upstream table definitions and rows required by the type tests."""
+    setup = (source / "sql/test_setup.sql").read_text()
+    tables = []
+    for name in ("INT2_TBL", "INT4_TBL", "INT8_TBL", "VARCHAR_TBL"):
+        start = setup.index(f"CREATE TABLE {name}(")
+        # These fixture blocks end with PostgreSQL's storage maintenance.
+        # Use their original CREATE and INSERT on both disposable servers.
+        end = setup.index(f"VACUUM {name};", start)
+        tables.append(setup[start:end])
+    return "\n".join(tables)
 
 
 def free_ports(count: int) -> list[str]:
@@ -410,6 +428,13 @@ def main(out: Path) -> int:
                     )
                     if restored != "42|forty-two\n":
                         raise RuntimeError(f"{table} changed during dump/restore")
+                subprocess.run(
+                    psql,
+                    input=regression_tables(source),
+                    env=env,
+                    text=True,
+                    check=True,
+                )
                 folder = out / name
                 folder.mkdir()
                 lane(

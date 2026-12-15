@@ -42,13 +42,31 @@ the JSON. Every check has a different purpose.
   must pass. Empty inputs, refusals and skips fail. The broader diagnostic
   report also includes SQLite-specific scripts. It is not the release gate.
 * **Upstream behavior.** Run the unchanged boolean, uuid, date, time,
-  timestamp, timestamptz, bit and interval scripts with [pg_regress][regress].
-  The same eight files must pass on a fresh PostgreSQL instance, which
-  controls for locale, installation and fixture problems.
+  timetz, timestamp, timestamptz, bit, interval, int2, int4, int8 and varchar
+  scripts with [pg_regress][regress]. Both servers load the four
+  required CREATE and INSERT blocks from the pinned upstream
+  `test_setup.sql`. The same 13 files must pass on a fresh PostgreSQL
+  instance to control for locale, installation and fixture problems.
 * **Client protocols.** Execute a parameterized statement twice through
   pgbench prepared mode and verify its value. Dump a table through pg_dump,
   restore it into a fresh PostgreSQL database, and check its row. Run both
   controls against PostgreSQL before interpreting the BasisDB result.
+
+## Full corpus
+
+Run all 622 files from the same verified archive, including SQLite-specific
+cases. The report goes to standard output. Each file gets a fresh database.
+Files run in parallel and results appear in path order.
+
+```sh
+bash tests/sql/slt.sh --all > /tmp/bdb-corpus.md
+```
+
+This is a diagnostic. The report separates failures, refused operations and
+engine-specific skips. For instance, PostgreSQL rejects unary plus on text
+and protects views with dependents. SQLite accepts both the unary operator
+and a parent view drop. Preserve those differences when assessing the
+PostgreSQL dialect. The original five-file strict check remains mandatory.
 
 ## Crash recovery
 
@@ -104,7 +122,7 @@ cargo run --locked --bin bdb-sqlcheck -- diff --profile postgres --seed 1 --pref
 The suite is a necessary gate for the tested contract. Before accepting a
 production workload, also require the full workspace suite, its real client
 and migration corpus, named throughput and tail-latency budgets, recovery
-from backup, and failure testing across independent zones. The eight
+from backup, and failure testing across independent zones. The selected
 upstream scripts cover only part of PostgreSQL. Add a reproducer for each
 new divergence. Keep the [proof scope](../../spec/16-sql.md#proof-boundaries)
 separate from workload results.
