@@ -555,6 +555,7 @@ dependencies = [
  "basisdb-mvcc",
  "basisdb-sql",
  "clap",
+ "futures",
  "hegeltest",
  "miette",
  "rand 0.10.4",
