@@ -11,12 +11,17 @@ use std::collections::{HashMap, HashSet};
 use basisdb_mvcc::Value;
 
 use super::{Execution, RowError};
-use crate::logical::{LAgg, LExpr};
+use crate::interval::Interval;
+use crate::logical::{LAgg, LExpr, LType};
 
 enum Acc {
+    Float(crate::float::Total),
     Count(i64),
-    Distinct(HashSet<Value>),
+    Array(super::execute::Rows),
+    Interval { total: Interval, count: u32 },
+    Distinct { seen: HashSet<Value>, inner: Box<Acc> },
     Sum(Option<i128>),
+    StringAgg(Option<String>),
     Avg { total: i128, count: u64 },
     Min(Option<Value>),
     Max(Option<Value>),
@@ -26,9 +31,19 @@ impl Acc {
     fn new(agg: &LAgg) -> Self {
         match agg {
             LAgg::CountStar | LAgg::Count(_) => Self::Count(0),
-            LAgg::CountDistinct(_) => Self::Distinct(HashSet::new()),
+            LAgg::Distinct(agg) => {
+                Self::Distinct { seen: HashSet::new(), inner: Box::new(Self::new(agg)) }
+            }
+            LAgg::Avg(e) | LAgg::Sum(e) if e.ty().is_float() => {
+                Self::Float(crate::float::Total::default())
+            }
+            LAgg::Avg(e) | LAgg::Sum(e) if e.ty() == LType::Interval => {
+                Self::Interval { total: Interval::default(), count: 0 }
+            }
+            LAgg::Array { .. } => Self::Array(Vec::new()),
             LAgg::Avg(_) => Self::Avg { total: 0, count: 0 },
             LAgg::Sum(_) => Self::Sum(None),
+            LAgg::StringAgg(..) => Self::StringAgg(None),
             LAgg::Min(_) => Self::Min(None),
             LAgg::Max(_) => Self::Max(None),
         }
@@ -41,25 +56,68 @@ impl Acc {
         row: &[Value],
     ) -> Result<(), RowError> {
         let value = match agg {
+            LAgg::Distinct(inner) => {
+                let Self::Distinct { seen, inner: acc } = self else {
+                    return Err(RowError::Corrupt("inconsistent distinct accumulator".into()));
+                };
+                let (LAgg::Count(e) | LAgg::Sum(e) | LAgg::Avg(e)) = inner.as_ref() else {
+                    return Err(RowError::Unsupported(agg.to_string()));
+                };
+                let value = execution.eval(e, row)?;
+                if value == Value::Null
+                    || !seen.insert(super::numeric::identity(value.clone(), e.ty())?)
+                {
+                    return Ok(());
+                }
+                return acc.accumulate(inner, value);
+            }
             LAgg::CountStar => Value::Bool(true),
+            LAgg::Array { value, order, .. } => {
+                let Self::Array(rows) = self else {
+                    return Err(RowError::Corrupt("array aggregate".into()));
+                };
+                let value = execution.eval(value, row)?;
+                rows.push(super::window::keyed(execution, order, row, value)?);
+                return Ok(());
+            }
             LAgg::Count(e)
-            | LAgg::CountDistinct(e)
             | LAgg::Avg(e)
             | LAgg::Sum(e)
+            | LAgg::StringAgg(e, _)
             | LAgg::Min(e)
             | LAgg::Max(e) => execution.eval(e, row)?,
         };
-        // Every aggregate but COUNT(*) skips NULL inputs.
+        // Arrays retained NULL elements above. The remaining aggregates skip NULLs.
         if value == Value::Null {
             return Ok(());
         }
+        self.accumulate(agg, value)
+    }
+
+    fn accumulate(&mut self, agg: &LAgg, value: Value) -> Result<(), RowError> {
         match (self, value) {
             (Self::Count(n), _) => *n += 1,
-            (Self::Distinct(seen), value) => {
-                let LAgg::CountDistinct(expr) = agg else {
-                    return Err(RowError::Corrupt("inconsistent distinct accumulator".into()));
+            (Self::Float(total), Value::Float(n)) => total.add(n, agg.ty())?,
+            (Self::Interval { total, count }, Value::Bytes(bytes)) => {
+                *total = total.add(Interval::decode(&bytes)?)?;
+                *count = count.checked_add(1).ok_or(RowError::Limit("interval inputs"))?;
+            }
+            (Self::Float(_) | Self::Array(_) | Self::Interval { .. }, _) => {
+                return Err(RowError::Corrupt("aggregate input".into()));
+            }
+            (Self::Distinct { .. }, _) => {
+                return Err(RowError::Corrupt("nested distinct accumulator".into()));
+            }
+            (Self::StringAgg(output), value) => {
+                let (LAgg::StringAgg(_, delimiter), Value::Str(text)) = (agg, value) else {
+                    return Err(RowError::Corrupt("expected text in string_agg".into()));
                 };
-                seen.insert(super::numeric::identity(value, expr.ty())?);
+                if let Some(previous) = output {
+                    previous.push_str(delimiter);
+                    previous.push_str(&text);
+                } else {
+                    *output = Some(text);
+                }
             }
             (Self::Avg { total, count }, Value::Int(n)) => {
                 // At most usize::MAX input rows, each a signed 64-bit integer.
@@ -86,15 +144,41 @@ impl Acc {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, RowError> {
+    fn finish(self, agg: &LAgg, planner: &mut crate::Planner) -> Result<Value, RowError> {
         Ok(match self {
+            Self::Float(total) => total.finish(matches!(agg, LAgg::Avg(_))),
+            Self::Interval { count: 0, .. }
+            | Self::Sum(None)
+            | Self::Min(None)
+            | Self::Max(None) => Value::Null,
+            Self::Interval { total, count } => {
+                let result =
+                    if matches!(agg, LAgg::Avg(_)) { total.div(f64::from(count))? } else { total };
+                Value::Bytes(result.encode())
+            }
+            Self::Array(rows) if rows.is_empty() => Value::Null,
+            Self::Array(rows) => {
+                let LAgg::Array { order, .. } = agg else {
+                    return Err(RowError::Corrupt("array order".into()));
+                };
+                Value::List(super::window::ordered(rows, order, planner)?)
+            }
+            Self::StringAgg(value) => value.map_or(Value::Null, Value::Str),
             Self::Count(n) => Value::Int(n),
-            Self::Distinct(seen) => Value::Int(i64::try_from(seen.len()).unwrap_or(i64::MAX)),
-            Self::Sum(None) | Self::Min(None) | Self::Max(None) => Value::Null,
-            Self::Avg { total, count } => super::numeric::average(total, count),
-            Self::Sum(Some(total)) => Value::Int(
-                i64::try_from(total).map_err(|_| RowError::Overflow(format!("SUM = {total}")))?,
-            ),
+            Self::Distinct { inner, .. } => {
+                let LAgg::Distinct(agg) = agg else {
+                    return Err(RowError::Corrupt("inconsistent distinct output".into()));
+                };
+                return inner.finish(agg, planner);
+            }
+            Self::Avg { total, count } => super::numeric::average(total, count)?,
+            // Return compact integers while they fit. Only SUM(bigint) has
+            // a NUMERIC result and can represent a wider exact integer.
+            Self::Sum(Some(total)) => match i64::try_from(total) {
+                Ok(n) => Value::Int(n),
+                Err(_) if agg.ty() == LType::Numeric => Value::Str(total.to_string()),
+                Err(_) => return Err(RowError::Overflow(format!("SUM = {total}"))),
+            },
             Self::Min(Some(v)) | Self::Max(Some(v)) => v,
         })
     }
@@ -128,8 +212,8 @@ pub(super) fn run(
     groups
         .into_iter()
         .map(|(mut key, accs)| {
-            for acc in accs {
-                key.push(acc.finish()?);
+            for (acc, agg) in accs.into_iter().zip(aggs) {
+                key.push(acc.finish(agg, execution.planner)?);
             }
             Ok(key)
         })

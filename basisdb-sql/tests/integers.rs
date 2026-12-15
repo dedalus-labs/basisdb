@@ -108,3 +108,34 @@ async fn check_overflow_at_the_declared_width() {
     check_error(&db, "SELECT CAST('9223372036854775808' AS BIGINT)", "22003").await;
     check_error(&db, "SELECT CAST('bad' AS BIGINT)", "22P02").await;
 }
+
+/// Every signed integer operation must preserve the operand width. A
+/// remainder can exist even when the corresponding quotient overflows.
+#[tokio::test]
+async fn integer_operators_preserve_width_and_sign() {
+    let db = Memory::new();
+    for (sql, expected) in [
+        (
+            "SELECT (-32768)::int2 % (-1)::int2, (-1::int2<<15), (-1::int4<<31)",
+            vec![0, i64::from(i16::MIN), i64::from(i32::MIN)],
+        ),
+        ("SELECT -42::int8 # 15::int8, -1::int8 >> 4, ~0::int2", vec![-39, -1, -1]),
+        ("SELECT 3::int4 << 32, 1::int2 << 16, 1::int2 << 32", vec![3, 0, 1]),
+        ("SELECT gcd(-330,462), lcm(-330,462), lcm((-2147483648)::int4,0)", vec![66, 2310, 0]),
+    ] {
+        let Output::Rows { rows, .. } = run(&db, sql).await.expect(sql) else {
+            panic!("missing result")
+        };
+        assert_eq!(rows, vec![expected.into_iter().map(Value::Int).collect::<Vec<_>>()], "{sql}");
+    }
+    check_error(&db, "SELECT 1%0", "22012").await;
+    check_error(&db, "SELECT gcd((-2147483648)::int4,0)", "22003").await;
+    check_error(&db, "SELECT lcm(2147483647,2)", "22003").await;
+}
+
+#[tokio::test]
+async fn reject_unary_plus_on_text_columns() {
+    let db = Memory::new();
+    run(&db, "CREATE TABLE names (label TEXT)").await.expect("create");
+    check_error(&db, "SELECT +label FROM names", "42883").await;
+}

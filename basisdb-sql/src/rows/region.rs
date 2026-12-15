@@ -118,8 +118,7 @@ impl<'a> Region<'a> {
             else {
                 continue;
             };
-            // Raw value hashing is valid only when it agrees with SQL equality.
-            if [left.ty(), right.ty()].contains(&crate::logical::LType::Numeric) {
+            if !super::numeric::binary_equality(left.ty(), right.ty()) {
                 continue;
             }
             for (&this, &slot) in [(a, b), (b, a)] {
@@ -219,6 +218,22 @@ impl Cursor<'_> {
     }
 }
 
+fn product(left: &Rows, right: &Rows) -> Result<Rows, RowError> {
+    let (Some(a), Some(b)) = (left.first(), right.first()) else { return Ok(Vec::new()) };
+    let count = left.len().saturating_mul(right.len());
+    super::join::check_size(count - 1, a.len() + b.len())?;
+    let mut result = Vec::with_capacity(count);
+    let swap = left.len() < right.len();
+    let (outer, inner) = if swap { (right, left) } else { (left, right) };
+    for first in outer {
+        for second in inner {
+            let (a, b) = if swap { (second, first) } else { (first, second) };
+            result.push(a.iter().chain(b).cloned().collect());
+        }
+    }
+    Ok(result)
+}
+
 impl Execution<'_> {
     pub(super) fn region(
         &mut self,
@@ -231,6 +246,20 @@ impl Execution<'_> {
             region.constrain(filter, 0)?;
         }
         let data = region.load(self)?;
+        // Two independently filtered scans form a Cartesian product.
+        // Reuse the smaller input in the inner loop; neither a hash table
+        // nor a per-pair predicate or a sort is necessary.
+        if let [a, b] = data.as_slice()
+            && region.sources.iter().all(|s| matches!(s.plan, Logical::Scan { .. }))
+            && region.predicates.iter().all(|p| {
+                region
+                    .sources
+                    .iter()
+                    .any(|s| remap(p.clone(), &|i| s.slots.contains(&i).then_some(i)).is_ok())
+            })
+        {
+            return product(a, b);
+        }
         let inputs = region.estimates(&data);
         region.execute(&data, &inputs, self.planner)
     }

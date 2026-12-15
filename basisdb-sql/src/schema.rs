@@ -7,7 +7,6 @@
 use crate::bind::{ddl::bind_column, object_name};
 use crate::catalog::{ColumnDefault, TableDesc};
 use crate::kv::{Kv, keys};
-use crate::logical::{LExpr, Literal};
 use crate::rows::RowError;
 use crate::serve::ServeError;
 use crate::session::{Output, Tag};
@@ -21,6 +20,21 @@ pub(crate) fn ddl(
     statement: &Statement,
 ) -> Result<Option<Output>, ServeError> {
     let tag = match statement {
+        Statement::Truncate(t)
+            if t.partitions.is_none()
+                && t.on_cluster.is_none()
+                && !t.if_exists
+                && t.cascade.is_none()
+                && !matches!(t.identity, Some(sqlparser::ast::TruncateIdentityOption::Restart)) =>
+        {
+            let [target] = t.table_names.as_slice() else {
+                return Err(RowError::Unsupported("truncating multiple tables".into()).into());
+            };
+            let name = object_name(&target.name).map_err(Error::from)?;
+            plan.require_table(&name)?;
+            index::truncate(plan, &name)?;
+            Tag::Truncate
+        }
         Statement::CreateIndex(_) => {
             index::ddl(plan, statement)?;
             Tag::CreateIndex
@@ -56,6 +70,22 @@ pub(crate) fn ddl(
                     return Err(RowError::Unsupported(op.to_string()).into());
                 };
                 let (column, primary) = bind_column(column_def).map_err(Error::from)?;
+                if matches!(column.default, Some(ColumnDefault::Generated(_))) {
+                    return Err(RowError::Unsupported(
+                        "adding a stored expression to an existing table".into(),
+                    )
+                    .into());
+                }
+                if column_def
+                    .options
+                    .iter()
+                    .any(|o| matches!(o.option, sqlparser::ast::ColumnOption::Unique(_)))
+                {
+                    return Err(RowError::Unsupported(
+                        "adding a unique column to an existing table".into(),
+                    )
+                    .into());
+                }
                 if primary || column.default == Some(ColumnDefault::Identity) {
                     return Err(
                         RowError::Unsupported("adding a primary key or identity".into()).into()
@@ -98,7 +128,7 @@ pub(crate) async fn reserve(
     db: &impl Kv,
     plan: &mut Plan<'_>,
     desc: &TableDesc,
-    rows: &mut [Vec<Option<LExpr>>],
+    rows: &mut [Vec<Option<Value>>],
 ) -> Result<(), ServeError> {
     if rows.len() > crate::MAX_STATEMENT_ROWS {
         return Err(
@@ -155,7 +185,7 @@ pub(crate) async fn reserve(
         };
         for row in rows.iter_mut().filter(|row| row[index].is_none()) {
             last += 1;
-            row[index] = Some(LExpr::Lit(Literal::Int(last)));
+            row[index] = Some(Value::Int(last));
         }
     }
     Ok(())
@@ -174,8 +204,16 @@ pub(crate) fn default_value(
                 column: column.name.clone(),
             });
         }
-        None => Value::Null,
-        Some(ColumnDefault::Text(s)) => Value::Str(s.clone()),
+        None | Some(ColumnDefault::Generated(_)) => Value::Null,
+        Some(ColumnDefault::Text(s) | ColumnDefault::Bit(s)) => Value::Str(s.clone()),
+        Some(ColumnDefault::Now) if column.ty == crate::logical::LType::Text => {
+            let s = crate::settings::current();
+            let text =
+                crate::temporal::format_timestamp_with(timestamp, s.style, s.order, Some(&s.zone))
+                    .map_err(SqlError::from)?;
+            Value::Str(text)
+        }
+
         Some(ColumnDefault::Now) => Value::Int(timestamp),
         Some(ColumnDefault::Identity) => {
             return Err(RowError::Corrupt("missing identity allocation".into()));

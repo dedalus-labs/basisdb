@@ -15,12 +15,17 @@ use crate::catalog::TableSchema;
 use crate::error::{SqlError, unsupported};
 use crate::logical::Command;
 
+mod common;
 pub(crate) mod ddl;
 mod dml;
+pub(crate) use dml::{assignment, bind_targets};
 mod expr;
+pub(crate) mod generated;
+pub(crate) mod parameters;
 pub(crate) mod query;
 mod scope;
 mod sets;
+mod validation;
 
 tokio::task_local! {
     // Every expression in a statement sees the same transaction start.
@@ -38,6 +43,7 @@ pub fn bind(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlErr
 pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlError> {
     match statement {
         Statement::Query(query) => query::bind(query, lookup).map(Command::Query),
+        Statement::Explain { .. } => crate::explain::bind(statement, lookup),
         Statement::CreateTable(create) => ddl::create(create),
         Statement::Drop { .. } => ddl::drop(statement),
         Statement::Insert(insert) => dml::insert(insert, lookup),
@@ -45,6 +51,16 @@ pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<C
         Statement::Delete(delete) => dml::delete(delete, lookup),
         _ => Err(unsupported("this statement")),
     }
+}
+
+/// A routine expression can resolve only its argument and local slots.
+pub(crate) fn routine_scalar(
+    expr: &Expr,
+    frame: &[String],
+) -> Result<crate::logical::LExpr, SqlError> {
+    let scope =
+        scope::Scope::table("", frame.iter().map(|s| (s.clone(), crate::logical::LType::Text)));
+    expr::Exprs::row(&scope, "routine").bind(expr)
 }
 
 /// The schema of the table `name` names.
@@ -58,6 +74,7 @@ fn table(name: &ObjectName, lookup: Lookup<'_>) -> Result<(String, TableSchema),
 fn row_table(name: &ObjectName, lookup: Lookup<'_>) -> Result<crate::catalog::TableDesc, SqlError> {
     match table(name, lookup)? {
         (_, TableSchema::Rows(desc)) => Ok(desc),
+        (table, TableSchema::Common(_)) => Err(SqlError::ReadOnlyView(table)),
         (table, TableSchema::Documents) => {
             Err(unsupported(format!("writes to the document table {table}")))
         }
@@ -91,13 +108,54 @@ fn column_name(expr: &Expr) -> String {
             Some(ObjectNamePart::Identifier(id)) => ident_name(id),
             _ => "?column?".into(),
         },
+        Expr::AtTimeZone { .. } => "timezone".into(),
         Expr::Extract { .. } => "extract".into(),
+        Expr::Interval(_) => "interval".into(),
         Expr::Case { .. } => "case".into(),
-        Expr::Cast { expr, .. } => match column_name(expr) {
-            name if name == "?column?" => "int8".into(),
+        Expr::Position { .. } => "position".into(),
+        Expr::Substring { .. } => "substring".into(),
+        Expr::Overlay { .. } => "overlay".into(),
+        Expr::TypedString(t) => type_label(&t.data_type),
+        Expr::Cast { expr, data_type, .. } => match column_name(expr) {
+            name if name == "?column?"
+                || matches!(expr.as_ref(), Expr::Cast { .. } | Expr::TypedString(_)) =>
+            {
+                type_label(data_type)
+            }
             name => name,
         },
         _ => "?column?".into(),
+    }
+}
+
+fn type_label(data: &sqlparser::ast::DataType) -> String {
+    use sqlparser::ast::DataType;
+    match data {
+        DataType::Bool | DataType::Boolean => "bool".into(),
+        DataType::Time(
+            _,
+            sqlparser::ast::TimezoneInfo::WithTimeZone | sqlparser::ast::TimezoneInfo::Tz,
+        ) => "timetz".into(),
+        DataType::Time(..) => "time".into(),
+        DataType::Timestamp(
+            _,
+            sqlparser::ast::TimezoneInfo::WithTimeZone | sqlparser::ast::TimezoneInfo::Tz,
+        ) => "timestamptz".into(),
+        DataType::Timestamp(..) => "timestamp".into(),
+        DataType::BigInt(_) | DataType::Int8(_) => "int8".into(),
+        DataType::Int(_) | DataType::Integer(_) | DataType::Int4(_) => "int4".into(),
+        DataType::SmallInt(_) | DataType::Int2(_) => "int2".into(),
+        DataType::Real | DataType::Float4 => "float4".into(),
+        DataType::Float(_) | DataType::DoublePrecision | DataType::Float8 => {
+            if matches!(crate::input::data_type(data), Ok(crate::logical::LType::Real)) {
+                "float4".into()
+            } else {
+                "float8".into()
+            }
+        }
+        DataType::Bit(_) => "bit".into(),
+        DataType::VarBit(_) | DataType::BitVarying(_) => "varbit".into(),
+        _ => data.to_string().to_ascii_lowercase(),
     }
 }
 

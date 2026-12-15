@@ -29,7 +29,7 @@ use basisdb_mvcc::{Compare, CompareResult, KeyRange, KeyValue, Op, Record, Targe
 
 use crate::catalog::{ColumnDefault, TableDesc};
 use crate::kv::{Snapshot, keys};
-use crate::logical::LExpr;
+use crate::logical::{LExpr, LType};
 use crate::rows::{RowError, eval, keeps};
 use crate::{
     index, schema,
@@ -280,6 +280,7 @@ pub(crate) fn create(
     if documents.contains(&desc.name)
         || plan.describe(&desc.name)?.is_some()
         || index::exists(plan, &desc.name)?
+        || crate::view::exists(plan, &desc.name)?
     {
         return Err(RowError::DuplicateTable(desc.name.clone()));
     }
@@ -296,10 +297,17 @@ pub(crate) fn create(
     Ok(())
 }
 
-pub(crate) fn drop(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
-    let seen = plan
-        .get(keys::descriptor(name))?
-        .ok_or_else(|| RowError::UndefinedTable(name.to_owned()))?;
+pub(crate) fn drop(plan: &mut Plan<'_>, name: &str, if_exists: bool) -> Result<(), RowError> {
+    let Some(seen) = plan.get(keys::descriptor(name))? else {
+        if crate::view::exists(plan, name)? {
+            return Err(RowError::WrongObject { name: name.to_owned(), kind: "table" });
+        }
+        if if_exists {
+            return Ok(());
+        }
+        return Err(RowError::UndefinedTable(name.to_owned()));
+    };
+    crate::view::check_drop(plan, name, "table")?;
     let desc = keys::decode_descriptor(&seen.record.value)?;
     for (idx, c) in desc.columns.iter().enumerate() {
         if c.default == Some(ColumnDefault::Identity)
@@ -317,7 +325,7 @@ pub(crate) fn drop(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
 pub(crate) fn insert(
     plan: &mut Plan<'_>,
     desc: &TableDesc,
-    rows: &[Vec<Option<LExpr>>],
+    rows: Vec<Vec<Option<Value>>>,
     returning: &[usize],
     conflict: Option<&(usize, LExpr)>,
 ) -> Result<Output, RowError> {
@@ -325,22 +333,25 @@ pub(crate) fn insert(
         return Err(RowError::TooManyRows { rows: rows.len(), limit: MAX_STATEMENT_ROWS });
     }
     let indexes = index::load(plan, desc)?;
+    let generated = crate::bind::generated::Generated::bind(desc)?;
     let mut inserted = BTreeSet::new();
     let mut output = Vec::new();
-    for exprs in rows {
-        let mut row = exprs
-            .iter()
+    let count = rows.len() as u64;
+    for values in rows {
+        let mut row = values
+            .into_iter()
             .enumerate()
-            .map(|(index, e)| match e {
-                Some(expr) => eval(expr, &[]),
-                None => schema::default_value(desc, index, plan.timestamp()),
+            .map(|(index, value)| {
+                value.map_or_else(|| schema::default_value(desc, index, plan.timestamp()), Ok)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        generated.apply(&mut row)?;
         check_row(desc, &mut row)?;
         let mut key = keys::row_prefix(&desc.name, desc.primary_key.iter().map(|&i| &row[i]))?;
-        // Generate once on the SQL leader. Replicas apply the same KV key.
+        // A time-ordered hidden key keeps adjacent heap inserts together.
+        // The leader generates it once, so replicas apply the same bytes.
         if desc.primary_key.is_empty() {
-            key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+            key.extend_from_slice(uuid::Uuid::now_v7().as_bytes());
         }
         let seen = plan.get(key.clone())?;
         let repeated = !inserted.insert(key.clone());
@@ -357,6 +368,7 @@ pub(crate) fn insert(
             let old = keys::decode_row(desc, &previous.record.value)?;
             row.clone_from(&old);
             row[*idx] = eval(expr, &old)?;
+            generated.apply(&mut row)?;
             check_row(desc, &mut row)?;
             Some(old)
         } else {
@@ -369,7 +381,7 @@ pub(crate) fn insert(
         }
     }
     if returning.is_empty() {
-        return Ok(Output::Affected { tag: Tag::Insert, rows: rows.len() as u64 });
+        return Ok(Output::Affected { tag: Tag::Insert, rows: count });
     }
     let columns =
         returning.iter().map(|&i| (desc.columns[i].name.clone(), desc.columns[i].ty)).collect();
@@ -385,11 +397,13 @@ pub(crate) fn update(
     let desc = plan.require_table(table)?;
     let indexes = index::load(plan, &desc)?;
     let matched = plan.select_matching(&desc, &indexes, filter)?;
+    let generated = crate::bind::generated::Generated::bind(&desc)?;
     for (seen, old) in &matched {
         let mut new = old.clone();
         for (index, expr) in sets {
             new[*index] = eval(expr, old)?;
         }
+        generated.apply(&mut new)?;
         check_row(&desc, &mut new)?;
         indexes.replace(plan, &seen.key, Some(old), Some(&new))?;
         plan.put(seen.key.clone(), keys::encode_row(&desc, &new), Some(seen));
@@ -417,6 +431,9 @@ pub(crate) fn check_row(desc: &TableDesc, row: &mut [Value]) -> Result<(), RowEr
     for (column, value) in desc.columns.iter().zip(row) {
         if let Value::Int(n) = value {
             column.ty.check_integer(*n)?;
+            if let LType::TimestampPrecision { digits, .. } = column.ty {
+                *n = crate::temporal::round_timestamp(*n, digits).map_err(crate::SqlError::from)?;
+            }
         }
         if column.not_null && *value == Value::Null {
             return Err(RowError::NotNull {
@@ -426,12 +443,8 @@ pub(crate) fn check_row(desc: &TableDesc, row: &mut [Value]) -> Result<(), RowEr
         }
         if let Some(max) = column.max_chars
             && let Value::Str(text) = value
-            && let Some((end, _)) = text.char_indices().nth(max as usize)
         {
-            if !text[end..].bytes().all(|b| b == b' ') {
-                return Err(RowError::StringTooLong(max));
-            }
-            text.truncate(end);
+            text.truncate(crate::input::varchar_end(text, max)?);
         }
     }
     Ok(())

@@ -42,7 +42,8 @@ impl OrderedF64 {
 
     // Flipping every bit of a negative number and only the sign bit of a
     // positive one makes the unsigned bit patterns sort as the floats do.
-    fn key(self) -> u64 {
+    /// The monotone integer representation used by ordered indexes.
+    pub fn key(self) -> u64 {
         let bits = self.0.to_bits();
         if bits >> 63 == 1 { !bits } else { bits | 1 << 63 }
     }

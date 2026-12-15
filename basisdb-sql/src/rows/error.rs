@@ -8,6 +8,10 @@
 /// A statement that fails while it reads or computes rows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
+    #[error(transparent)]
+    Interval(#[from] crate::interval::IntervalError),
+    #[error(transparent)]
+    Bit(#[from] crate::bits::BitError),
     /// Preserve the storage failure and its SQLSTATE through expression evaluation.
     #[error(transparent)]
     Read(#[from] crate::kv::KvError),
@@ -22,11 +26,10 @@ pub enum RowError {
     ConflictTwice(String),
     #[error("The value of {0} is out of range for type bigint.")]
     Overflow(String),
-    /// A value exceeds the declared character limit.
-    #[error("Value exceeds varchar({0}).")]
-    StringTooLong(u32),
-    #[error("Division by zero.")]
+    #[error("division by zero")]
     DivisionByZero,
+    #[error("{0}")]
+    InvalidPower(&'static str),
     /// Preserve the original SQLSTATE for invalid input.
     #[error(transparent)]
     Input(#[from] crate::SqlError),
@@ -35,10 +38,14 @@ pub enum RowError {
     #[error("Table {table} already has a row with primary key {key}.")]
     Unique { table: String, key: String },
     /// A secondary index already owns the proposed key.
-    #[error("Duplicate key violates unique index {0}.")]
-    UniqueIndex(String),
+    #[error(r#"duplicate key value violates unique constraint "{name}""#)]
+    UniqueIndex { name: String, columns: String, values: String },
     #[error("Table {0} already exists.")]
     DuplicateTable(String),
+    #[error(r#""{name}" is not a {kind}"#)]
+    WrongObject { name: String, kind: &'static str },
+    #[error("cannot drop {kind} {name} because other objects depend on it")]
+    DependentViews { name: String, kind: &'static str },
     #[error("Table {0} does not exist.")]
     UndefinedTable(String),
     #[error("The statement changes {rows} rows. The limit is {limit}.")]
@@ -55,16 +62,20 @@ impl RowError {
     /// The Postgres error code a client sees.
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            Self::Interval(e) => e.sqlstate(),
+            Self::Bit(e) => e.sqlstate(),
             Self::Read(e) => e.sqlstate(),
             Self::Cardinality | Self::ConflictTwice(_) => "21000",
             Self::Overflow(_) => "22003",
-            Self::StringTooLong(_) => "22001",
+            Self::InvalidPower(_) => "2201F",
             Self::DivisionByZero => "22012",
             Self::Input(error) => error.sqlstate(),
             Self::NotNull { .. } => "23502",
-            Self::Unique { .. } | Self::UniqueIndex(_) => "23505",
+            Self::Unique { .. } | Self::UniqueIndex { .. } => "23505",
             Self::DuplicateTable(_) => "42P07",
             Self::UndefinedTable(_) => "42P01",
+            Self::WrongObject { .. } => "42809",
+            Self::DependentViews { .. } => "2BP01",
             Self::Limit(_) | Self::TooManyRows { .. } => "54000",
             Self::Conflict => "40001",
             Self::Unsupported(_) => "0A000",

@@ -9,9 +9,24 @@ use std::fmt;
 impl fmt::Display for LType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Timetz(p) => return write!(f, "time({p}) with time zone"),
+            Self::Time(p) => return write!(f, "time({p}) without time zone"),
+            Self::Date => "date",
+            Self::Oid => "oid",
+            Self::Real => "real",
+            Self::Double => "double precision",
+            Self::Uuid => "uuid",
+            Self::Bit(Some(width)) => return write!(f, "bit({width})"),
+            Self::Bit(None) => "bit",
+            Self::VarBit(Some(width)) => return write!(f, "bit varying({width})"),
+            Self::VarBit(None) => "bit varying",
             Self::Json => "json",
             Self::Text => "text",
             Self::Bytea => "bytea",
+            Self::TimestampPrecision { digits, zoned } => {
+                let zone = if *zoned { "with" } else { "without" };
+                return write!(f, "timestamp({digits}) {zone} time zone");
+            }
             Self::Timestamp => "timestamp without time zone",
             Self::Int => "bigint",
             Self::Int2 => "smallint",
@@ -20,6 +35,7 @@ impl fmt::Display for LType {
             Self::Bool => "boolean",
             Self::Timestamptz => "timestamp with time zone",
             Self::Interval => "interval",
+            Self::Array(element) => return write!(f, "{}[]", element.scalar()),
             Self::Unknown => "unknown",
         })
     }
@@ -29,6 +45,8 @@ impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(s) => write!(f, "'{}'", s.replace('\'', "''")),
+            Self::Float(n) => write!(f, "{}", n.get()),
+            Self::Decimal(s) => f.write_str(s),
             Self::Int(n) => write!(f, "{n}"),
             Self::Timestamp(us) => write!(f, "timestamp_micros({us})"),
             Self::Bytes(bytes) => write!(f, "'\\x{}'", hex::encode(bytes)),
@@ -74,7 +92,24 @@ impl fmt::Display for LExpr {
             }
             Self::Abs(e) => write!(f, "abs({e})"),
             Self::Between { expr, low, high } => write!(f, "({expr} BETWEEN {low} AND {high})"),
+            Self::Call { function, args } => {
+                write!(f, "{function:?}(")?;
+                join(f, args, ", ")?;
+                f.write_str(")")
+            }
+            Self::Bit { op, args } => {
+                write!(f, "{op:?}(")?;
+                join(f, args, ", ")?;
+                f.write_str(")")
+            }
             Self::Lit(lit) => write!(f, "{lit}"),
+            Self::Typed { value, ty } => write!(f, "{value}::{ty}"),
+            Self::Cast { expr, ty } => write!(f, "({expr})::{ty}"),
+            Self::InputValid { expr, target } => write!(f, "pg_input_is_valid({expr}, '{target}')"),
+            Self::DatePart { expr, unit, ty: LType::Double } => {
+                write!(f, "date_part('{unit}', {expr})")
+            }
+            Self::DatePart { expr, unit, .. } => write!(f, "EXTRACT({unit} FROM {expr})"),
             Self::Epoch => f.write_str("TIMESTAMP WITH TIME ZONE 'epoch'"),
             Self::IntervalMicros(n) => write!(f, "INTERVAL '{n} microseconds'"),
             Self::CastInt(e) => write!(f, "({e})::BIGINT"),
@@ -141,7 +176,14 @@ impl fmt::Display for LAgg {
         match self {
             Self::CountStar => f.write_str("COUNT(*)"),
             Self::Count(e) => write!(f, "COUNT({e})"),
-            Self::CountDistinct(e) => write!(f, "COUNT(DISTINCT {e})"),
+            Self::Distinct(inner) => match inner.as_ref() {
+                Self::Count(e) => write!(f, "COUNT(DISTINCT {e})"),
+                Self::Sum(e) => write!(f, "SUM(DISTINCT {e})"),
+                Self::Avg(e) => write!(f, "AVG(DISTINCT {e})"),
+                other => write!(f, "DISTINCT({other})"),
+            },
+            Self::StringAgg(e, d) => write!(f, "STRING_AGG({e}, {})", Literal::Text(d.clone())),
+            Self::Array { value, .. } => write!(f, "ARRAY_AGG({value})"),
             Self::Avg(e) => write!(f, "AVG({e})"),
             Self::Sum(e) => write!(f, "SUM({e})"),
             Self::Min(e) => write!(f, "MIN({e})"),

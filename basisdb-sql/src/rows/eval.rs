@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use basisdb_mvcc::Value;
 
 use super::{Execution, RowError, numeric};
-use crate::logical::{ArithOp, CmpOp, LExpr, LType, Literal};
+use crate::logical::{CmpOp, Function, LExpr, LType, Literal, Logical};
 
 /// Whether a WHERE or HAVING predicate keeps `row`. Only TRUE keeps it, so
 /// NULL drops it like FALSE.
@@ -37,73 +37,62 @@ impl Execution<'_> {
                 .and_then(|outer| outer.get(*index))
                 .cloned()
                 .ok_or_else(|| RowError::Corrupt("unbound outer slot".into())),
-            LExpr::Scalar { query, .. } => {
-                let mut rows = self.nested(query, row)?;
-                if rows.len() > 1 {
-                    return Err(RowError::Cardinality);
-                }
-                Ok(rows.pop().and_then(|mut r| r.pop()).unwrap_or(Value::Null))
-            }
-            LExpr::Exists(query) => {
-                // An existence test has no demand for the projection's values.
-                let mut input = &**query;
-                while let crate::logical::Logical::Project { input: next, .. }
-                | crate::logical::Logical::Sort { input: next, .. } = input
-                {
-                    input = next;
-                }
-                Ok(Value::Bool(!self.nested(input, row)?.is_empty()))
-            }
+            LExpr::Scalar { query, .. } => self.scalar(query, row),
+            LExpr::Exists(query) => self.exists(query, row),
             LExpr::Member { expr, query } => {
                 let key = self.eval(expr, row)?;
-                let mut answer = Value::Bool(false);
-                for item in self.nested(query, row)? {
-                    if key == Value::Null || item[0] == Value::Null {
-                        answer = Value::Null;
-                    } else if numeric::compare(
-                        &key,
-                        expr.ty(),
-                        &item[0],
-                        query.columns()[0].1.ty(),
-                    )?
-                    .is_eq()
-                    {
-                        return Ok(Value::Bool(true));
-                    }
+                let ty = query.columns()[0].1.ty();
+                if numeric::binary_equality(expr.ty(), ty)
+                    && let Some(answer) = self.member(query, &key)?
+                {
+                    return Ok(answer);
                 }
-                Ok(answer)
+                membership(
+                    &key,
+                    expr.ty(),
+                    self.nested(query, row)?.into_iter().map(|mut r| {
+                        r.pop()
+                            .map(|v| (v, ty))
+                            .ok_or_else(|| RowError::Corrupt("empty IN row".into()))
+                    }),
+                )
             }
             LExpr::Column { index, .. } => Ok(row[*index].clone()),
-            LExpr::Lit(lit) => Ok(to_value(lit)),
+            LExpr::Lit(lit) | LExpr::Typed { value: lit, .. } => Ok(to_value(lit)),
+            LExpr::Call { function, args } => self.call(function, args, row),
+            LExpr::Bit { op, args } => {
+                let args =
+                    args.iter().map(|arg| self.eval(arg, row)).collect::<Result<Vec<_>, _>>()?;
+                Ok(op.eval(&args)?)
+            }
+            LExpr::Cast { expr, ty } => {
+                crate::input::convert(self.eval(expr, row)?, expr.ty(), *ty)
+            }
+            LExpr::InputValid { expr, target } => match self.eval(expr, row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Str(text) => Ok(Value::Bool(target.validate(&text).is_ok())),
+                _ => Err(RowError::Corrupt("input argument must be text".into())),
+            },
+            LExpr::DatePart { expr, unit, ty } => {
+                crate::input::date_part(self.eval(expr, row)?, expr.ty(), unit, *ty)
+            }
             LExpr::Arith { op, left, right, ty } => {
-                let value = compute_arith(*op, &self.eval(left, row)?, &self.eval(right, row)?)?;
-                if let Value::Int(n) = value {
-                    ty.check_integer(n)?;
-                }
-                Ok(value)
+                let x = self.eval(left, row)?;
+                let y = self.eval(right, row)?;
+                super::arithmetic::compute(*op, (&x, left.ty()), (&y, right.ty()), *ty)
             }
             LExpr::Abs(e) => match self.eval(e, row)? {
                 Value::Int(n) => checked_unary(expr, n.checked_abs()),
+                Value::Float(n) => Ok(Value::Float(crate::float::ordered(n.get().abs()))),
                 Value::Null => Ok(Value::Null),
                 _ => Err(RowError::Unsupported("abs over a non-integer".into())),
             },
-            LExpr::Between { expr, low, high } => {
-                let (x, l, h) =
-                    (self.eval(expr, row)?, self.eval(low, row)?, self.eval(high, row)?);
-                if x == Value::Null {
-                    return Ok(Value::Null);
-                }
-                if (l != Value::Null && numeric::compare(&x, expr.ty(), &l, low.ty())?.is_lt())
-                    || (h != Value::Null && numeric::compare(&x, expr.ty(), &h, high.ty())?.is_gt())
-                {
-                    return Ok(Value::Bool(false));
-                }
-                if l == Value::Null || h == Value::Null {
-                    return Ok(Value::Null);
-                }
-                Ok(Value::Bool(true))
-            }
+            LExpr::Between { expr, low, high } => self.between(expr, low, high, row),
             LExpr::Neg(e) => match self.eval(e, row)? {
+                Value::Bytes(bytes) if e.ty() == LType::Interval => {
+                    Ok(Value::Bytes(crate::interval::Interval::decode(&bytes)?.neg()?.encode()))
+                }
+                Value::Float(n) => Ok(Value::Float(crate::float::ordered(-n.get()))),
                 Value::Int(n) => checked_unary(expr, n.checked_neg()),
                 Value::Null => Ok(Value::Null),
                 v => Ok(Value::Str((-numeric::decimal(&v)?).to_plain_string())),
@@ -129,72 +118,141 @@ impl Execution<'_> {
                 Value::Null => Ok(Value::Null),
                 _ => Err(RowError::Corrupt("LIKE expected text".into())),
             },
-            LExpr::In(e, list) => {
-                let value = self.eval(e, row)?;
-                if value == Value::Null {
-                    return Ok(Value::Null);
-                }
-                let mut answer = Value::Bool(false);
-                for item in list {
-                    if *item == Literal::Null {
-                        answer = Value::Null;
-                    } else if numeric::compare(&value, e.ty(), &to_value(item), item.ty())?.is_eq()
-                    {
-                        return Ok(Value::Bool(true));
-                    }
-                }
-                Ok(answer)
-            }
-            LExpr::Coalesce { items, .. } => {
-                for expr in items {
-                    let value = self.eval(expr, row)?;
-                    if value != Value::Null {
-                        return Ok(value);
-                    }
-                }
-                Ok(Value::Null)
-            }
+            LExpr::In(e, list) => membership(
+                &self.eval(e, row)?,
+                e.ty(),
+                list.iter().map(|v| self.eval(v, row).map(|item| (item, v.ty()))),
+            ),
+            LExpr::Coalesce { items, .. } => self.coalesce(items, row),
             LExpr::Case { operand, arms, otherwise, .. } => {
-                let key = operand
-                    .as_ref()
-                    .map(|e| self.eval(e, row))
-                    .transpose()?
-                    .unwrap_or(Value::Bool(true));
-                for (when, then) in arms {
-                    if key != Value::Null {
-                        let test = self.eval(when, row)?;
-                        let ty = operand.as_ref().map_or(crate::logical::LType::Bool, |e| e.ty());
-                        if test != Value::Null
-                            && numeric::compare(&key, ty, &test, when.ty())?.is_eq()
-                        {
-                            return self.eval(then, row);
-                        }
+                self.case(operand.as_deref(), arms, otherwise.as_deref(), row)
+            }
+            LExpr::CastInt(e) => crate::input::convert(self.eval(e, row)?, e.ty(), LType::Int),
+            LExpr::Epoch => Ok(Value::Int(0)),
+            LExpr::IntervalMicros(n) => Ok(Value::Bytes(
+                crate::interval::Interval { micros: *n, ..Default::default() }.encode(),
+            )),
+            LExpr::Extract { field, expr } => {
+                let unit = match field {
+                    crate::logical::DateField::Hour => "hour",
+                    crate::logical::DateField::Epoch => "epoch",
+                };
+                crate::input::date_part(self.eval(expr, row)?, expr.ty(), unit, LType::Numeric)
+            }
+            LExpr::ToTimestamp(e) => self.timestamp(e, row),
+            LExpr::Get { .. } => Err(RowError::Unsupported(expr.to_string())),
+        }
+    }
+
+    fn scalar(&mut self, query: &Logical, row: &[Value]) -> Result<Value, RowError> {
+        let mut rows = self.nested(query, row)?;
+        if rows.len() > 1 {
+            return Err(RowError::Cardinality);
+        }
+        Ok(rows.pop().and_then(|mut r| r.pop()).unwrap_or(Value::Null))
+    }
+
+    fn exists(&mut self, query: &Logical, row: &[Value]) -> Result<Value, RowError> {
+        // An existence test has no demand for the projection's values.
+        let mut input = query;
+        while let crate::logical::Logical::Project { input: next, .. }
+        | crate::logical::Logical::Sort { input: next, .. } = input
+        {
+            input = next;
+        }
+        Ok(Value::Bool(!self.nested(input, row)?.is_empty()))
+    }
+
+    fn call(
+        &mut self,
+        function: &Function,
+        args: &[LExpr],
+        row: &[Value],
+    ) -> Result<Value, RowError> {
+        let values = args.iter().map(|arg| self.eval(arg, row)).collect::<Result<Vec<_>, _>>()?;
+        let Function::Catalog(op) = function else {
+            return super::function::eval(function, args, &values);
+        };
+        if let crate::catalog::pg::Builtin::JoinArray(input) = op {
+            let [Value::Str(delimiter)] = values.as_slice() else {
+                return Ok(Value::Null);
+            };
+            let mut elements = Vec::new();
+            for mut row in self.nested(input, row)? {
+                match row.pop() {
+                    Some(Value::Str(s)) => elements.push(s),
+                    Some(Value::Null) => {}
+                    _ => {
+                        return Err(RowError::Unsupported("non-text array element".into()));
                     }
                 }
-                otherwise.as_ref().map_or(Ok(Value::Null), |e| self.eval(e, row))
             }
-            LExpr::CastInt(e) if e.ty() == crate::logical::LType::Numeric => {
-                use bigdecimal::{RoundingMode, ToPrimitive};
-                let value = self.eval(e, row)?;
-                if value == Value::Null {
-                    return Ok(value);
-                }
-                numeric::decimal(&value)?
-                    .with_scale_round(0, RoundingMode::HalfUp)
-                    .to_i64()
-                    .map(Value::Int)
-                    .ok_or(crate::SqlError::IntegerRange(crate::logical::LType::Int).into())
-            }
-            LExpr::CastInt(e) => match self.eval(e, row)? {
-                Value::Str(s) => Ok(Value::Int(crate::catalog::integer_text(&s, LType::Int)?)),
-                other => Ok(other),
-            },
-            LExpr::Epoch => Ok(Value::Int(0)),
-            LExpr::IntervalMicros(n) => Ok(Value::Int(*n)),
-            LExpr::Get { .. } | LExpr::ToTimestamp(_) | LExpr::Extract { .. } => {
-                Err(RowError::Unsupported(expr.to_string()))
+            return Ok(Value::Str(elements.join(delimiter)));
+        }
+        op.eval(&values, |table| (self.read)(table, None))
+    }
+
+    fn between(
+        &mut self,
+        expr: &LExpr,
+        low: &LExpr,
+        high: &LExpr,
+        row: &[Value],
+    ) -> Result<Value, RowError> {
+        let (x, l, h) = (self.eval(expr, row)?, self.eval(low, row)?, self.eval(high, row)?);
+        if x == Value::Null {
+            return Ok(Value::Null);
+        }
+        if (l != Value::Null && numeric::compare(&x, expr.ty(), &l, low.ty())?.is_lt())
+            || (h != Value::Null && numeric::compare(&x, expr.ty(), &h, high.ty())?.is_gt())
+        {
+            return Ok(Value::Bool(false));
+        }
+        if l == Value::Null || h == Value::Null {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Bool(true))
+    }
+
+    fn coalesce(&mut self, items: &[LExpr], row: &[Value]) -> Result<Value, RowError> {
+        for expr in items {
+            let value = self.eval(expr, row)?;
+            if value != Value::Null {
+                return Ok(value);
             }
         }
+        Ok(Value::Null)
+    }
+
+    fn case(
+        &mut self,
+        operand: Option<&LExpr>,
+        arms: &[(LExpr, LExpr)],
+        otherwise: Option<&LExpr>,
+        row: &[Value],
+    ) -> Result<Value, RowError> {
+        let key =
+            operand.as_ref().map(|e| self.eval(e, row)).transpose()?.unwrap_or(Value::Bool(true));
+        if key != Value::Null {
+            for (when, then) in arms {
+                let test = self.eval(when, row)?;
+                let ty = operand.as_ref().map_or(crate::logical::LType::Bool, |e| e.ty());
+                if test != Value::Null && numeric::compare(&key, ty, &test, when.ty())?.is_eq() {
+                    return self.eval(then, row);
+                }
+            }
+        }
+        otherwise.as_ref().map_or(Ok(Value::Null), |e| self.eval(e, row))
+    }
+
+    fn timestamp(&mut self, e: &LExpr, row: &[Value]) -> Result<Value, RowError> {
+        let value = self.eval(e, row)?;
+        if value == Value::Null {
+            return Ok(Value::Null);
+        }
+        let seconds = super::arithmetic::float(&value)?;
+        let micros = crate::temporal::to_timestamp(seconds).map_err(crate::SqlError::from)?;
+        Ok(Value::Int(micros))
     }
 
     /// `AND` is false if any item is, and `OR` true if any item is. Otherwise a NULL
@@ -217,9 +275,29 @@ impl Execution<'_> {
     }
 }
 
+/// An empty right side is false even for a null probe. A null comparison
+/// leaves the result unknown unless a later element actually matches.
+fn membership(
+    key: &Value,
+    ty: LType,
+    values: impl Iterator<Item = Result<(Value, LType), RowError>>,
+) -> Result<Value, RowError> {
+    let mut answer = Value::Bool(false);
+    for item in values {
+        let (v, vt) = item?;
+        if *key == Value::Null || v == Value::Null {
+            answer = Value::Null;
+        } else if numeric::compare(key, ty, &v, vt)?.is_eq() {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(answer)
+}
+
 pub(crate) fn to_value(lit: &Literal) -> Value {
     match lit {
-        Literal::Text(s) => Value::Str(s.clone()),
+        Literal::Text(s) | Literal::Decimal(s) => Value::Str(s.clone()),
+        Literal::Float(n) => Value::Float(*n),
         Literal::Int(n) | Literal::Timestamp(n) => Value::Int(*n),
         Literal::Bytes(data) => Value::Bytes(data.clone()),
         Literal::Bool(b) => Value::Bool(*b),
@@ -258,7 +336,7 @@ fn like(text: &str, pattern: &str) -> bool {
 }
 
 fn checked_unary(expr: &LExpr, result: Option<i64>) -> Result<Value, RowError> {
-    let n = result.ok_or_else(|| RowError::Overflow(expr.to_string()))?;
+    let n = result.ok_or(crate::SqlError::IntegerRange(expr.ty()))?;
     expr.ty().check_integer(n)?;
     Ok(Value::Int(n))
 }
@@ -272,30 +350,4 @@ fn satisfies(op: CmpOp, ordering: Ordering) -> bool {
         CmpOp::Gt => ordering == Ordering::Greater,
         CmpOp::Ge => ordering != Ordering::Less,
     }
-}
-
-/// Integer arithmetic that errors where Postgres's bigint does.
-fn compute_arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value, RowError> {
-    if a == &Value::Null || b == &Value::Null {
-        return Ok(Value::Null);
-    }
-    let (&Value::Int(x), &Value::Int(y)) = (a, b) else {
-        return Err(RowError::Unsupported("non-integer arithmetic".into()));
-    };
-    let result = match op {
-        ArithOp::Add => x.checked_add(y),
-        ArithOp::Sub => x.checked_sub(y),
-        ArithOp::Mul => x.checked_mul(y),
-        ArithOp::Div if y == 0 => return Err(RowError::DivisionByZero),
-        ArithOp::Div => x.checked_div(y),
-    };
-    result.map(Value::Int).ok_or_else(|| {
-        let symbol = match op {
-            ArithOp::Add => "+",
-            ArithOp::Sub => "-",
-            ArithOp::Mul => "*",
-            ArithOp::Div => "/",
-        };
-        RowError::Overflow(format!("{x} {symbol} {y}"))
-    })
 }

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Binds `INSERT ... VALUES`, `UPDATE` and `DELETE` on a row table.
+//! Binds `INSERT`, `UPDATE` and `DELETE` on a row table.
 
 use sqlparser::ast::{
     Assignment, AssignmentTarget, ConflictTarget, Delete, Expr, FromTable, Insert, ObjectName,
@@ -16,28 +16,28 @@ use super::scope::Scope;
 use super::{Lookup, object_name, reject, row_table};
 use crate::catalog::TableDesc;
 use crate::error::{SqlError, unsupported};
-use crate::logical::{Command, LExpr, LType, Literal};
+use crate::logical::{Command, InsertSource, LExpr, LType, Literal};
 
-pub(super) fn insert(insert: &Insert, lookup: Lookup<'_>) -> Result<Command, SqlError> {
+fn check_insert(insert: &Insert) -> Result<(), SqlError> {
     let Insert {
         insert_token: _,
         optimizer_hints,
         or,
         ignore,
         into: _,
-        table,
+        table: _,
         table_alias,
-        columns,
+        columns: _,
         by_name,
         overwrite,
-        source,
+        source: _,
         assignments,
         partitioned,
         after_columns,
         overriding,
         has_table_keyword,
-        on,
-        returning,
+        on: _,
+        returning: _,
         output,
         replace_into,
         priority,
@@ -71,20 +71,22 @@ pub(super) fn insert(insert: &Insert, lookup: Lookup<'_>) -> Result<Command, Sql
         (!multi_table_into_clauses.is_empty(), "multi-table INSERT"),
         (!multi_table_when_clauses.is_empty(), "multi-table INSERT"),
         (multi_table_else_clause.is_some(), "multi-table INSERT"),
-    ])?;
-    let TableObject::TableName(name) = table else {
+    ])
+}
+
+pub(super) fn insert(insert: &Insert, lookup: Lookup<'_>) -> Result<Command, SqlError> {
+    check_insert(insert)?;
+    let TableObject::TableName(name) = &insert.table else {
         return Err(unsupported("INSERT into a table function"));
     };
     let desc = row_table(name, lookup)?;
-    let targets = bind_targets(&desc, columns)?;
-    let Some(source) = source else {
-        return Err(unsupported("INSERT without VALUES"));
+    let targets = bind_targets(&desc, &insert.columns)?;
+    let source = match insert.source.as_deref() {
+        None => InsertSource::Values(vec![vec![None; desc.columns.len()]]),
+        Some(source) => bind_source(source, &desc, &targets, lookup)?,
     };
-    let rows = take_values(source)?
-        .iter()
-        .map(|row| bind_row(&desc, &targets, row))
-        .collect::<Result<_, _>>()?;
-    let returning = returning
+    let returning = insert
+        .returning
         .iter()
         .flatten()
         .map(|item| {
@@ -94,8 +96,8 @@ pub(super) fn insert(insert: &Insert, lookup: Lookup<'_>) -> Result<Command, Sql
             find_column(&desc, &super::ident_name(id))
         })
         .collect::<Result<_, _>>()?;
-    let on_conflict = on.as_ref().map(|clause| conflict(&desc, clause)).transpose()?;
-    Ok(Command::Insert { table: desc.name, rows, returning, on_conflict })
+    let on_conflict = insert.on.as_ref().map(|clause| conflict(&desc, clause)).transpose()?;
+    Ok(Command::Insert { table: desc.name, source, returning, on_conflict })
 }
 
 /// Accept a single constant assignment on primary key conflict.
@@ -123,12 +125,16 @@ fn conflict(desc: &TableDesc, clause: &OnInsert) -> Result<(usize, LExpr), SqlEr
     if desc.primary_key.contains(&index) {
         return Err(unsupported("updating a primary key"));
     }
-    let expr = Exprs::row(&Scope::default(), "ON CONFLICT").bind(value)?;
+    let expr =
+        Exprs::row(&Scope::default(), "ON CONFLICT").bind_as(value, desc.columns[index].ty)?;
     Ok((index, assignment(desc, index, expr)?))
 }
 
 /// The column index each value of a row lands in.
-fn bind_targets(desc: &TableDesc, columns: &[ObjectName]) -> Result<Vec<usize>, SqlError> {
+pub(crate) fn bind_targets(
+    desc: &TableDesc,
+    columns: &[ObjectName],
+) -> Result<Vec<usize>, SqlError> {
     if columns.is_empty() {
         return Ok((0..desc.columns.len()).collect());
     }
@@ -144,34 +150,49 @@ fn bind_targets(desc: &TableDesc, columns: &[ObjectName]) -> Result<Vec<usize>, 
     Ok(targets)
 }
 
-fn take_values(source: &Query) -> Result<&[sqlparser::ast::Parens<Vec<Expr>>], SqlError> {
-    let Query {
-        with,
-        body,
-        order_by,
-        limit_clause,
-        fetch,
-        locks,
-        for_clause,
-        settings,
-        format_clause,
-        pipe_operators,
-    } = source;
-    reject(&[
-        (with.is_some(), "WITH"),
-        (order_by.is_some(), "ORDER BY in INSERT"),
-        (limit_clause.is_some(), "LIMIT in INSERT"),
-        (fetch.is_some(), "FETCH"),
-        (!locks.is_empty(), "row locking clauses"),
-        (for_clause.is_some(), "FOR clauses"),
-        (settings.is_some(), "SETTINGS"),
-        (format_clause.is_some(), "FORMAT"),
-        (!pipe_operators.is_empty(), "pipe operators"),
-    ])?;
-    match body.as_ref() {
-        SetExpr::Values(Values { explicit_row: false, value_keyword: _, rows }) => Ok(rows),
-        _ => Err(unsupported("INSERT from anything but VALUES")),
+fn bind_source(
+    source: &Query,
+    desc: &TableDesc,
+    targets: &[usize],
+    lookup: Lookup<'_>,
+) -> Result<InsertSource, SqlError> {
+    // Plain VALUES is context typed and permits DEFAULT in individual cells.
+    if let SetExpr::Values(Values { explicit_row: false, value_keyword: false, rows }) =
+        source.body.as_ref()
+        && source.with.is_none()
+        && source.order_by.is_none()
+        && source.limit_clause.is_none()
+    {
+        super::query::check_query(source)?;
+        return rows
+            .iter()
+            .map(|row| bind_row(desc, targets, row))
+            .collect::<Result<Vec<_>, _>>()
+            .map(InsertSource::Values);
     }
+
+    let input = super::query::bind(source, lookup)?;
+    check_width(targets.len(), input.columns().len())?;
+    let mut assignments = vec![None; desc.columns.len()];
+    for (index, (&slot, (_, expr))) in targets.iter().zip(input.columns()).enumerate() {
+        // A bare string in a projection can acquire its destination type.
+        // Other expressions have already been evaluated once by the query.
+        let value = match expr {
+            LExpr::Lit(Literal::Text(_)) => expr.clone(),
+            _ => LExpr::Column { index, ty: expr.ty() },
+        };
+        assignments[slot] = Some(assignment(desc, slot, value)?);
+    }
+    Ok(InsertSource::Query { input: Box::new(input), assignments })
+}
+
+fn check_width(targets: usize, values: usize) -> Result<(), SqlError> {
+    if targets != values {
+        return Err(SqlError::Syntax(format!(
+            "INSERT names {targets} columns but a row has {values} values."
+        )));
+    }
+    Ok(())
 }
 
 /// A missing expression uses the column default. Explicit NULL stays NULL.
@@ -180,17 +201,26 @@ fn bind_row(
     targets: &[usize],
     row: &[Expr],
 ) -> Result<Vec<Option<LExpr>>, SqlError> {
-    if row.len() != targets.len() {
-        return Err(SqlError::Syntax(format!(
-            "INSERT names {} columns but a row has {} values.",
-            targets.len(),
-            row.len()
-        )));
-    }
+    check_width(targets.len(), row.len())?;
     let mut full = vec![None; desc.columns.len()];
     for (&index, expr) in targets.iter().zip(row) {
-        let value = Exprs::row(&Scope::default(), "VALUES").bind(expr)?;
-        full[index] = Some(assignment(desc, index, value)?);
+        if matches!(expr, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
+        {
+            continue;
+        }
+        let value =
+            Exprs::row(&Scope::default(), "VALUES").bind_as(expr, desc.columns[index].ty)?;
+        full[index] = Some(assignment(desc, index, value).map_err(|e| match (expr, &e) {
+            (
+                Expr::Value(v),
+                SqlError::Input { .. }
+                | SqlError::IntegerInput { .. }
+                | SqlError::FloatInput { .. }
+                | SqlError::Temporal(_)
+                | SqlError::Interval(_),
+            ) => e.at(v.span.start),
+            _ => e,
+        })?);
     }
     Ok(full)
 }
@@ -237,7 +267,7 @@ pub(super) fn update(update: &Update, lookup: Lookup<'_>) -> Result<Command, Sql
         if sets.iter().any(|(i, _)| *i == index) {
             return Err(SqlError::DuplicateColumn(name));
         }
-        let value = Exprs::row(&columns, "UPDATE").bind(value)?;
+        let value = Exprs::row(&columns, "UPDATE").bind_as(value, desc.columns[index].ty)?;
         sets.push((index, assignment(&desc, index, value)?));
     }
     let filter = bind_filter(selection.as_ref(), &columns)?;
@@ -296,7 +326,7 @@ fn bind_filter(selection: Option<&Expr>, columns: &Scope<'_>) -> Result<Option<L
     let Some(pred) = selection else {
         return Ok(None);
     };
-    let pred = Exprs::row(columns, "WHERE").bind(pred)?;
+    let pred = Exprs::row(columns, "WHERE").bind_as(pred, LType::Bool)?;
     boolean("WHERE", &pred)?;
     Ok(Some(pred))
 }
@@ -314,10 +344,46 @@ fn find_column(desc: &TableDesc, name: &str) -> Result<usize, SqlError> {
 
 /// pgx's simple protocol sends parameters as quoted literals. Resolve only
 /// literals of a known target type. Expressions must already match the column.
-fn assignment(desc: &TableDesc, index: usize, value: LExpr) -> Result<LExpr, SqlError> {
+pub(crate) fn assignment(desc: &TableDesc, index: usize, value: LExpr) -> Result<LExpr, SqlError> {
     let column = &desc.columns[index];
+    if matches!(column.default, Some(crate::catalog::ColumnDefault::Generated(_))) {
+        return Err(SqlError::Generated(column.name.clone()));
+    }
+    if column.ty == LType::Text
+        && (value.ty().is_integer()
+            || value.ty().is_float()
+            || matches!(value.ty(), LType::Bool | LType::Uuid | LType::Date))
+    {
+        return Ok(LExpr::Cast { expr: Box::new(value), ty: LType::Text });
+    }
+    if (column.ty.is_float()
+        || column.ty == LType::Numeric
+        || (column.ty.is_integer() && value.ty().is_float()))
+        && (value.ty().is_integer() || value.ty().is_float() || value.ty() == LType::Numeric)
+        && value.ty() != column.ty
+    {
+        return Ok(LExpr::Cast { expr: Box::new(value), ty: column.ty });
+    }
+    if column.ty == LType::Oid && value.ty().is_integer() {
+        return Ok(LExpr::Cast { expr: Box::new(value), ty: column.ty });
+    }
+    if matches!(column.ty, LType::Bit(_) | LType::VarBit(_))
+        && (matches!(value.ty(), LType::Bit(_) | LType::VarBit(_))
+            || matches!(value, LExpr::Lit(Literal::Text(_))))
+    {
+        return Ok(LExpr::Bit { op: crate::bits::BitOp::Assign(column.ty), args: vec![value] });
+    }
+    if matches!(
+        (value.ty().base(), column.ty.base()),
+        (LType::Time(_) | LType::Timetz(_), LType::Time(_) | LType::Timetz(_))
+            | (LType::Timestamp | LType::Timestamptz, LType::Date)
+            | (LType::Date | LType::Timestamp, LType::Timestamptz)
+            | (LType::Date | LType::Timestamptz, LType::Timestamp)
+    ) {
+        return Ok(LExpr::Cast { expr: Box::new(value), ty: column.ty });
+    }
     if value.ty() == LType::Unknown
-        || value.ty() == column.ty
+        || value.ty().base() == column.ty.base()
         || (column.ty.is_integer() && value.ty().is_integer())
     {
         return Ok(value);
@@ -326,19 +392,23 @@ fn assignment(desc: &TableDesc, index: usize, value: LExpr) -> Result<LExpr, Sql
         let invalid = || SqlError::InvalidText(column.ty);
         let literal = match column.ty {
             ty if ty.is_integer() => Some(Literal::Int(crate::catalog::integer_text(s, ty)?)),
-            LType::Bool => Some(Literal::Bool(match s.to_ascii_lowercase().as_str() {
-                "true" | "t" | "1" => true,
-                "false" | "f" | "0" => false,
-                _ => return Err(invalid()),
-            })),
             LType::Bytea => Some(Literal::Bytes(
                 hex::decode(s.strip_prefix("\\x").ok_or_else(invalid)?).map_err(|_| invalid())?,
             )),
-            LType::Timestamptz => {
-                Some(Literal::Timestamp(crate::time::parse_timestamptz(s).ok_or_else(invalid)?))
-            }
-            LType::Timestamp => {
-                Some(Literal::Timestamp(crate::time::parse_timestamp(s).ok_or_else(invalid)?))
+            LType::Real
+            | LType::Double
+            | LType::Numeric
+            | LType::Bool
+            | LType::Interval
+            | LType::Time(_)
+            | LType::Timetz(_)
+            | LType::Date
+            | LType::Oid
+            | LType::Uuid
+            | LType::Timestamp
+            | LType::Timestamptz
+            | LType::TimestampPrecision { .. } => {
+                return crate::input::constant(s, column.ty);
             }
             _ => None,
         };

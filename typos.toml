@@ -72,6 +72,8 @@ writeable = "writeable"
 
 [type.rust]
 extend-glob = ["*.rs"]
+# PostgreSQL timezone abbreviations, ISO week year and ordinal suffixes.
+extend-ignore-re = ['"(TAHT|IST|PONT|IY|nd|ND)"']
 
 [type.rust.extend-identifiers]
 # MongoDB's not-in operator in the query proof model

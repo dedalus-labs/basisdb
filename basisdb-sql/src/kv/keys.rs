@@ -26,10 +26,16 @@ const DESCRIPTORS: &[u8] = b"sql/c/";
 const ROWS: &[u8] = b"sql/r/";
 const INT: u8 = 0x01;
 const TEXT: u8 = 0x02;
+const FLOAT: u8 = 0x03;
+const INTERVAL: u8 = 0x04;
 
 /// Every key SQL writes: `[sql/, sql0)`, since `0` follows `/`.
 pub fn all() -> KeyRange {
     (Bound::Included(b"sql/".to_vec()), Bound::Excluded(b"sql0".to_vec()))
+}
+
+pub(crate) fn descriptors() -> KeyRange {
+    basisdb_mvcc::txn::prefix_range(DESCRIPTORS.to_vec())
 }
 
 pub fn descriptor(table: &str) -> Vec<u8> {
@@ -74,6 +80,17 @@ pub(crate) fn append_key(out: &mut Vec<u8>, key: &Value) -> Result<(), RowError>
         Value::Int(n) => {
             out.push(INT);
             out.extend_from_slice(&(n.cast_unsigned() ^ (1 << 63)).to_be_bytes());
+        }
+        // INTERVAL is the only byte-valued SQL key. Equivalent calendar
+        // spans share one comparison key but retain their original fields in rows.
+        Value::Bytes(bytes) => {
+            let span = crate::interval::Interval::decode(bytes)?.key();
+            out.push(INTERVAL);
+            out.extend_from_slice(&(span.cast_unsigned() ^ (1 << 127)).to_be_bytes());
+        }
+        Value::Float(n) => {
+            out.push(FLOAT);
+            out.extend_from_slice(&n.key().to_be_bytes());
         }
         Value::Str(s) => {
             out.push(TEXT);
@@ -137,10 +154,16 @@ pub fn encode_descriptor(desc: &TableDesc) -> Result<Value, RowError> {
         }
         if let Some(default) = &column.default {
             let value = match default {
+                ColumnDefault::Generated(sql) => {
+                    Value::Map(BTreeMap::from([("generated".into(), Value::Str(sql.clone()))]))
+                }
                 ColumnDefault::Identity => Value::Str("identity".into()),
                 ColumnDefault::Now => Value::Str("now".into()),
                 ColumnDefault::Text(t) => {
                     Value::Map(BTreeMap::from([("text".into(), Value::Str(t.clone()))]))
+                }
+                ColumnDefault::Bit(t) => {
+                    Value::Map(BTreeMap::from([("bit".into(), Value::Str(t.clone()))]))
                 }
             };
             data.insert("default".into(), value);
@@ -166,14 +189,28 @@ pub fn decode_descriptor(value: &Value) -> Result<TableDesc, RowError> {
         };
         let ty = ltype(&text(entry, TYPE)?)?;
         let default = match field(entry, "default") {
+            Some(v @ Value::Map(fields))
+                if fields.contains_key("generated") && fields.len() == 1 =>
+            {
+                Some(ColumnDefault::Generated(text(v, "generated")?))
+            }
             None => None,
             Some(Value::Str(s)) if s == "identity" && ty.is_integer() => {
                 Some(ColumnDefault::Identity)
             }
             Some(Value::Str(s))
-                if s == "now" && matches!(ty, LType::Timestamp | LType::Timestamptz) =>
+                if s == "now"
+                    && matches!(ty, LType::Text | LType::Timestamp | LType::Timestamptz) =>
             {
                 Some(ColumnDefault::Now)
+            }
+            Some(v @ Value::Map(_)) if matches!(ty, LType::Bit(_) | LType::VarBit(_)) => {
+                let typed = field(v, "bit").is_some();
+                let bits = text(v, if typed { "bit" } else { "text" })?;
+                if !crate::bits::input(&bits, ty).is_ok_and(|canonical| canonical == bits) {
+                    return Err(RowError::Corrupt(format!("invalid bit default in {name}")));
+                }
+                Some(if typed { ColumnDefault::Bit(bits) } else { ColumnDefault::Text(bits) })
             }
             Some(v @ Value::Map(_)) if ty == LType::Text => {
                 Some(ColumnDefault::Text(text(v, "text")?))
@@ -217,7 +254,14 @@ const PRIMARY_KEY: &str = "primary_key";
 const COLUMNS: &str = "columns";
 
 /// Every column type, so a stored type name maps back to exactly one.
-const TYPES: [LType; 12] = [
+const TYPES: [LType; 19] = [
+    LType::Date,
+    LType::Oid,
+    LType::Real,
+    LType::Double,
+    LType::Uuid,
+    LType::Bit(None),
+    LType::VarBit(None),
     LType::Int2,
     LType::Int4,
     LType::Bytea,
@@ -247,6 +291,31 @@ fn text(value: &Value, name: &str) -> Result<String, RowError> {
 }
 
 fn ltype(name: &str) -> Result<LType, RowError> {
+    if let Some(suffix) = name.strip_prefix("timestamp(")
+        && let Some((precision, zone)) = suffix.split_once(") ")
+        && let Ok(digits @ 0..=6) = precision.parse::<u8>()
+        && matches!(zone, "with time zone" | "without time zone")
+    {
+        return Ok(LType::TimestampPrecision { digits, zoned: zone == "with time zone" });
+    }
+    if let Some(suffix) = name.strip_prefix("time(")
+        && let Some((precision, zone)) = suffix.split_once(") ")
+        && let Ok(digits @ 0..=6) = precision.parse::<u8>()
+        && matches!(zone, "with time zone" | "without time zone")
+    {
+        return Ok(if zone == "with time zone" {
+            LType::Timetz(digits)
+        } else {
+            LType::Time(digits)
+        });
+    }
+    for (prefix, varying) in [("bit(", false), ("bit varying(", true)] {
+        if let Some(width) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(')'))
+            && let Ok(bits @ 1..=crate::bits::MAX_WIDTH) = width.parse::<u32>()
+        {
+            return Ok(if varying { LType::VarBit(Some(bits)) } else { LType::Bit(Some(bits)) });
+        }
+    }
     TYPES
         .into_iter()
         .find(|ty| ty.to_string() == name)
@@ -278,7 +347,8 @@ pub(crate) fn take_component<'a>(
     let mask = if desc { 0xff } else { 0 };
     let bad = || RowError::Corrupt("invalid secondary index key".into());
     let size = match input.first().map(|b| *b ^ mask) {
-        Some(INT) => 9,
+        Some(INT | FLOAT) => 9,
+        Some(INTERVAL) => 17,
         Some(TEXT) => {
             let mut pos = 1;
             loop {
