@@ -7,7 +7,6 @@
 //! internal to its constraint, while secondary indexes depend on columns.
 
 use super::{Bool, Int, Objects, RowError, Rows, Str, Value, object_id, types};
-use crate::catalog::ColumnDefault;
 
 const CLASS: i64 = 1259;
 const NAMESPACE: i64 = 2615;
@@ -51,6 +50,14 @@ impl Objects {
                 }
             }
         }
+        for sequence in &self.sequences {
+            let id = object_id(&sequence.name);
+            let owner = object_id(&sequence.owner);
+            let field = i64::try_from(sequence.index + 1)
+                .map_err(|_| RowError::Overflow("identity column".into()))?;
+            rows.push(dependency((CLASS, id), (NAMESPACE, super::PUBLIC, 0), "n"));
+            rows.push(dependency((CLASS, id), (CLASS, owner, field), "i"));
+        }
         for index in &self.indexes {
             let id = object_id(&index.name);
             let parent = object_id(&index.table);
@@ -91,20 +98,6 @@ impl Objects {
                 ]
             })
             .collect()
-    }
-
-    pub(super) fn sequences(&self) -> Result<Rows, RowError> {
-        // Identity reservations live in a counter on the owning table. An
-        // external sequence dump needs its current state, which cannot yet
-        // be represented as a standalone SQL sequence.
-        if self.tables.iter().any(|table| {
-            table.columns.iter().any(|col| col.default == Some(ColumnDefault::Identity))
-        }) {
-            return Err(RowError::Unsupported(
-                "exporting identity counters as standalone sequences".into(),
-            ));
-        }
-        Ok(Vec::new())
     }
 
     pub(super) fn types(&self) -> Rows {

@@ -380,8 +380,12 @@ while the reader continues to see the older revision.
 The [qualification suite](../tests/sql/README.md) restores a plain table
 dump and a whole custom archive into fresh PostgreSQL databases. Both
 omit owners and ACLs. This coverage excludes general schema migration.
-Identity sequences have no independently restorable SQL state yet. Their
-catalog export fails explicitly. Binary support and catalogs are partial.
+SERIAL and identity columns expose owned sequences over the actual
+reservation keys. A dump reads the counter at the pinned revision.
+A fresh sequence exports its start with `is_called = false`. A used one
+exports the last reservation, including gaps left by rolled-back inserts.
+Computing it from the maximum row value would lose gaps and confuse an
+explicit ID with a reservation. Binary support and catalogs are partial.
 
 The scalar routine subset supports bounded expressions
 and has no access to the session command dispatcher. General PL/pgSQL

@@ -120,6 +120,16 @@ pub(crate) fn identity_key(table: &str, index: usize) -> Vec<u8> {
     format!("sql/s/{table}/{index}").into_bytes()
 }
 
+/// Decode a reservation high-water mark. Descriptors written before
+/// counters were created eagerly have no key until the first reservation.
+pub(crate) fn identity_last(value: Option<&Value>) -> Result<i64, RowError> {
+    match value {
+        None => Ok(0),
+        Some(Value::Int(n)) if *n >= 0 => Ok(*n),
+        _ => Err(RowError::Corrupt("invalid identity counter".into())),
+    }
+}
+
 /// Allocate exactly the omitted values of one INSERT. A published sequence
 /// advances in its own transaction, so aborting the row writes cannot reuse
 /// a value already observed by another session. Unpublished DDL owns its
@@ -147,11 +157,7 @@ pub(crate) async fn reserve(
         let count = i64::try_from(count).map_err(|_| RowError::Overflow(column.name.clone()))?;
         let advance = |reservation: &mut Plan<'_>| -> Result<i64, RowError> {
             let seen = reservation.get(key.clone())?;
-            let last = match seen.as_ref().map(|entry| &entry.record.value) {
-                None => 0, // Descriptors created before the first generated value.
-                Some(Value::Int(n)) => *n,
-                _ => return Err(RowError::Corrupt("invalid identity counter".into())),
-            };
+            let last = identity_last(seen.as_ref().map(|entry| &entry.record.value))?;
             let high =
                 last.checked_add(count).ok_or_else(|| RowError::Overflow(column.name.clone()))?;
             column.ty.check_integer(high)?;

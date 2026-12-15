@@ -52,9 +52,10 @@ the JSON. Every check has a different purpose.
   restore it into a fresh PostgreSQL database, and check its row. Also
   restore a whole custom-format archive with `pg_restore`. Check the
   composite primary key, unique index, empty table types, Unicode, NULL,
-  quotes and backslashes. Both formats omit owners and ACLs. Run the same
-  checks against PostgreSQL first. Identity sequence state still needs a
-  durable SQL export and currently blocks a dump of such a database.
+  quotes and backslashes. Verify that a dependent view resolves with an
+  empty search path, a UNIQUE constraint remains a constraint, and the
+  next generated identity respects a rolled-back reservation. Both formats
+  omit owners and ACLs. Run the same checks against PostgreSQL first.
 
 ## Full corpus
 

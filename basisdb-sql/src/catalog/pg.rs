@@ -22,7 +22,7 @@ use crate::rows::RowError;
 use crate::write::Plan;
 pub use functions::Builtin;
 use objects::Objects;
-pub(crate) use objects::identifier;
+pub(crate) use objects::{identifier, lookup_sequence};
 
 type Columns = &'static [(&'static str, LType)];
 type Rows = Vec<Vec<Value>>;

@@ -6,17 +6,20 @@
 //! Derive names and attributes from the transaction's visible descriptors.
 
 mod dependencies;
+mod sequence;
 use super::{
     Bool, CATALOG, Int, Null, OWNER, PUBLIC, RowError, Rows, Str, Value, schema::RELATIONS, types,
 };
 use crate::catalog::{ColumnDefault, ColumnDesc, TableDesc};
 use crate::{index, kv::keys, write::Plan};
+pub(crate) use sequence::lookup as lookup_sequence;
 use std::collections::BTreeSet;
 
 pub(super) struct Objects {
     tables: Vec<TableDesc>,
     views: Vec<crate::view::View>,
     indexes: Vec<Index>,
+    sequences: Vec<sequence::Sequence>,
 }
 
 struct Index {
@@ -118,7 +121,7 @@ fn relation(
 ) -> Result<Vec<Value>, RowError> {
     let id = fixed.unwrap_or_else(|| object_id(name));
     let namespace = if fixed.is_some() { CATALOG } else { PUBLIC };
-    let reltype = if kind == "i" || fixed.is_some() { 0 } else { id };
+    let reltype = if matches!(kind, "i" | "S") || fixed.is_some() { 0 } else { id };
     let width = i16::try_from(width).map_err(|_| RowError::Overflow("relation width".into()))?;
     Ok(vec![
         Int(id),
@@ -201,18 +204,20 @@ impl Objects {
             });
         }
         let views = crate::view::catalog(plan)?;
+        let sequences = tables.iter().flat_map(sequence::Sequence::owned_by).collect::<Vec<_>>();
         let mut ids = BTreeSet::new();
         for name in tables
             .iter()
             .map(|t| &t.name)
             .chain(indexes.iter().map(|i| &i.name))
             .chain(views.iter().map(|v| &v.name))
+            .chain(sequences.iter().map(|s| &s.name))
         {
             if !ids.insert(object_id(name)) {
                 return Err(RowError::Unsupported(format!("conflicting catalog OID for {name}")));
             }
         }
-        Ok(Self { tables, views, indexes })
+        Ok(Self { tables, views, indexes, sequences })
     }
 
     fn classes(&self) -> Result<Rows, RowError> {
@@ -232,6 +237,9 @@ impl Objects {
         for table in &self.tables {
             let indexed = self.indexes.iter().any(|i| i.table == table.name);
             rows.push(relation(&table.name, None, "r", indexed, 2, table.columns.len())?);
+        }
+        for sequence in &self.sequences {
+            rows.push(relation(&sequence.name, None, "S", false, 0, sequence::columns().len())?);
         }
         for view in &self.views {
             rows.push(relation(&view.name, None, "v", false, 0, view.columns.len())?);
@@ -261,7 +269,9 @@ impl Objects {
             "pg_type" => self.types(),
             "pg_depend" => self.dependencies()?,
             "pg_rewrite" => self.rules(),
-            "pg_sequence" => self.sequences()?,
+            "pg_sequence" => {
+                self.sequences.iter().map(sequence::Sequence::row).collect::<Result<_, _>>()?
+            }
             "pg_attribute" | "pg_attrdef" => self.attributes(table == "pg_attrdef")?,
             "pg_index" => self.indexes.iter().map(Index::row).collect::<Result<_, _>>()?,
             "pg_indexes" => self
@@ -361,6 +371,12 @@ impl Objects {
                         max_chars: None,
                     };
                     rows.push(attribute(Int(id), Int(number), &desc, false));
+                }
+            }
+            for sequence in &self.sequences {
+                let oid = Int(object_id(&sequence.name));
+                for (position, column) in (1_i64..).zip(sequence::columns()) {
+                    rows.push(attribute(oid.clone(), Int(position), &column, false));
                 }
             }
             for index in &self.indexes {

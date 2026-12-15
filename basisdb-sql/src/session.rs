@@ -195,7 +195,10 @@ pub(crate) fn bind_at(
         let mut plan = plan.borrow_mut();
         match plan.describe(name)? {
             Some(desc) => Ok(Some(TableSchema::Rows(desc))),
-            None => crate::view::lookup(&mut plan, name),
+            None => match crate::view::lookup(&mut plan, name)? {
+                Some(view) => Ok(Some(view)),
+                None => crate::catalog::pg::lookup_sequence(&mut plan, name),
+            },
         }
     };
     let lookup = |name: &str| match (schema(name), documents) {
