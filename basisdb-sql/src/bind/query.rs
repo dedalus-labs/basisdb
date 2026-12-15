@@ -5,6 +5,8 @@
 
 //! Binds a query using one lexical scope per SELECT.
 
+mod constant;
+
 use sqlparser::ast::{
     Distinct, Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByExpr, OrderByKind,
     OrderByOptions, OrderBySort, Query, Select, SelectFlavor, SelectItem,
@@ -129,12 +131,15 @@ fn bind_select<'a>(
     outer: Option<&'a Scope<'a>>,
 ) -> Result<Logical, SqlError> {
     check_select(select)?;
-    let (mut plan, columns) = scope::bind(&select.from, lookup, outer)?;
-    if let Some(pred) = &select.selection {
-        let pred = Exprs::row(&columns, "WHERE").bind(pred)?;
+    let (plan, columns) = scope::bind(&select.from, lookup, outer)?;
+    let selection = if let Some(expr) = &select.selection {
+        let pred = Exprs::row(&columns, "WHERE").bind(expr)?;
         boolean("WHERE", &pred)?;
-        plan = Logical::Filter { input: Box::new(plan), pred };
-    }
+        Some(pred)
+    } else {
+        None
+    };
+    let source = constant::Source { plan, selection };
     let mut items = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
         items.extend(select_items(item, &columns)?);
@@ -156,45 +161,46 @@ fn bind_select<'a>(
         }
         None => None,
     };
-    let mut sort = Vec::new();
+    // Register hidden sort slots before regrouping so they pass the same
+    // validation and aggregate remapping as the visible projection.
+    let visible = exprs.len();
+    let mut keys = Vec::new();
     for item in order_items(order_by)? {
         let target = sort_target(item.expr, &items, &columns, &mut aggs)?;
-        sort.push((target, item.desc, item.nulls_first));
+        keys.push(SortKey {
+            column: target.column(&mut exprs),
+            desc: item.desc,
+            nulls_first: item.nulls_first,
+        });
     }
 
     let distinct = matches!(select.distinct, Some(Distinct::Distinct));
     let grouped = !group.is_empty() || !aggs.is_empty() || having.is_some();
-    if !windows.is_empty() {
-        if grouped || distinct {
-            return Err(unsupported("grouping or DISTINCT with window functions"));
-        }
-        plan = Logical::Window { input: Box::new(plan), windows };
+    if !windows.is_empty() && (grouped || distinct) {
+        return Err(unsupported("grouping or DISTINCT with window functions"));
     }
-    if grouped {
+    let plan = if grouped {
         let regroup = |e: LExpr| regroup(e, &group, &columns);
         for (_, expr) in &mut exprs {
             *expr = regroup(expr.clone())?;
         }
-        for (target, _, _) in &mut sort {
-            if let SortTarget::Expr(expr) = target {
-                *expr = regroup(expr.clone())?;
-            }
-        }
         let having = having.map(regroup).transpose()?;
-        plan = Logical::Aggregate { input: Box::new(plan), group, aggs };
-        if let Some(pred) = having {
-            plan = Logical::Filter { input: Box::new(plan), pred };
-        }
-    }
-    let visible = exprs.len();
-    let keys: Vec<_> = sort
-        .into_iter()
-        .map(|(target, desc, nulls_first)| SortKey {
-            column: target.column(&mut exprs),
-            desc,
-            nulls_first,
-        })
-        .collect();
+        constant::grouped(source, group, aggs, having, &mut exprs)
+    } else {
+        exprs = exprs.into_iter().map(|(name, expr)| (name, constant::project(expr))).collect();
+        let plan = source.restrict(None);
+        if windows.is_empty() { plan } else { Logical::Window { input: Box::new(plan), windows } }
+    };
+    finish(plan, exprs, keys, visible, distinct)
+}
+
+fn finish(
+    mut plan: Logical,
+    mut exprs: Vec<(String, LExpr)>,
+    keys: Vec<SortKey>,
+    visible: usize,
+    distinct: bool,
+) -> Result<Logical, SqlError> {
     // ORDER BY may name a column absent from the select list. Project
     // hidden expressions once, sort on them, then remove them from output.
     let projection = if exprs.len() == visible {
