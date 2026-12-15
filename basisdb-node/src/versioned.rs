@@ -27,7 +27,8 @@ use crate::service::KvApi;
 use crate::v1::{MAX_KEY_BYTES, MAX_NAMESPACE_BYTES};
 
 /// Long enough for every v1 name, so a transaction can write any key v1 can.
-pub(crate) const MAX_STORE_KEY_BYTES: usize = MAX_NAMESPACE_BYTES + 1 + MAX_KEY_BYTES;
+pub(crate) use basisdb_mvcc::MAX_STORE_KEY_BYTES;
+const _: () = assert!(MAX_STORE_KEY_BYTES == MAX_NAMESPACE_BYTES + 1 + MAX_KEY_BYTES);
 
 /// etcd's ranges: an empty `range_end` is the key alone, a `range_end` of
 /// one NUL byte is every key from `key` on, and any other is `[key, range_end)`.

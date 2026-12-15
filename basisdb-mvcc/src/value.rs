@@ -11,6 +11,69 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Maximum nesting depth for typed values and field paths.
+pub const MAX_DEPTH: usize = 64;
+
+/// Charge one value while decoding it from the wire or visiting a native
+/// value. The fixed charge also bounds collections of empty elements.
+#[derive(Default)]
+pub struct ValueBudget(usize);
+
+/// A typed value exceeded its nesting or allocation budget.
+#[derive(Clone, Copy, Debug, Error)]
+#[error("typed value exceeds depth or size limit")]
+pub struct ValueLimit;
+
+impl ValueBudget {
+    /// Enter the root at depth zero, then each child one level deeper.
+    pub fn enter(&mut self, depth: usize) -> Result<(), ValueLimit> {
+        if depth > MAX_DEPTH {
+            return Err(ValueLimit);
+        }
+        self.charge(8)
+    }
+
+    /// Reserve a string, byte array or map key before copying it.
+    pub fn charge(&mut self, bytes: usize) -> Result<(), ValueLimit> {
+        if bytes > crate::MAX_VALUE_BYTES - self.0 {
+            return Err(ValueLimit);
+        }
+        self.0 += bytes;
+        Ok(())
+    }
+
+    /// Total charge to the enclosing transaction.
+    pub fn bytes(&self) -> usize {
+        self.0
+    }
+
+    /// Validate a native value against the same budget as a decoded value.
+    pub fn check(value: &Value) -> Result<(), ValueLimit> {
+        Self::default().visit(value, 0)
+    }
+
+    fn visit(&mut self, value: &Value, depth: usize) -> Result<(), ValueLimit> {
+        self.enter(depth)?;
+        match value {
+            Value::Map(fields) => {
+                for (name, child) in fields {
+                    self.charge(name.len())?;
+                    self.visit(child, depth + 1)?;
+                }
+            }
+            Value::List(items) => {
+                for child in items {
+                    self.visit(child, depth + 1)?;
+                }
+            }
+            Value::Str(s) => self.charge(s.len())?,
+            Value::Bytes(s) => self.charge(s.len())?,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// A document value. Its order is the variant order, then the contents.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Value {

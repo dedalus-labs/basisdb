@@ -5,15 +5,17 @@
 
 //! Bounded conversions between document values and the public transaction API.
 
-use basisdb_mvcc::{MAX_VALUE_BYTES, OrderedF64, PathSeg, Value};
+use basisdb_mvcc::value::{MAX_DEPTH, ValueBudget, ValueLimit};
+use basisdb_mvcc::{OrderedF64, PathSeg, Value};
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::{
     path_segment::Step, typed_value::Kind,
 };
 use basisdb_proto::generated::basisdb::kv::v1::{PathSegment, TypedValue, ValueList, ValueMap};
 use connectrpc::ConnectError;
 
-/// Bound recursive values and field lookups independently of request byte limits.
-const MAX_DEPTH: usize = 64;
+fn invalid_value(error: ValueLimit) -> ConnectError {
+    ConnectError::invalid_argument(error.to_string())
+}
 
 pub(crate) fn path_of(
     path: &[PathSegment],
@@ -42,28 +44,25 @@ pub(crate) fn path_of(
 }
 
 pub(crate) fn value_of(wire: &TypedValue, bytes: &mut usize) -> Result<Value, ConnectError> {
-    let mut size = 0;
+    let mut size = ValueBudget::default();
     let value = decode(wire, 0, &mut size)?;
-    *bytes += size;
+    *bytes += size.bytes();
     Ok(value)
 }
 
-fn decode(wire: &TypedValue, depth: usize, size: &mut usize) -> Result<Value, ConnectError> {
-    *size += 8;
-    if depth > MAX_DEPTH || *size > MAX_VALUE_BYTES {
-        return Err(ConnectError::invalid_argument("typed value exceeds depth or size limit"));
-    }
+fn decode(wire: &TypedValue, depth: usize, size: &mut ValueBudget) -> Result<Value, ConnectError> {
+    size.enter(depth).map_err(invalid_value)?;
     let value = match &wire.kind {
         Some(Kind::NullValue(_)) => Value::Null,
         Some(Kind::BoolValue(value)) => Value::Bool(*value),
         Some(Kind::IntValue(value)) => Value::Int(*value),
         Some(Kind::FloatValue(value)) => Value::Float(OrderedF64::new(*value)),
         Some(Kind::StringValue(value)) => {
-            *size += value.len();
+            size.charge(value.len()).map_err(invalid_value)?;
             Value::Str(value.clone())
         }
         Some(Kind::BytesValue(value)) => {
-            *size += value.len();
+            size.charge(value.len()).map_err(invalid_value)?;
             Value::Bytes(value.clone())
         }
         Some(Kind::ListValue(list)) => Value::List(
@@ -78,16 +77,13 @@ fn decode(wire: &TypedValue, depth: usize, size: &mut usize) -> Result<Value, Co
             let mut entries: Vec<_> = map.fields.iter().collect();
             entries.sort_by_key(|(key, _)| *key);
             for (key, value) in entries {
-                *size += key.len();
+                size.charge(key.len()).map_err(invalid_value)?;
                 fields.insert(key.clone(), decode(value, depth + 1, size)?);
             }
             Value::Map(fields)
         }
         None => return Err(ConnectError::invalid_argument("typed value has no kind")),
     };
-    if *size > MAX_VALUE_BYTES {
-        return Err(ConnectError::invalid_argument("typed value exceeds size limit"));
-    }
     Ok(value)
 }
 
