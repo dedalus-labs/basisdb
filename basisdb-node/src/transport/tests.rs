@@ -38,18 +38,17 @@ fn invariant_largest_command_fits_one_raft_message() {
         table: table.clone(),
         lines: vec![line],
     };
-    // The line's length prefix grows from one varint byte to three past 16,383 bytes.
-    let padding =
-        MAX_COMMAND_BYTES - postcard::to_stdvec(&ingest(String::new())).unwrap().len() - 2;
-    let ingest = ingest("a".repeat(padding));
-    assert_eq!(MAX_COMMAND_BYTES, postcard::to_stdvec(&ingest).unwrap().len());
+    // A large command still has to leave space for every Raft field.
+    // Test the exact byte ceiling separately from the ordinary ingest.
+    assert_fits(Command(vec![u8::MAX; MAX_COMMAND_BYTES]));
+    let ingest = ingest("a".repeat(crate::ingest::MAX_INGEST_BYTES));
     for command in [put, ingest] {
         let entry = KvEntry { at_ms: u64::MAX, command };
         assert_fits(Command(postcard::to_stdvec(&entry).unwrap()));
     }
 }
 
-fn assert_fits(command: Command) {
+fn append(command: Command) -> RangeMessage {
     let message = Message {
         from: NodeId(u64::MAX),
         to: NodeId(u64::MAX),
@@ -66,9 +65,42 @@ fn assert_fits(command: Command) {
         }),
     };
 
-    let encoded = serde_json::to_vec(&message).unwrap();
+    RangeMessage { range: RangeId(u64::MAX), message }
+}
 
+fn assert_fits(command: Command) {
+    assert!(command.0.len() <= MAX_COMMAND_BYTES);
+    let encoded = serde_json::to_vec(&[append(command)]).unwrap();
     assert!(encoded.len() <= MAX_RAFT_MESSAGE_BYTES, "encoded {} bytes", encoded.len());
+}
+
+#[test]
+fn full_append_budget_preserves_control_capacity() -> Result<()> {
+    let (appends, mut outbox) = mpsc::channel(2);
+    let (control, mut urgent) = mpsc::channel(1);
+    let peer = Peer {
+        addr: (Ipv4Addr::LOCALHOST, 1).into(),
+        advertised: false,
+        capacity: Arc::new(Semaphore::new(8)),
+        appends,
+        control,
+    };
+    assert!(peer.enqueue(append(Command(vec![0; 8]))));
+    assert!(!peer.enqueue(append(Command(vec![0]))));
+    let message = Message {
+        from: NodeId(1),
+        to: NodeId(2),
+        term: 3,
+        payload: Payload::Heartbeat { commit: 1 },
+    };
+    assert!(peer.enqueue(RangeMessage { range: RangeId(1), message }));
+    urgent.try_recv()?;
+    let queued = outbox.try_recv()?;
+    assert_eq!(peer.capacity.available_permits(), 0);
+    drop(queued);
+    assert_eq!(peer.capacity.available_permits(), 8);
+    assert!(peer.enqueue(append(Command(vec![0; 8]))));
+    Ok(())
 }
 
 /// Scenario: a peer holding a different key opens both RPCs against a node.

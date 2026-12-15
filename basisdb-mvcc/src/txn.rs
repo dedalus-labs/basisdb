@@ -35,6 +35,9 @@ pub fn prefix_range(prefix: Vec<u8>) -> KeyRange {
     (Bound::Included(prefix), end)
 }
 
+/// Maximum encoded native write batch, before command and replication framing.
+pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
 /// If every compare holds, `success` runs, otherwise `failure`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Txn {
