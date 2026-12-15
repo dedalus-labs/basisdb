@@ -49,8 +49,12 @@ the JSON. Every check has a different purpose.
   instance to control for locale, installation and fixture problems.
 * **Client protocols.** Execute a parameterized statement twice through
   pgbench prepared mode and verify its value. Dump a table through pg_dump,
-  restore it into a fresh PostgreSQL database, and check its row. Run both
-  controls against PostgreSQL before interpreting the BasisDB result.
+  restore it into a fresh PostgreSQL database, and check its row. Also
+  restore a whole custom-format archive with `pg_restore`. Check the
+  composite primary key, unique index, empty table types, Unicode, NULL,
+  quotes and backslashes. Both formats omit owners and ACLs. Run the same
+  checks against PostgreSQL first. Identity sequence state still needs a
+  durable SQL export and currently blocks a dump of such a database.
 
 ## Full corpus
 

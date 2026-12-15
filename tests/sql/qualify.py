@@ -310,6 +310,80 @@ def uri(env: dict[str, str]) -> str:
     return f"postgres://reference:{password}@{HOST}:{env['PGPORT']}/postgres?sslmode=disable"
 
 
+def archive_roundtrip(
+    bin_dir: Path,
+    tmp: Path,
+    out: Path,
+    name: str,
+    source: dict[str, str],
+    control: dict[str, str],
+) -> bool:
+    """Restore a whole custom archive in a separate PostgreSQL database."""
+    psql = [bin_dir / "psql", "-XwAtq", "-v", "ON_ERROR_STOP=1"]
+    archive = tmp / f"{name}.dump"
+    database = f"archive_{name}"
+    dest = {**control, "PGDATABASE": database}
+    schema = """
+        CREATE TABLE labels (tenant bigint, item integer, label text,
+                             PRIMARY KEY (tenant, item));
+        CREATE UNIQUE INDEX label_key ON labels (label);
+        INSERT INTO labels VALUES (42,7,'Acme'), (15,1,'café'), (15,2,NULL),
+                                  (42,3,'quote''s'), (49,1,'a\\b');
+        CREATE TABLE empty_table (flag boolean, token uuid);
+    """
+    check = """
+        SELECT count(*) FROM empty_table;
+        SELECT tenant, item, coalesce(label, '<null>') FROM labels ORDER BY 1,2;
+        SELECT pg_get_constraintdef(oid) FROM pg_constraint
+          WHERE conrelid='labels'::regclass AND contype='p';
+        SELECT indexdef FROM pg_indexes
+          WHERE schemaname='public' AND indexname='label_key';
+        SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+          WHERE attrelid='empty_table'::regclass AND attnum > 0 ORDER BY attnum;
+    """
+    expected = (
+        "0\n15|1|café\n15|2|<null>\n42|3|quote's\n42|7|Acme\n49|1|a\\b\n"
+        "PRIMARY KEY (tenant, item)\n"
+        "CREATE UNIQUE INDEX label_key ON public.labels USING btree (label)\n"
+        "flag|boolean\ntoken|uuid\n"
+    )
+    with (out / f"{name}-archive.log").open("w") as log:
+        for env, cmd in (
+            (source, [*psql, "-c", schema]),
+            (
+                source,
+                [bin_dir / "pg_dump", "-Fc", "--no-acl", "--no-owner", "-f", archive],
+            ),
+            (control, [bin_dir / "createdb", database]),
+            (
+                dest,
+                [
+                    bin_dir / "pg_restore",
+                    "--exit-on-error",
+                    "--no-owner",
+                    "-d",
+                    database,
+                    archive,
+                ],
+            ),
+        ):
+            if subprocess.run(
+                cmd, env=env, stdout=log, stderr=log, timeout=60, check=False
+            ).returncode:
+                return False
+        result = subprocess.run(
+            [*psql, "-c", check],
+            env=dest,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        log.write(result.stdout)
+        return result.returncode == 0 and result.stdout == expected
+
+
 def main(out: Path) -> int:
     out.mkdir(parents=True)
     results: dict[str, bool] = {}
@@ -428,6 +502,14 @@ def main(out: Path) -> int:
                     )
                     if restored != "42|forty-two\n":
                         raise RuntimeError(f"{table} changed during dump/restore")
+                results[f"{name}-archive"] = archive_roundtrip(
+                    bindir, tmp, out, name, env, pg
+                )
+                print(
+                    f"{name}-archive",
+                    "PASS" if results[f"{name}-archive"] else "FAIL",
+                    flush=True,
+                )
                 subprocess.run(
                     psql,
                     input=regression_tables(source),

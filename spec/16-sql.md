@@ -371,10 +371,19 @@ uses that store until the load ends. Temporary relations are connection
 local and cannot participate in a transaction with the permanent store.
 
 Prepared statements and default text COPY have regression coverage.
-Binary values and catalogs are partial. The [qualification suite](../tests/sql/README.md)
-currently stops the BasisDB dump at `pg_catalog.set_config`. A valid dump
-also needs consistent schema visibility, object metadata, dependencies and
-a verified restore. The scalar routine subset supports bounded expressions
+The catalog derives table, column, index and dependency rows from the
+transaction's pinned descriptors. A read-only transaction rejects mutations
+before any identity reservation or COPY input. An ACCESS SHARE lock checks
+the requested relations at the pinned revision. Concurrent DDL can proceed
+while the reader continues to see the older revision.
+
+The [qualification suite](../tests/sql/README.md) restores a plain table
+dump and a whole custom archive into fresh PostgreSQL databases. Both
+omit owners and ACLs. This coverage excludes general schema migration.
+Identity sequences have no independently restorable SQL state yet. Their
+catalog export fails explicitly. Binary support and catalogs are partial.
+
+The scalar routine subset supports bounded expressions
 and has no access to the session command dispatcher. General PL/pgSQL
 remains outside this contract.
 
