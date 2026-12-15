@@ -49,9 +49,11 @@ fn check_insert(insert: &Insert) -> Result<(), SqlError> {
         multi_table_when_clauses,
         multi_table_else_clause,
     } = insert;
+    if or.is_some() {
+        return Err(SqlError::Syntax("expected INTO after INSERT".into()));
+    }
     reject(&[
         (!optimizer_hints.is_empty(), "optimizer hints"),
-        (or.is_some(), "INSERT OR"),
         (*ignore, "INSERT IGNORE"),
         (table_alias.is_some(), "an alias on the INSERT target"),
         (*by_name, "INSERT BY NAME"),

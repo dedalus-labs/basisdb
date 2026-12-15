@@ -54,6 +54,19 @@ pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<C
         Statement::Explain { .. } => crate::explain::bind(statement, lookup),
         Statement::CreateTable(create) => ddl::create(create),
         Statement::Drop { .. } => ddl::drop(statement),
+        // sqlparser shares trigger nodes across dialects. PostgreSQL
+        // requires a timing, an executable routine and a target table.
+        // Only a valid PostgreSQL form can be an unsupported feature.
+        Statement::CreateTrigger(trigger)
+            if trigger.period.is_none() || trigger.exec_body.is_none() =>
+        {
+            Err(SqlError::Syntax(
+                "expected trigger timing and EXECUTE FUNCTION or PROCEDURE".into(),
+            ))
+        }
+        Statement::DropTrigger(trigger) if trigger.table_name.is_none() => {
+            Err(SqlError::Syntax("expected ON and a table name after the trigger name".into()))
+        }
         Statement::Insert(insert) => dml::insert(insert, lookup),
         Statement::Update(update) => dml::update(update, lookup),
         Statement::Delete(delete) => dml::delete(delete, lookup),

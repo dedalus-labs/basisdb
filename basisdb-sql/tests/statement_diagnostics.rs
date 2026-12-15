@@ -64,3 +64,29 @@ async fn missing_indexes_report_the_resolved_index_name() -> Result<(), ServeErr
     failure(&db, "DROP TABLE absent", "42P01", None).await;
     Ok(())
 }
+
+/// A grammar shared across dialects can construct a valid AST from a
+/// statement that PostgreSQL must reject before name resolution.
+#[tokio::test]
+async fn dialect_syntax_is_distinct_from_unimplemented_postgres_features() -> Result<(), ServeError>
+{
+    let db = Memory::new();
+    for sql in [
+        "INSERT OR REPLACE INTO missing VALUES (1)",
+        "INSERT OR IGNORE INTO missing VALUES (2)",
+        "DROP TRIGGER IF EXISTS stale",
+        "CREATE TRIGGER t DELETE ON missing BEGIN SELECT 1; END;",
+        "CREATE TRIGGER t AFTER INSERT ON missing BEGIN SELECT 2; END;",
+    ] {
+        failure(&db, sql, "42601", None).await;
+    }
+
+    run(&db, "CREATE TABLE records (id integer PRIMARY KEY)").await?;
+    for sql in [
+        "CREATE TRIGGER log AFTER INSERT ON records FOR EACH ROW EXECUTE FUNCTION record_insert()",
+        "DROP TRIGGER IF EXISTS log ON records",
+    ] {
+        failure(&db, sql, "0A000", None).await;
+    }
+    Ok(())
+}
