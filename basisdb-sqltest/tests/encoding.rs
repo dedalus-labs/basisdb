@@ -35,16 +35,18 @@ fn row_keys_sort_as_values(tc: TestCase) {
 #[hegel::test]
 fn rows_store_as_typed_maps(tc: TestCase) {
     let width = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
-    let types = [LType::Int, LType::Text, LType::Bool];
+    let types = [LType::Int, LType::Text, LType::Bool, LType::Int2, LType::Int4];
     let columns: Vec<ColumnDesc> = (0..width)
         .map(|index| ColumnDesc {
             name: format!("c{index}"),
-            ty: types[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))],
+            ty: types[tc.draw(gs::integers::<usize>().min_value(0).max_value(types.len() - 1))],
             not_null: tc.draw(gs::booleans()),
+            default: None,
+            max_chars: None,
         })
         .collect();
     let primary_key = tc.draw(gs::integers::<usize>().min_value(0).max_value(width - 1));
-    let desc = TableDesc { name: "t".to_owned(), columns, primary_key };
+    let desc = TableDesc { name: "t".to_owned(), columns, primary_key: vec![primary_key] };
     let row: Vec<Value> = desc
         .columns
         .iter()
@@ -54,6 +56,8 @@ fn rows_store_as_typed_maps(tc: TestCase) {
             }
             match column.ty {
                 LType::Int => Value::Int(tc.draw(gs::integers::<i64>())),
+                LType::Int2 => Value::Int(i64::from(tc.draw(gs::integers::<i16>()))),
+                LType::Int4 => Value::Int(i64::from(tc.draw(gs::integers::<i32>()))),
                 LType::Text => Value::Str(tc.draw(gs::text())),
                 _ => Value::Bool(tc.draw(gs::booleans())),
             }
@@ -76,9 +80,18 @@ fn rows_store_as_typed_maps(tc: TestCase) {
 /// Witness: a two-column row decoded under a three-column description.
 #[test]
 fn a_missing_column_reads_as_null() {
-    let column = |name: &str| ColumnDesc { name: name.to_owned(), ty: LType::Int, not_null: false };
-    let old =
-        TableDesc { name: "t".to_owned(), columns: vec![column("a"), column("b")], primary_key: 0 };
+    let column = |name: &str| ColumnDesc {
+        name: name.to_owned(),
+        ty: LType::Int,
+        not_null: false,
+        default: None,
+        max_chars: None,
+    };
+    let old = TableDesc {
+        name: "t".to_owned(),
+        columns: vec![column("a"), column("b")],
+        primary_key: vec![0],
+    };
     let stored = keys::encode_row(&old, &[Value::Int(1), Value::Int(2)]);
     let mut new = old.clone();
     new.columns.push(column("c"));

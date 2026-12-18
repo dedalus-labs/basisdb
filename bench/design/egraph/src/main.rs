@@ -4,10 +4,10 @@
 //===----------------------------------------------------------------------===//
 
 use egg::*;
+use quanta::Instant;
 use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::sync::Arc;
-use std::time::Instant;
 
 define_language! {
     enum Rel {

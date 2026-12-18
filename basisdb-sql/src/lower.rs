@@ -84,13 +84,15 @@ pub fn lower(logical: &Logical) -> Result<Plan, LowerError> {
 fn expr(e: &LExpr) -> Result<Expr, LowerError> {
     match e {
         LExpr::Get { text: true, .. } => path(e).map(Expr::Path),
-        LExpr::Lit(lit) => Ok(Expr::Lit(scalar(lit))),
+        LExpr::Lit(lit) => Ok(Expr::Lit(scalar(lit)?)),
         LExpr::CastInt(inner) => Ok(Expr::CastInt(Box::new(expr(inner)?))),
         LExpr::Cmp { op: CmpOp::Eq, left, right } => {
             Ok(Expr::Eq(Box::new(expr(left)?), Box::new(expr(right)?)))
         }
         LExpr::And(items) => Ok(Expr::And(items.iter().map(expr).collect::<Result<_, _>>()?)),
-        LExpr::In(e, list) => Ok(Expr::In(Box::new(expr(e)?), list.iter().map(scalar).collect())),
+        LExpr::In(e, list) => {
+            Ok(Expr::In(Box::new(expr(e)?), list.iter().map(scalar).collect::<Result<_, _>>()?))
+        }
         LExpr::Extract { field: DateField::Hour, expr: ts } => hour(ts),
         e if e.ty() == LType::Timestamptz => micros(e),
         other => Err(LowerError::Expr(other.to_string())),
@@ -149,19 +151,21 @@ fn path(e: &LExpr) -> Result<Path, LowerError> {
     }
 }
 
-fn scalar(lit: &Literal) -> Scalar {
-    match lit {
+fn scalar(lit: &Literal) -> Result<Scalar, LowerError> {
+    Ok(match lit {
         Literal::Text(s) => Scalar::Str(s.clone()),
         Literal::Int(n) => Scalar::Int(*n),
         Literal::Bool(b) => Scalar::Bool(*b),
         Literal::Null => Scalar::Null,
-    }
+        Literal::Timestamp(us) => Scalar::Int(*us),
+        Literal::Bytes(_) => return Err(LowerError::Expr("bytea".into())),
+    })
 }
 
 /// The plan's `Min` and `Max` are over `i64`.
 fn agg(a: &LAgg) -> Result<Agg, LowerError> {
     let int = |e: &LExpr| match e.ty() {
-        LType::Int | LType::Timestamptz => expr(e),
+        LType::Int2 | LType::Int4 | LType::Int | LType::Timestamptz => expr(e),
         _ => Err(LowerError::Agg(a.to_string())),
     };
     match a {
@@ -169,7 +173,7 @@ fn agg(a: &LAgg) -> Result<Agg, LowerError> {
         LAgg::CountDistinct(e) => Ok(Agg::CountDistinct(expr(e)?)),
         LAgg::Min(e) => Ok(Agg::Min(int(e)?)),
         LAgg::Max(e) => Ok(Agg::Max(int(e)?)),
-        LAgg::Count(_) | LAgg::Sum(_) => Err(LowerError::Agg(a.to_string())),
+        LAgg::Count(_) | LAgg::Avg(_) | LAgg::Sum(_) => Err(LowerError::Agg(a.to_string())),
     }
 }
 

@@ -102,6 +102,9 @@ removed with the run. These CAs and identities are for isolated tests only.
 
 ## SQL
 
+Run the [PostgreSQL qualification suite](sql/README.md) for a release
+decision. The Docker smoke test below checks only the shared dialect.
+
 Each cluster node serves SQL over the Postgres protocol on port 5433, with the
 client token as the password. The range from `s/` holds every SQL key, under
 `sql/`, so its leader serves statements on SQL tables. CREATE TABLE, and a

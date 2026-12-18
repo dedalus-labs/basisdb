@@ -22,15 +22,21 @@
 //! A failed compare means another statement got there first, and the client
 //! retries. Nothing here retries or waits.
 
-use std::collections::BTreeSet;
-use std::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Bound, RangeBounds};
 
-use basisdb_mvcc::{Compare, CompareResult, KeyRange, KeyValue, Op, SharedPin, Target, Txn, Value};
+use basisdb_mvcc::{
+    Compare, CompareResult, KeyRange, KeyValue, Op, Record, SharedPin, Target, Txn, Value,
+};
 
-use crate::catalog::TableDesc;
+use crate::catalog::{ColumnDefault, TableDesc};
 use crate::kv::keys;
-use crate::logical::{CmpOp, LExpr, Literal};
-use crate::rows::{RowError, eval, keeps, to_value};
+use crate::logical::LExpr;
+use crate::rows::{RowError, eval, keeps};
+use crate::{
+    index, schema,
+    session::{Output, Tag},
+};
 
 /// The most rows one statement changes: each takes a compare and an op, and
 /// a transaction holds at most 1,024 of each.
@@ -39,78 +45,40 @@ pub const MAX_STATEMENT_ROWS: usize = 1000;
 /// Rows read from the store per page.
 const ROW_PAGE: usize = 1000;
 
-/// A statement's reads and writes, and the compares its reads imply.
-pub(crate) struct Plan<'a> {
-    /// The snapshot every read of the statement sees.
-    pin: &'a SharedPin,
-    /// One version compare per key read or written.
+/// Reads and mutations accumulated against one transaction snapshot.
+pub(crate) struct Batch {
+    timestamp: i64,
     compares: Vec<Compare>,
-    /// The keys `compares` already covers, so a key read then written
-    /// compares once.
     compared: BTreeSet<Vec<u8>>,
-    /// The writes, applied together when every compare holds.
-    ops: Vec<Op>,
+    // A transaction writes each key at most once, even after several SQL updates.
+    changes: BTreeMap<Vec<u8>, Option<Value>>,
+    deletes: Vec<KeyRange>,
 }
 
-impl<'a> Plan<'a> {
-    pub(crate) fn new(pin: &'a SharedPin) -> Self {
-        Self { pin, compares: Vec::new(), compared: BTreeSet::new(), ops: Vec::new() }
-    }
-
-    /// The key as the snapshot holds it. The commit requires it unchanged.
-    pub(crate) fn get(&mut self, key: Vec<u8>) -> Option<KeyValue> {
-        let found = self.pin.get(&key);
-        self.compare(key, found.as_ref());
-        found
-    }
-
-    /// Every live key in `range`. The commit requires none changed or new.
-    fn scan(&mut self, range: KeyRange) -> Vec<KeyValue> {
-        let newer = Target::Mod(self.pin.version() + 1);
-        self.compares.push(Compare {
-            keys: range.clone(),
-            target: newer,
-            result: CompareResult::Less,
-        });
-
-        let mut start = range.0.clone();
-        let mut out = Vec::new();
-        loop {
-            let page = self.pin.scan(&(start.clone(), range.1.clone()), ROW_PAGE);
-            if let Some(last) = page.kvs.last() {
-                start = Bound::Excluded(last.key.clone());
-            }
-            out.extend(page.kvs);
-            if !page.more {
-                return out;
-            }
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            timestamp: crate::time::now_micros(),
+            compares: Vec::new(),
+            compared: BTreeSet::new(),
+            changes: BTreeMap::new(),
+            deletes: Vec::new(),
         }
     }
+}
 
-    /// Writes `value` at `key`, which the statement read as `seen`.
-    pub(crate) fn put(&mut self, key: Vec<u8>, value: Value, seen: Option<&KeyValue>) {
-        self.compare(key.clone(), seen);
-        self.ops.push(Op::Put { key, value });
-    }
-
-    /// Deletes `seen.key`, which the statement read as `seen`.
-    pub(crate) fn delete(&mut self, seen: &KeyValue) {
-        self.compare(seen.key.clone(), Some(seen));
-        self.ops.push(Op::DeleteRange { keys: keys::single(seen.key.clone()) });
-    }
-
-    /// Deletes every key in `range`.
-    pub(crate) fn delete_range(&mut self, range: KeyRange) {
-        self.ops.push(Op::DeleteRange { keys: range });
-    }
-
-    /// The transaction, or `None` when the statement writes nothing.
+impl Batch {
     pub(crate) fn into_txn(self) -> Option<Txn> {
-        (!self.ops.is_empty()).then(|| Txn {
-            compares: self.compares,
-            success: self.ops,
-            failure: Vec::new(),
-        })
+        if self.changes.is_empty() && self.deletes.is_empty() {
+            return None;
+        }
+        let mut success: Vec<_> =
+            self.deletes.into_iter().map(|keys| Op::DeleteRange { keys }).collect();
+        success.extend(self.changes.into_iter().map(|(key, value)| match value {
+            Some(value) => Op::Put { key, value },
+            None => Op::DeleteRange { keys: keys::single(key) },
+        }));
+        Some(Txn { compares: self.compares, success, failure: Vec::new() })
     }
 
     fn compare(&mut self, key: Vec<u8>, seen: Option<&KeyValue>) {
@@ -121,6 +89,121 @@ impl<'a> Plan<'a> {
                 target,
                 result: CompareResult::Equal,
             });
+        }
+    }
+}
+
+/// A statement reads the current snapshot overlaid with this connection's writes.
+pub(crate) struct Plan<'a> {
+    pin: &'a SharedPin,
+    batch: &'a mut Batch,
+    explicit: bool,
+}
+
+// Staged rows have no committed revision. Their first write already registered
+// the real comparison, so these local revisions never enter a KV transaction.
+fn staged(key: Vec<u8>, value: Value) -> KeyValue {
+    KeyValue { key, mod_revision: 0, record: Record { value, create_revision: 0, version: 0 } }
+}
+
+impl<'a> Plan<'a> {
+    pub(crate) fn new(pin: &'a SharedPin, batch: &'a mut Batch, explicit: bool) -> Self {
+        Self { pin, batch, explicit }
+    }
+
+    pub(crate) fn timestamp(&self) -> i64 {
+        self.batch.timestamp
+    }
+
+    pub(crate) fn snapshot(&self) -> &SharedPin {
+        self.pin
+    }
+
+    pub(crate) fn pending(&self, key: &[u8]) -> bool {
+        self.batch.changes.contains_key(key)
+    }
+
+    /// The key as this transaction sees it. The commit validates its first read.
+    pub(crate) fn get(&mut self, key: Vec<u8>) -> Option<KeyValue> {
+        if let Some(value) = self.batch.changes.get(&key) {
+            return value.clone().map(|v| staged(key, v));
+        }
+        if self.batch.deletes.iter().any(|range| range.contains(&key)) {
+            return None;
+        }
+        let found = self.pin.get(&key);
+        self.batch.compare(key, found.as_ref());
+        found
+    }
+
+    /// Every live key in range, including earlier writes in this transaction.
+    pub(crate) fn scan(&mut self, range: KeyRange) -> Vec<KeyValue> {
+        self.batch.compares.push(Compare {
+            keys: range.clone(),
+            target: Target::Mod(self.pin.version() + 1),
+            result: CompareResult::Less,
+        });
+        let mut start = range.0.clone();
+        let mut out = Vec::new();
+        loop {
+            let page = self.pin.scan(&(start.clone(), range.1.clone()), ROW_PAGE);
+            if let Some(last) = page.kvs.last() {
+                start = Bound::Excluded(last.key.clone());
+            }
+            out.extend(page.kvs);
+            if !page.more {
+                break;
+            }
+        }
+        let changes = &self.batch.changes;
+        if changes.is_empty() && self.batch.deletes.is_empty() {
+            return out;
+        }
+        out.retain(|kv| {
+            !changes.contains_key(&kv.key)
+                && !self.batch.deletes.iter().any(|r| r.contains(&kv.key))
+        });
+        for (key, value) in changes.range(range) {
+            if let Some(value) = value {
+                out.push(staged(key.clone(), value.clone()));
+            }
+        }
+        out.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        out
+    }
+
+    pub(crate) fn put(&mut self, key: Vec<u8>, value: Value, seen: Option<&KeyValue>) {
+        self.batch.compare(key.clone(), seen);
+        self.batch.changes.insert(key, Some(value));
+    }
+
+    /// Stage `key` inside a range this transaction already scanned, so that
+    /// scan's compare covers it. Returns false, writing nothing, when this
+    /// transaction already holds a live value for the key.
+    pub(crate) fn put_scanned(&mut self, key: Vec<u8>, value: Value) -> bool {
+        let slot = self.batch.changes.entry(key).or_default();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(value);
+        true
+    }
+
+    pub(crate) fn delete(&mut self, seen: &KeyValue) {
+        self.batch.compare(seen.key.clone(), Some(seen));
+        self.batch.changes.insert(seen.key.clone(), None);
+    }
+
+    pub(crate) fn delete_range(&mut self, range: KeyRange) {
+        if self.explicit {
+            // A later statement can recreate the relation and reuse the
+            // same keys. Fold each deletion into the corresponding write
+            // because a KV transaction must touch each key only once.
+            for entry in self.scan(range) {
+                self.delete(&entry);
+            }
+        } else {
+            self.batch.deletes.push(range);
         }
     }
 
@@ -136,30 +219,35 @@ impl<'a> Plan<'a> {
         self.describe(name)?.ok_or_else(|| RowError::UndefinedTable(name.to_owned()))
     }
 
-    /// The rows that can pass `filter`: those at the primary keys it pins,
-    /// or else the whole table. The caller still applies the filter.
+    /// Read exact keys, a leading key prefix, or the full table. The caller
+    /// still checks all predicates on the candidate rows.
     pub(crate) fn read(
         &mut self,
         desc: &TableDesc,
         filter: Option<&LExpr>,
     ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
-        let found = match filter.map(|pred| pin_keys(desc, pred)).transpose()?.flatten() {
-            Some(keys) => {
-                if keys.len() > MAX_STATEMENT_ROWS {
-                    return Err(RowError::TooManyRows {
-                        rows: keys.len(),
-                        limit: MAX_STATEMENT_ROWS,
-                    });
-                }
-                keys.into_iter().filter_map(|key| self.get(key)).collect()
-            }
-            None => self.scan(keys::rows(&desc.name)),
-        };
+        self.read_using(desc, filter, None)
+    }
 
-        let mut rows = Vec::with_capacity(found.len());
-        for kv in found {
-            let row = keys::decode_row(desc, &kv.record.value)?;
-            rows.push((kv, row));
+    pub(crate) fn observe(&mut self, seen: &KeyValue) {
+        self.batch.compare(seen.key.clone(), Some(seen));
+    }
+
+    fn read_using(
+        &mut self,
+        desc: &TableDesc,
+        filter: Option<&LExpr>,
+        indexes: Option<&index::Indexes>,
+    ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
+        let rows = index::candidates(self, desc, filter, indexes)?;
+        if self.explicit {
+            // Range compares detect inserts and updates. Also pin visible
+            // rows to detect deletes after a transactional read.
+            for (kv, row) in &rows {
+                if filter.map_or(Ok(true), |pred| keeps(pred, row))? {
+                    self.observe(kv);
+                }
+            }
         }
         Ok(rows)
     }
@@ -168,10 +256,11 @@ impl<'a> Plan<'a> {
     fn select_matching(
         &mut self,
         desc: &TableDesc,
+        indexes: &index::Indexes,
         filter: Option<&LExpr>,
     ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
         let mut kept = Vec::new();
-        for (kv, row) in self.read(desc, filter)? {
+        for (kv, row) in self.read_using(desc, filter, Some(indexes))? {
             if filter.map_or(Ok(true), |pred| keeps(pred, &row))? {
                 kept.push((kv, row));
             }
@@ -189,10 +278,22 @@ pub(crate) fn create(
     desc: &TableDesc,
     documents: &BTreeSet<String>,
 ) -> Result<(), RowError> {
-    if documents.contains(&desc.name) || plan.describe(&desc.name)?.is_some() {
+    if documents.contains(&desc.name)
+        || plan.describe(&desc.name)?.is_some()
+        || index::exists(plan, &desc.name)?
+    {
         return Err(RowError::DuplicateTable(desc.name.clone()));
     }
     plan.put(keys::descriptor(&desc.name), keys::encode_descriptor(desc)?, None);
+    for (index, column) in desc.columns.iter().enumerate() {
+        if column.default == Some(ColumnDefault::Identity) {
+            let key = schema::identity_key(&desc.name, index);
+            if plan.get(key.clone()).is_some() {
+                return Err(RowError::Corrupt("orphan identity counter".into()));
+            }
+            plan.put(key, Value::Int(0), None);
+        }
+    }
     Ok(())
 }
 
@@ -200,6 +301,15 @@ pub(crate) fn drop(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
     let seen = plan
         .get(keys::descriptor(name))
         .ok_or_else(|| RowError::UndefinedTable(name.to_owned()))?;
+    let desc = keys::decode_descriptor(&seen.record.value)?;
+    for (idx, c) in desc.columns.iter().enumerate() {
+        if c.default == Some(ColumnDefault::Identity)
+            && let Some(counter) = plan.get(schema::identity_key(name, idx))
+        {
+            plan.delete(&counter);
+        }
+    }
+    index::drop_table(plan, name)?;
     plan.delete_range(keys::rows(name));
     plan.delete(&seen);
     Ok(())
@@ -207,28 +317,64 @@ pub(crate) fn drop(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
 
 pub(crate) fn insert(
     plan: &mut Plan<'_>,
-    table: &str,
-    rows: &[Vec<LExpr>],
-) -> Result<u64, RowError> {
-    let desc = plan.require_table(table)?;
+    desc: &TableDesc,
+    rows: &[Vec<Option<LExpr>>],
+    returning: &[usize],
+    conflict: Option<&(usize, LExpr)>,
+) -> Result<Output, RowError> {
     if rows.len() > MAX_STATEMENT_ROWS {
         return Err(RowError::TooManyRows { rows: rows.len(), limit: MAX_STATEMENT_ROWS });
     }
-
-    // A key taken at the snapshot or earlier in this statement refuses the whole statement.
+    let indexes = index::load(plan, desc)?;
     let mut inserted = BTreeSet::new();
+    let mut output = Vec::new();
     for exprs in rows {
-        let row = exprs.iter().map(|e| eval(e, &[])).collect::<Result<Vec<_>, _>>()?;
-        refuse_null(&desc, &row)?;
-
-        let pk = &row[desc.primary_key];
-        let key = keys::row(&desc.name, pk)?;
-        if plan.get(key.clone()).is_some() || !inserted.insert(key.clone()) {
-            return Err(RowError::Unique { table: desc.name.clone(), key: render(pk) });
+        let mut row = exprs
+            .iter()
+            .enumerate()
+            .map(|(index, e)| match e {
+                Some(expr) => eval(expr, &[]),
+                None => schema::default_value(desc, index, plan.timestamp()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        check_row(desc, &mut row)?;
+        let mut key = keys::row_prefix(&desc.name, desc.primary_key.iter().map(|&i| &row[i]))?;
+        // Generate once on the SQL leader. Replicas apply the same KV key.
+        if desc.primary_key.is_empty() {
+            key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
-        plan.put(key, keys::encode_row(&desc, &row), None);
+        let seen = plan.get(key.clone());
+        let repeated = !inserted.insert(key.clone());
+        if repeated || (seen.is_some() && conflict.is_none()) {
+            let pk =
+                desc.primary_key.iter().map(|&i| render(&row[i])).collect::<Vec<_>>().join(", ");
+            // Postgres refuses a second proposal for one key before choosing an action.
+            if repeated && conflict.is_some() {
+                return Err(RowError::ConflictTwice(pk));
+            }
+            return Err(RowError::Unique { table: desc.name.clone(), key: pk });
+        }
+        let original = if let (Some(previous), Some((idx, expr))) = (&seen, conflict) {
+            let old = keys::decode_row(desc, &previous.record.value)?;
+            row.clone_from(&old);
+            row[*idx] = eval(expr, &old)?;
+            check_row(desc, &mut row)?;
+            Some(old)
+        } else {
+            None
+        };
+        indexes.replace(plan, &key, original.as_deref(), Some(&row))?;
+        plan.put(key, keys::encode_row(desc, &row), seen.as_ref());
+        if !returning.is_empty() {
+            output.push(returning.iter().map(|&i| row[i].clone()).collect());
+        }
     }
-    Ok(rows.len() as u64)
+    if returning.is_empty() {
+        return Ok(Output::Affected { tag: Tag::Insert, rows: rows.len() as u64 });
+    }
+    let columns =
+        returning.iter().map(|&i| (desc.columns[i].name.clone(), desc.columns[i].ty)).collect();
+    Ok(Output::Rows { columns, rows: output })
 }
 
 pub(crate) fn update(
@@ -238,13 +384,15 @@ pub(crate) fn update(
     filter: Option<&LExpr>,
 ) -> Result<u64, RowError> {
     let desc = plan.require_table(table)?;
-    let matched = plan.select_matching(&desc, filter)?;
+    let indexes = index::load(plan, &desc)?;
+    let matched = plan.select_matching(&desc, &indexes, filter)?;
     for (seen, old) in &matched {
         let mut new = old.clone();
         for (index, expr) in sets {
             new[*index] = eval(expr, old)?;
         }
-        refuse_null(&desc, &new)?;
+        check_row(&desc, &mut new)?;
+        indexes.replace(plan, &seen.key, Some(old), Some(&new))?;
         plan.put(seen.key.clone(), keys::encode_row(&desc, &new), Some(seen));
     }
     Ok(matched.len() as u64)
@@ -256,74 +404,38 @@ pub(crate) fn delete(
     filter: Option<&LExpr>,
 ) -> Result<u64, RowError> {
     let desc = plan.require_table(table)?;
-    let matched = plan.select_matching(&desc, filter)?;
-    for (seen, _) in &matched {
+    let indexes = index::load(plan, &desc)?;
+    let matched = plan.select_matching(&desc, &indexes, filter)?;
+    for (seen, old) in &matched {
+        indexes.replace(plan, &seen.key, Some(old), None)?;
         plan.delete(seen);
     }
     Ok(matched.len() as u64)
 }
 
-/// The primary keys `pred` allows, when it allows only finitely many. The
-/// filter still runs on every row read, so the keys only need to cover the
-/// rows it keeps.
-fn pin_keys(desc: &TableDesc, pred: &LExpr) -> Result<Option<BTreeSet<Vec<u8>>>, RowError> {
-    let is_pk = |e: &LExpr| matches!(e, LExpr::Column { index, .. } if *index == desc.primary_key);
-    // A NULL literal matches no key.
-    let row_key = |lit: &Literal| match to_value(lit) {
-        Value::Null => Ok(None),
-        value => keys::row(&desc.name, &value).map(Some),
-    };
-
-    Ok(match pred {
-        LExpr::Cmp { op: CmpOp::Eq, left, right } => match (&**left, &**right) {
-            (pk, LExpr::Lit(lit)) | (LExpr::Lit(lit), pk) if is_pk(pk) => {
-                Some(row_key(lit)?.into_iter().collect())
-            }
-            _ => None,
-        },
-        LExpr::In(e, list) if is_pk(e) => {
-            let mut keys = BTreeSet::new();
-            for lit in list {
-                keys.extend(row_key(lit)?);
-            }
-            Some(keys)
+/// VARCHAR limits count characters. Postgres permits excess trailing spaces.
+pub(crate) fn check_row(desc: &TableDesc, row: &mut [Value]) -> Result<(), RowError> {
+    for (column, value) in desc.columns.iter().zip(row) {
+        if let Value::Int(n) = value {
+            column.ty.check_integer(*n)?;
         }
-        // A conjunction keeps no more than its most selective pinned item.
-        LExpr::And(items) => {
-            let mut best: Option<BTreeSet<Vec<u8>>> = None;
-            for item in items {
-                if let Some(keys) = pin_keys(desc, item)?
-                    && best.as_ref().is_none_or(|b| keys.len() < b.len())
-                {
-                    best = Some(keys);
-                }
+        if column.not_null && *value == Value::Null {
+            return Err(RowError::NotNull {
+                table: desc.name.clone(),
+                column: column.name.clone(),
+            });
+        }
+        if let Some(max) = column.max_chars
+            && let Value::Str(text) = value
+            && let Some((end, _)) = text.char_indices().nth(max as usize)
+        {
+            if !text[end..].bytes().all(|b| b == b' ') {
+                return Err(RowError::StringTooLong(max));
             }
-            best
+            text.truncate(end);
         }
-        // A disjunction is pinned only when every branch is.
-        LExpr::Or(items) => {
-            let mut all = BTreeSet::new();
-            for item in items {
-                match pin_keys(desc, item)? {
-                    Some(keys) => all.extend(keys),
-                    None => return Ok(None),
-                }
-            }
-            Some(all)
-        }
-        _ => None,
-    })
-}
-
-/// Refuses a row that holds NULL in a NOT NULL column.
-fn refuse_null(desc: &TableDesc, row: &[Value]) -> Result<(), RowError> {
-    let null = desc.columns.iter().zip(row).find(|(c, v)| c.not_null && **v == Value::Null);
-    match null {
-        Some((column, _)) => {
-            Err(RowError::NotNull { table: desc.name.clone(), column: column.name.clone() })
-        }
-        None => Ok(()),
     }
+    Ok(())
 }
 
 /// A key value as SQL writes it, for error messages.

@@ -10,11 +10,21 @@ use crate::logical::LType;
 pub enum SqlError {
     #[error("The statement is not valid SQL: {0}")]
     Syntax(String),
+    /// A value has no valid textual representation for the target type.
+    #[error("Invalid input syntax for type {0}.")]
+    InvalidText(LType),
+    /// The supplied integer exceeds the target width.
+    #[error("Value exceeds the range of type {0}.")]
+    IntegerRange(LType),
     /// Valid SQL that BasisDB refuses rather than approximates.
     #[error("BasisDB does not support {construct}.")]
     Unsupported { construct: String },
     #[error("Relation {0} does not exist.")]
     UnknownTable(String),
+    #[error("Column reference {0} is ambiguous.")]
+    Ambiguous(String),
+    #[error("Relation {0} is named more than once.")]
+    DuplicateRelation(String),
     #[error("Column {0} does not exist.")]
     UnknownColumn(String),
     #[error("Operator {operator} does not exist for {operands}.")]
@@ -42,8 +52,12 @@ impl SqlError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             Self::Syntax(_) => "42601",
+            Self::InvalidText(_) => "22P02",
+            Self::IntegerRange(_) => "22003",
             Self::Unsupported { .. } => "0A000",
             Self::UnknownTable(_) => "42P01",
+            Self::Ambiguous(_) => "42702",
+            Self::DuplicateRelation(_) => "42712",
             Self::UnknownColumn(_) => "42703",
             Self::Operator { .. } => "42883",
             Self::Ungrouped(_) | Self::AggregateNotAllowed(_) => "42803",

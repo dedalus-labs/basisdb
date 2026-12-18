@@ -12,7 +12,8 @@
 
 use std::ops::Bound;
 
-use basisdb_mvcc::{Compare, CompareResult, KeyRange, KeyValue, Op, Target, Txn, Value};
+pub(crate) use basisdb_mvcc::txn::{prefix_end, prefix_range};
+use basisdb_mvcc::{Compare, CompareResult, KeyValue, Op, Target, Txn, Value};
 use basisdb_proto::generated::basisdb::kv::v1::{DeleteResponse, PutResponse};
 use basisdb_storage::{Engine, Snapshot};
 use connectrpc::ConnectError;
@@ -75,21 +76,6 @@ pub(crate) fn namespace_key(namespace: &str, key: &str) -> Vec<u8> {
     bytes.push(SEPARATOR);
     bytes.extend_from_slice(key.as_bytes());
     bytes
-}
-
-/// The first key past every key that starts with `prefix`, or `None` when
-/// no key is.
-pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let last = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
-    let mut end = prefix[..=last].to_vec();
-    end[last] += 1;
-    Some(end)
-}
-
-/// The keys that start with `prefix`.
-pub(crate) fn prefix_range(prefix: Vec<u8>) -> KeyRange {
-    let end = prefix_end(&prefix).map_or(Bound::Unbounded, Bound::Excluded);
-    (Bound::Included(prefix), end)
 }
 
 /// A record as the v1 calls show it.

@@ -18,7 +18,7 @@ use std::ops::Bound;
 
 use basisdb_mvcc::{KeyRange, Value};
 
-use crate::catalog::{ColumnDesc, TableDesc};
+use crate::catalog::{ColumnDefault, ColumnDesc, TableDesc};
 use crate::logical::LType;
 use crate::rows::RowError;
 
@@ -53,7 +53,23 @@ pub fn rows(table: &str) -> KeyRange {
 /// Integers flip their sign bit and go big-endian. Text escapes NUL as
 /// `00 FF` and ends with `00 01`, which sorts below any escaped byte.
 pub fn row(table: &str, key: &Value) -> Result<Vec<u8>, RowError> {
+    row_prefix(table, [key])
+}
+
+/// Encoded key of a primary-key prefix. One column gives the original row
+/// format. Each component is self-delimiting, so ("ab","c") and ("a","bc") differ.
+pub(crate) fn row_prefix<'a>(
+    table: &str,
+    values: impl IntoIterator<Item = &'a Value>,
+) -> Result<Vec<u8>, RowError> {
     let mut out = [ROWS, table.as_bytes(), &[0x00]].concat();
+    for value in values {
+        append_key(&mut out, value)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn append_key(out: &mut Vec<u8>, key: &Value) -> Result<(), RowError> {
     match key {
         Value::Int(n) => {
             out.push(INT);
@@ -71,7 +87,7 @@ pub fn row(table: &str, key: &Value) -> Result<Vec<u8>, RowError> {
         }
         other => return Err(RowError::Unsupported(format!("a primary key of {other:?}"))),
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A row as the store holds it: a map from column name to value, so every
@@ -96,19 +112,44 @@ pub fn decode_row(desc: &TableDesc, value: &Value) -> Result<Vec<Value>, RowErro
 /// A table's description as a map, so the catalog is data every dialect and
 /// tool can read.
 pub fn encode_descriptor(desc: &TableDesc) -> Result<Value, RowError> {
-    let primary_key = desc.columns.get(desc.primary_key).ok_or_else(|| {
-        RowError::Corrupt(format!("{} has no column {}", desc.name, desc.primary_key))
-    })?;
+    let names =
+        desc.primary_key
+            .iter()
+            .map(|&index| {
+                desc.columns.get(index).map(|c| Value::Str(c.name.clone())).ok_or_else(|| {
+                    RowError::Corrupt(format!("{} has no column {index}", desc.name))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    // Keep existing single-column descriptors byte-for-byte compatible.
+    let primary_key = match names.as_slice() {
+        [one] => one.clone(),
+        _ => Value::List(names),
+    };
     let columns = desc.columns.iter().map(|column| {
-        Value::Map(BTreeMap::from([
+        let mut data = BTreeMap::from([
             (NAME.to_owned(), Value::Str(column.name.clone())),
             (TYPE.to_owned(), Value::Str(column.ty.to_string())),
             (NOT_NULL.to_owned(), Value::Bool(column.not_null)),
-        ]))
+        ]);
+        if let Some(max) = column.max_chars {
+            data.insert("max_chars".into(), Value::Int(i64::from(max)));
+        }
+        if let Some(default) = &column.default {
+            let value = match default {
+                ColumnDefault::Identity => Value::Str("identity".into()),
+                ColumnDefault::Now => Value::Str("now".into()),
+                ColumnDefault::Text(t) => {
+                    Value::Map(BTreeMap::from([("text".into(), Value::Str(t.clone()))]))
+                }
+            };
+            data.insert("default".into(), value);
+        }
+        Value::Map(data)
     });
     Ok(Value::Map(BTreeMap::from([
         (NAME.to_owned(), Value::Str(desc.name.clone())),
-        (PRIMARY_KEY.to_owned(), Value::Str(primary_key.name.clone())),
+        (PRIMARY_KEY.to_owned(), primary_key),
         (COLUMNS.to_owned(), Value::List(columns.collect())),
     ])))
 }
@@ -123,17 +164,49 @@ pub fn decode_descriptor(value: &Value) -> Result<TableDesc, RowError> {
         let Some(&Value::Bool(not_null)) = field(entry, NOT_NULL) else {
             return Err(RowError::Corrupt(format!("a column of {name} has no nullability")));
         };
-        columns.push(ColumnDesc {
-            name: text(entry, NAME)?,
-            ty: ltype(&text(entry, TYPE)?)?,
-            not_null,
-        });
+        let ty = ltype(&text(entry, TYPE)?)?;
+        let default = match field(entry, "default") {
+            None => None,
+            Some(Value::Str(s)) if s == "identity" && ty.is_integer() => {
+                Some(ColumnDefault::Identity)
+            }
+            Some(Value::Str(s))
+                if s == "now" && matches!(ty, LType::Timestamp | LType::Timestamptz) =>
+            {
+                Some(ColumnDefault::Now)
+            }
+            Some(v @ Value::Map(_)) if ty == LType::Text => {
+                Some(ColumnDefault::Text(text(v, "text")?))
+            }
+            Some(_) => return Err(RowError::Corrupt(format!("invalid default in {name}"))),
+        };
+        let max_chars = match field(entry, "max_chars") {
+            None => None,
+            Some(Value::Int(n)) if ty == LType::Text && (1..=10_485_760).contains(n) => {
+                u32::try_from(*n).ok()
+            }
+            _ => return Err(RowError::Corrupt("invalid varchar length".into())),
+        };
+        columns.push(ColumnDesc { name: text(entry, NAME)?, ty, not_null, default, max_chars });
     }
-    let key = text(value, PRIMARY_KEY)?;
-    let primary_key = columns
-        .iter()
-        .position(|column| column.name == key)
-        .ok_or_else(|| RowError::Corrupt(format!("{name} names the missing primary key {key}")))?;
+    let keys = match field(value, PRIMARY_KEY) {
+        Some(key @ Value::Str(_)) => std::slice::from_ref(key),
+        Some(Value::List(keys)) => keys.as_slice(),
+        _ => return Err(RowError::Corrupt(format!("invalid primary key of {name}"))),
+    };
+    let mut primary_key = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Value::Str(key) = key else {
+            return Err(RowError::Corrupt(format!("invalid key in {name}")));
+        };
+        let index = columns.iter().position(|c| &c.name == key).ok_or_else(|| {
+            RowError::Corrupt(format!("{name} names the missing primary key {key}"))
+        })?;
+        if primary_key.contains(&index) {
+            return Err(RowError::Corrupt(format!("duplicate key in {name}")));
+        }
+        primary_key.push(index);
+    }
     Ok(TableDesc { name, columns, primary_key })
 }
 
@@ -144,7 +217,11 @@ const PRIMARY_KEY: &str = "primary_key";
 const COLUMNS: &str = "columns";
 
 /// Every column type, so a stored type name maps back to exactly one.
-const TYPES: [LType; 8] = [
+const TYPES: [LType; 12] = [
+    LType::Int2,
+    LType::Int4,
+    LType::Bytea,
+    LType::Timestamp,
     LType::Json,
     LType::Text,
     LType::Int,
@@ -174,4 +251,55 @@ fn ltype(name: &str) -> Result<LType, RowError> {
         .into_iter()
         .find(|ty| ty.to_string() == name)
         .ok_or_else(|| RowError::Corrupt(format!("a column has the unknown type {name}")))
+}
+
+pub(crate) fn append_ordered(out: &mut Vec<u8>, value: &Value, desc: bool) -> Result<(), RowError> {
+    let from = out.len();
+    if value == &Value::Null {
+        out.push(0xff);
+    } else {
+        append_key(out, value)?;
+    }
+    // A complete component is prefix-free. Complementing every byte reverses
+    // its order, including both the text terminator and the null sentinel.
+    if desc {
+        for byte in &mut out[from..] {
+            *byte = !*byte;
+        }
+    }
+    Ok(())
+}
+
+/// Recover a primary-key component from an index without decoding the value.
+pub(crate) fn take_component<'a>(
+    input: &mut &'a [u8],
+    desc: bool,
+) -> Result<std::borrow::Cow<'a, [u8]>, RowError> {
+    let mask = if desc { 0xff } else { 0 };
+    let bad = || RowError::Corrupt("invalid secondary index key".into());
+    let size = match input.first().map(|b| *b ^ mask) {
+        Some(INT) => 9,
+        Some(TEXT) => {
+            let mut pos = 1;
+            loop {
+                let rest = input.get(pos..).ok_or_else(bad)?;
+                let zero = rest.iter().position(|b| *b == mask).ok_or_else(bad)?;
+                pos += zero + 2;
+                match input.get(pos - 1).map(|b| *b ^ mask) {
+                    Some(1) => break pos,
+                    Some(0xff) => {}
+                    _ => return Err(bad()),
+                }
+            }
+        }
+        Some(0xff) => 1,
+        _ => return Err(bad()),
+    };
+    let (component, remaining) = input.split_at_checked(size).ok_or_else(bad)?;
+    *input = remaining;
+    Ok(if desc {
+        std::borrow::Cow::Owned(component.iter().map(|b| !b).collect())
+    } else {
+        std::borrow::Cow::Borrowed(component)
+    })
 }

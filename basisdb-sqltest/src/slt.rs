@@ -78,7 +78,9 @@ impl DB for Session {
 
 fn column_type(ty: LType) -> DefaultColumnType {
     match ty {
-        LType::Int | LType::Numeric | LType::Bool => DefaultColumnType::Integer,
+        LType::Int | LType::Int2 | LType::Int4 | LType::Numeric | LType::Bool => {
+            DefaultColumnType::Integer
+        }
         LType::Text => DefaultColumnType::Text,
         _ => DefaultColumnType::Any,
     }
@@ -142,6 +144,9 @@ pub fn run_file(path: &Path, reasons: &mut Reasons) -> Result<FileReport, SltErr
     let name = path.display().to_string();
     let records = sqllogictest::parse_with_name::<DefaultColumnType>(&script, name)?;
     let mut runner = Runner::new(|| async { Ok(Session(InProcess::new()?)) });
+    // The upstream runner starts at DEFAULT_HASH_THRESHOLD = 8. Without
+    // this, a script with no explicit threshold compares rows to a digest.
+    runner.with_hash_threshold(8);
     // The corpus writes one value per line, as the reference runner prints them.
     runner.run(Record::Control(Control::ResultMode(ResultMode::ValueWise)))?;
     let mut halts = Halts::default();

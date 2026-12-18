@@ -20,6 +20,21 @@ use crate::value::Value;
 /// The keys an operation or compare covers.
 pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
+/// The first key past every key that starts with `prefix`, or `None` when
+/// no key is.
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+/// The keys that start with `prefix`.
+pub fn prefix_range(prefix: Vec<u8>) -> KeyRange {
+    let end = prefix_end(&prefix).map_or(Bound::Unbounded, Bound::Excluded);
+    (Bound::Included(prefix), end)
+}
+
 /// If every compare holds, `success` runs, otherwise `failure`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Txn {
