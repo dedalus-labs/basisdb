@@ -81,12 +81,17 @@ admin_token_sha256 = "8588cdfcd6d2b0d521bcf0bf5e7017c06a3f4a10a172d9af1436205e3a
 
     let mut waits = 0;
     let status = loop {
-        if let Ok(status) = post(("127.0.0.2", client_port), "Status", "{}") {
+        // The listener can accept connections before the range directory
+        // is committed. Surface any other HTTP refusal immediately.
+        if let Ok(status) = post(("127.0.0.2", client_port), "Status", "{}")
+            && !(status.starts_with("HTTP/1.1 503")
+                && status.contains("range directory is not ready"))
+        {
             break status;
         }
         waits += 1;
         if waits > WAITS {
-            return Err("the node never answered at 127.0.0.2".into());
+            return Err("Status never became ready at 127.0.0.2".into());
         }
         sleep(WAIT).await;
     };
