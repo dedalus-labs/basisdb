@@ -8,7 +8,7 @@
 use sqlparser::ast::{LockClause, LockType, Query};
 
 use crate::bind::reject;
-use crate::error::SqlError;
+use crate::error::{SqlError, unsupported};
 
 pub(super) enum Position {
     Statement,
@@ -32,17 +32,18 @@ impl Position {
         // Writers validate their pinned reads at commit. A top-level
         // FOR UPDATE needs no extra operator. Preserve the syntax for the
         // read-only check at execution, even when prepared in another block.
-        let allowed = matches!(
-            (self, locks.as_slice()),
+        match (self, locks.as_slice()) {
             (_, [])
-                | (
-                    Self::Statement,
-                    [LockClause { lock_type: LockType::Update, of: None, nonblock: None }]
-                )
-        );
+            | (
+                Self::Statement,
+                [LockClause { lock_type: LockType::Update, of: None, nonblock: None }],
+            ) => {}
+            (Self::Nested, [lock]) => return Err(unsupported(format!("{lock} in a subquery"))),
+            (_, [lock]) => return Err(unsupported(lock.to_string())),
+            _ => return Err(unsupported("multiple row locking clauses")),
+        }
         reject(&[
             (fetch.is_some(), "FETCH"),
-            (!allowed, "row locking clauses"),
             (for_clause.is_some(), "FOR clauses"),
             (settings.is_some(), "SETTINGS"),
             (format_clause.is_some(), "FORMAT"),

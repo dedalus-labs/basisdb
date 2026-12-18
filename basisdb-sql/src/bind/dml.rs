@@ -243,6 +243,7 @@ pub(super) fn update(update: &Update, lookup: Lookup<'_>) -> Result<Command, Sql
         limit,
         settings,
     } = update;
+    let desc = row_table(bind_target(table)?, lookup)?;
     reject(&[
         (!optimizer_hints.is_empty(), "optimizer hints"),
         (on_cluster.is_some(), "ON CLUSTER"),
@@ -254,7 +255,6 @@ pub(super) fn update(update: &Update, lookup: Lookup<'_>) -> Result<Command, Sql
         (limit.is_some(), "LIMIT in UPDATE"),
         (settings.is_some(), "SETTINGS"),
     ])?;
-    let desc = row_table(bind_target(table)?, lookup)?;
     let columns = list_columns(&desc);
     let mut sets = Vec::with_capacity(assignments.len());
     for Assignment { target, value } in assignments {
@@ -292,6 +292,11 @@ pub(super) fn delete(delete: &Delete, lookup: Lookup<'_>) -> Result<Command, Sql
         limit,
         settings,
     } = delete;
+    let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = from;
+    let [table] = from.as_slice() else {
+        return Err(unsupported("DELETE from more than one table"));
+    };
+    let desc = row_table(bind_target(table)?, lookup)?;
     reject(&[
         (!optimizer_hints.is_empty(), "optimizer hints"),
         (!tables.is_empty(), "multi-table DELETE"),
@@ -303,11 +308,6 @@ pub(super) fn delete(delete: &Delete, lookup: Lookup<'_>) -> Result<Command, Sql
         (limit.is_some(), "LIMIT in DELETE"),
         (settings.is_some(), "SETTINGS"),
     ])?;
-    let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = from;
-    let [table] = from.as_slice() else {
-        return Err(unsupported("DELETE from more than one table"));
-    };
-    let desc = row_table(bind_target(table)?, lookup)?;
     let columns = list_columns(&desc);
     let filter = bind_filter(selection.as_ref(), &columns)?;
     Ok(Command::Delete { table: desc.name, filter })

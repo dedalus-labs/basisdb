@@ -351,6 +351,11 @@ level runs serializable, which the SQL standard allows. `SELECT ... FOR
 UPDATE` is validated at `COMMIT` like any read and never blocks, and `SKIP
 LOCKED` and `NOWAIT` return `0A000`.
 
+Foreign keys, triggers, writes through views and advisory locks also
+return `0A000` with a feature-specific message. Both the simple and extended
+protocols reject these operations before changing rows or schema. View
+writes previously returned `55000`.
+
 After an error inside `BEGIN`, every statement returns `25P02` until
 `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. Rolling back to a savepoint discards
 the writes since it and keeps the reads, since later statements may depend

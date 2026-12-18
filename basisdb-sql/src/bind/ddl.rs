@@ -74,6 +74,7 @@ fn constraint_columns(
     columns: &[ColumnDesc],
 ) -> Result<Vec<usize>, SqlError> {
     let parts = match constraint {
+        TableConstraint::ForeignKey(_) => return Err(unsupported("foreign key constraints")),
         TableConstraint::Unique(key) => {
             validate_unique(key)?;
             &key.columns
@@ -208,6 +209,9 @@ pub(crate) fn bind_column(def: &ColumnDef) -> Result<(ColumnDesc, bool), SqlErro
     let mut default = serial.map(|_| ColumnDefault::Identity);
     let mut primary = false;
     for ColumnOptionDef { name, option } in &def.options {
+        if matches!(option, ColumnOption::ForeignKey(_)) {
+            return Err(unsupported("foreign key constraints"));
+        }
         if name.is_some() {
             return Err(unsupported("named column constraints"));
         }

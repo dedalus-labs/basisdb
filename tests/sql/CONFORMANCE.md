@@ -5,7 +5,7 @@ in-process session as the `postgresql` engine by `tests/sql/slt.sh`.
 A record is refused when BasisDB answers SQLSTATE 0A000, or when it reads a
 table that an earlier refusal left uncreated.
 
-- Date: 2026-12-15
+- Date: 2026-12-18
 - Corpus: gregrahn/sqllogictest at `c93ac416f05635ff5cc490009add936d9753d01d`
 
 | File | Records | Passed | Failed | Refused | Skipped | First failure |
@@ -14,7 +14,7 @@ table that an earlier refusal left uncreated.
 | evidence/in2.test | 53 | 45 | 8 | 0 | 1 | 81 |
 | evidence/slt_lang_aggfunc.test | 5 | 5 | 0 | 0 | 0 | - |
 | evidence/slt_lang_createtrigger.test | 26 | 6 | 20 | 0 | 0 | 24 |
-| evidence/slt_lang_createview.test | 15 | 15 | 0 | 0 | 10 | - |
+| evidence/slt_lang_createview.test | 15 | 10 | 0 | 5 | 10 | - |
 | evidence/slt_lang_dropindex.test | 8 | 8 | 0 | 0 | 0 | - |
 | evidence/slt_lang_droptable.test | 12 | 12 | 0 | 0 | 0 | - |
 | evidence/slt_lang_droptrigger.test | 12 | 9 | 3 | 0 | 0 | 24 |
@@ -28,9 +28,11 @@ table that an earlier refusal left uncreated.
 | select3.test | 3351 | 3351 | 0 | 0 | 0 | - |
 | select4.test | 3857 | 3857 | 0 | 0 | 0 | - |
 | select5.test | 1436 | 1436 | 0 | 0 | 0 | - |
-| **Total** | 21052 | 21005 | 47 | 0 | 95 |  |
+| **Total** | 21052 | 21000 | 47 | 5 | 95 |  |
 
-Passed 21005 of 21052 records run (99.7%), refused 0 (0.0%).
+Passed 21000 of 21052 records run (99.7%), refused 5 (0.0%).
 
 | Refusal | Records |
 |---|--:|
+| BasisDB does not support writes through view "view1". | 3 |
+| Its table was not created, because an earlier statement was refused. | 2 |

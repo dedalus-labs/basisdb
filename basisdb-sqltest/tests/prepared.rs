@@ -398,3 +398,49 @@ async fn invariant_prepared_patterns_preserve_text_and_nulls() -> TestResult<()>
     assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION));
     Ok(())
 }
+
+/// A failed statement must identify the missing capability on either
+/// protocol. In particular, refusing DDL must not leave a partial schema.
+#[tokio::test]
+async fn invariant_unsupported_features_are_named_and_have_no_effect() -> TestResult<()> {
+    let db = connect().await?;
+    db.batch_execute(
+        "CREATE TABLE items (id integer PRIMARY KEY, n integer);
+         INSERT INTO items VALUES (1, 10);
+         CREATE VIEW visible AS SELECT id,n FROM items",
+    )
+    .await?;
+    for (sql, feature) in [
+        (
+            "CREATE TRIGGER touch BEFORE UPDATE ON items FOR EACH ROW
+             EXECUTE FUNCTION pg_catalog.suppress_redundant_updates_trigger()",
+            "CREATE TRIGGER",
+        ),
+        ("DROP TRIGGER touch ON items", "DROP TRIGGER"),
+        ("CREATE TABLE child (id integer REFERENCES items(id))", "foreign key"),
+        ("CREATE TABLE child (id integer, FOREIGN KEY (id) REFERENCES items(id))", "foreign key"),
+        ("UPDATE visible SET n = 11 WHERE id = 1 RETURNING n", "view"),
+        ("INSERT INTO visible VALUES (2, 20)", "view"),
+        ("DELETE FROM visible", "view"),
+        ("SELECT pg_try_advisory_xact_lock(7)", "pg_try_advisory_xact_lock"),
+        ("SELECT id FROM items ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "SKIP LOCKED"),
+        ("SELECT id FROM items FOR UPDATE NOWAIT", "NOWAIT"),
+    ] {
+        for result in [db.batch_execute(sql).await.err(), db.execute(sql, &[]).await.err()] {
+            let error = result
+                .as_ref()
+                .and_then(tokio_postgres::Error::as_db_error)
+                .ok_or_else(|| format!("expected a database error for {sql}"))?;
+            assert_eq!(
+                error.code(),
+                &tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED,
+                "{sql}: {error}"
+            );
+            assert!(error.message().contains(feature), "{sql}: {error}");
+        }
+    }
+    db.batch_execute("CREATE TABLE child (id integer)").await?;
+    let item = db.query_one("SELECT n FROM items", &[]).await?;
+    assert_eq!(item.try_get::<_, i32>(0)?, 10);
+    Ok(())
+}

@@ -58,7 +58,7 @@ async fn a_view_freezes_the_projection_and_tracks_new_rows() {
     run(&db, "ALTER TABLE samples ADD COLUMN revision INTEGER").await.expect("alter");
     run(&db, "INSERT INTO samples VALUES (2, 'two', 10)").await.expect("write");
     assert_eq!(rows(&db, "SELECT * FROM labels").await, vec![vec![Int(2), Str("two".into())]]);
-    rejected(&db, "INSERT INTO labels VALUES (1, 'one')", "55000").await;
+    rejected(&db, "INSERT INTO labels VALUES (1, 'one')", "0A000").await;
     rejected(&db, "DROP TABLE samples", "2BP01").await;
     rejected(&db, "CREATE TABLE labels(n INTEGER)", "42P07").await;
     run(&db, "DROP VIEW labels").await.expect("drop view");
@@ -146,7 +146,7 @@ async fn view_predicates_retain_three_valued_logic_and_remain_read_only() {
         vec![vec![Int(1)], vec![Int(3)]]
     );
     for sql in ["INSERT INTO active VALUES (5)", "DELETE FROM active", "UPDATE active SET id=8"] {
-        rejected(&db, sql, "55000").await;
+        rejected(&db, sql, "0A000").await;
     }
     run(&db, "DROP VIEW active").await.expect("drop");
     rejected(&db, "DROP VIEW active", "42P01").await;

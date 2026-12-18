@@ -71,7 +71,7 @@ pub enum SqlError {
     /// Valid SQL that BasisDB refuses rather than approximates.
     #[error("BasisDB does not support {construct}.")]
     Unsupported { construct: String },
-    #[error(r#"cannot modify read-only view "{0}""#)]
+    #[error(r#"BasisDB does not support writes through view "{0}"."#)]
     ReadOnlyView(String),
     #[error("Relation {0} does not exist.")]
     UnknownTable(String),
@@ -133,8 +133,7 @@ impl SqlError {
             | Self::IntegerRange(_)
             | Self::FloatInput { .. }
             | Self::FloatRange(_) => "22003",
-            Self::Unsupported { .. } => "0A000",
-            Self::ReadOnlyView(_) => "55000",
+            Self::Unsupported { .. } | Self::ReadOnlyView(_) => "0A000",
             Self::MissingSchema => "3F000",
             Self::UnknownTable(_) => "42P01",
             Self::Ambiguous(_) => "42702",
