@@ -177,6 +177,18 @@ impl<'a> Plan<'a> {
         self.batch.changes.insert(key, Some(value));
     }
 
+    /// Stage `key` inside a range this transaction already scanned, so that
+    /// scan's compare covers it. Returns false, writing nothing, when this
+    /// transaction already holds a live value for the key.
+    pub(crate) fn put_scanned(&mut self, key: Vec<u8>, value: Value) -> bool {
+        let slot = self.batch.changes.entry(key).or_default();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(value);
+        true
+    }
+
     pub(crate) fn delete(&mut self, seen: &KeyValue) {
         self.batch.compare(seen.key.clone(), Some(seen));
         self.batch.changes.insert(seen.key.clone(), None);

@@ -16,6 +16,7 @@ pub(crate) use access::candidates;
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included};
 
+use basisdb_mvcc::txn::prefix_range;
 use basisdb_mvcc::{KeyValue, Value};
 use sqlparser::ast::{
     BinaryOperator, CreateIndex, Expr, ObjectName, ObjectType, OrderBySort, Statement,
@@ -229,10 +230,19 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
         ("filter".into(), filter),
     ]));
     let index = Index::bind(&name, &table, &metadata)?;
+    // A free name owns no entries. This scan's range compare also covers
+    // every entry the build writes, so the build pays one compare per row.
+    if !plan.scan(prefix_range(index.prefix())).is_empty() {
+        return Err(RowError::Corrupt(format!("entries without an index {name}")));
+    }
     for (kv, row) in plan.read(&table, None)? {
         // Deletions are invisible to the range's "nothing newer" check.
         plan.get(kv.key.clone());
-        index.replace(plan, &kv.key, None, Some(&row))?;
+        if let Some((entry, value)) = index.entry(&kv.key, Some(&row))?
+            && !plan.put_scanned(entry, value)
+        {
+            return Err(RowError::UniqueIndex(name));
+        }
     }
     plan.put(metadata_key(&name), metadata, None);
     Ok(())

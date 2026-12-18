@@ -171,3 +171,68 @@ async fn recheck_unique_keys_on_predicate_change() {
     run(&db, reactivate).await.expect("reuse key");
     assert_eq!(entries(&db, "live").await, 1);
 }
+
+/// Records the size of each commit it forwards.
+struct Counting {
+    db: Memory,
+    last: std::sync::Mutex<(usize, usize)>,
+}
+
+impl Kv for Counting {
+    async fn snapshot(&self) -> Result<basisdb_mvcc::SharedPin, basisdb_sql::kv::KvError> {
+        self.db.snapshot().await
+    }
+
+    async fn commit(&self, txn: basisdb_mvcc::Txn) -> Result<bool, basisdb_sql::kv::KvError> {
+        *self.last.lock().expect("unpoisoned") = (txn.compares.len(), txn.success.len());
+        self.db.commit(txn).await
+    }
+}
+
+impl basisdb_sql::serve::Catalog for Counting {
+    async fn tables(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, basisdb_sql::serve::CatalogError> {
+        self.db.tables().await
+    }
+
+    async fn scan(
+        &self,
+        table: &str,
+    ) -> Result<Vec<basisdb_columnar::segment::Segment>, basisdb_sql::serve::CatalogError> {
+        self.db.scan(table).await
+    }
+}
+
+/// Invariant: a build pays one compare per existing row, plus a constant.
+/// Witness: builds over 1,000 rows stay inside a node's 1,024-compare
+/// transaction, and a duplicate within the build is still refused.
+#[tokio::test]
+async fn build_with_one_compare_per_row() {
+    let db = Counting { db: Memory::new(), last: std::sync::Mutex::new((0, 0)) };
+    let mut statements = vec!["CREATE TABLE wide (id INT PRIMARY KEY, k INT, u INT)".to_owned()];
+    for chunk in 0..10 {
+        let values: Vec<_> =
+            (0..100).map(|i| chunk * 100 + i).map(|n| format!("({n},{},{n})", n % 7)).collect();
+        statements.push(format!("INSERT INTO wide VALUES {}", values.join(",")));
+    }
+    for sql in statements {
+        for statement in basisdb_sql::parse(&sql).expect("parses SQL") {
+            execute(&db, &statement).await.expect("seed");
+        }
+    }
+    for (sql, entries) in [
+        ("CREATE INDEX wide_k ON wide (k)", 1000),
+        ("CREATE UNIQUE INDEX wide_u ON wide (u DESC)", 1000),
+    ] {
+        let statement = basisdb_sql::parse(sql).expect("parses SQL").remove(0);
+        execute(&db, &statement).await.expect(sql);
+        let (compares, ops) = *db.last.lock().expect("unpoisoned");
+        assert!(compares <= 1000 + 8, "{sql}: {compares} compares");
+        assert_eq!(ops, entries + 1, "{sql}");
+    }
+    let duplicate = basisdb_sql::parse("CREATE UNIQUE INDEX wide_dup ON wide (k)")
+        .expect("parses SQL")
+        .remove(0);
+    assert_eq!(execute(&db, &duplicate).await.expect_err("duplicate").sqlstate(), "23505");
+}
