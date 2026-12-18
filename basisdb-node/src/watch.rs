@@ -204,7 +204,7 @@ impl TimestampWatch {
                 let keys = fragment_keys(span);
                 range.runtime.wait_resolved(through, std::slice::from_ref(&keys)).await?;
                 let state = range.state.read().await;
-                if state.topology.blocks_changes()
+                if state.topology.retired.is_some()
                     || state.topology.owner.as_ref().is_some_and(|current| current != &owner)
                 {
                     return Err(ConnectError::unavailable(

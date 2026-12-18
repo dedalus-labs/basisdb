@@ -358,11 +358,8 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         join: config.cluster.join,
         split_keys: config.cluster.split_keys.into_iter().map(String::into_bytes).collect(),
         time: config.time,
-        merge_split_bytes: config
-            .ranges
-            .as_ref()
-            .filter(|ranges| ranges.online_merges)
-            .map(|ranges| ranges.split_bytes),
+        online_merges: config.ranges.as_ref().is_some_and(|ranges| ranges.online_merges),
+        merge_split_bytes: config.ranges.map(|ranges| ranges.split_bytes),
         snapshot_entries: config.storage.snapshot_entries,
         snapshot_catch_up_entries: config.storage.snapshot_catch_up_entries,
         auth,

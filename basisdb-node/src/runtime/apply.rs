@@ -140,14 +140,16 @@ impl Applier {
                 }
                 if let Some(revision) = stamp {
                     let mut state = self.state.blocking_write();
-                    let previous = state.closed;
-                    state
-                        .cross
-                        .admitted
-                        .close(revision)
-                        .map_err(|_| RuntimeError::TimestampOrder { revision, previous })?;
-                    state.closed = revision;
-                    self.shared.closed.store(revision, Ordering::Release);
+                    if !state.topology.blocks_changes() {
+                        let previous = state.closed;
+                        state
+                            .cross
+                            .admitted
+                            .close(revision)
+                            .map_err(|_| RuntimeError::TimestampOrder { revision, previous })?;
+                        state.closed = revision;
+                        self.shared.closed.store(revision, Ordering::Release);
+                    }
                 }
                 Some(match entry.command {
                     KvCommand::InstallMerge(merge) => self.install_merge(&at, &merge)?,
@@ -420,6 +422,21 @@ async fn apply_entry(
     let before = state.read_store().applied();
     let (stamp, bytes) = split_command(&command.0).map_err(RuntimeError::CommandCodec)?;
     let mut entry = postcard::from_bytes::<KvEntry>(bytes).map_err(RuntimeError::CommandCodec)?;
+    // A fenced replica still consumes log positions, but its snapshot and
+    // admission frontier stay at the fence until the matching release.
+    let releasing = matches!(&entry.command, KvCommand::ReleaseMerge { id }
+        if state.topology.retired.is_none()
+            && state.topology.fence.as_ref().is_some_and(|fence| fence.id == *id));
+    if state.topology.blocks_changes() && !releasing {
+        let result = state.apply_at(index, state.closed, entry, engine).await;
+        return Ok(Applied {
+            before,
+            after: before,
+            route: None,
+            result: Some(result),
+            released: Vec::new(),
+        });
+    }
     let revision = if let Some(revision) = stamp {
         let previous = state.closed.max(before);
         if revision <= previous {

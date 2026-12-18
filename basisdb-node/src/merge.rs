@@ -51,7 +51,9 @@ pub(crate) async fn run(ranges: &Ranges, split_bytes: u64) {
                 tracing::debug!(%error, range = %right.id, "merge resolution will retry");
             }
         }
-        if let Err(error) = choose(ranges, split_bytes).await {
+        if ranges.first().runtime.config().online_merges
+            && let Err(error) = choose(ranges, split_bytes).await
+        {
             tracing::debug!(%error, "merge candidate will retry");
         }
     }
@@ -98,7 +100,7 @@ async fn drive_splits(ranges: &Ranges, split_bytes: u64) -> Result<(), ConnectEr
             continue;
         }
         if metadata_leader && store.bytes() > split_bytes {
-            let (bytes, middle) = measure(&store, &descriptor, split_bytes).await?;
+            let (bytes, middle) = measure_for_split(&store, &descriptor, split_bytes).await?;
             if bytes > split_bytes
                 && let Some(middle) = middle
             {
@@ -135,7 +137,9 @@ async fn choose(ranges: &Ranges, split_bytes: u64) -> Result<(), ConnectError> {
         let b = r.state.read().await;
         let reads_left = a.read_store();
         let reads_right = b.read_store();
-        let eligible = !a.topology.blocks_changes()
+        let eligible = a.drained()
+            && b.drained()
+            && !a.topology.blocks_changes()
             && !b.topology.blocks_changes()
             && a.topology.preparing.is_none()
             && b.topology.preparing.is_none()
@@ -154,8 +158,8 @@ async fn choose(ranges: &Ranges, split_bytes: u64) -> Result<(), ConnectError> {
         drop(a);
         if eligible {
             let limit = split_bytes / 2;
-            let (left_bytes, _) = measure(&reads_left, left, limit).await?;
-            let (right_bytes, _) = measure(&reads_right, right, limit).await?;
+            let left_bytes = measure(&reads_left, left, limit).await?;
+            let right_bytes = measure(&reads_right, right, limit).await?;
             if (u128::from(left_bytes) + u128::from(right_bytes)) * 2 >= u128::from(split_bytes) {
                 continue;
             }
@@ -192,6 +196,23 @@ pub(crate) async fn measure(
     store: &ReadStore,
     descriptor: &Descriptor,
     limit: u64,
+) -> Result<u64, ConnectError> {
+    Ok(scan_live(store, descriptor, limit, false).await?.0)
+}
+
+pub(crate) async fn measure_for_split(
+    store: &ReadStore,
+    descriptor: &Descriptor,
+    limit: u64,
+) -> Result<(u64, Option<Vec<u8>>), ConnectError> {
+    scan_live(store, descriptor, limit, true).await
+}
+
+async fn scan_live(
+    store: &ReadStore,
+    descriptor: &Descriptor,
+    limit: u64,
+    find_median: bool,
 ) -> Result<(u64, Option<Vec<u8>>), ConnectError> {
     let pin = store.pin(store.applied()).map_err(crate::command::storage_error)?;
     let mut bounds = (
@@ -199,36 +220,57 @@ pub(crate) async fn measure(
         descriptor.span.end.clone().map_or(Unbounded, Excluded),
     );
     let mut bytes = 0_u64;
-    let mut sample = Vec::new();
+    let mut count = 0_usize;
+    let start = bounds.0.clone();
     loop {
         let page = pin.scan(&bounds, 128).await.map_err(crate::command::storage_error)?;
         for entry in page.kvs {
             let size = entry.key.len().saturating_add(entry.record.value.payload_bytes());
             bytes = bytes.saturating_add(size as u64);
-            if sample.len() < 1024 {
-                sample.push(entry.key.clone());
-            }
+            count += 1;
             bounds.0 = Excluded(entry.key);
         }
-        if !page.more || (bytes > limit && sample.len() >= 2) {
+        if !page.more || (!find_median && bytes > limit) {
             break;
         }
     }
-    let middle = (sample.len() >= 2).then(|| sample.swap_remove(sample.len() / 2));
-    Ok((bytes, middle))
+    if !find_median || count < 2 || bytes <= limit {
+        return Ok((bytes, None));
+    }
+    // Reuse the same snapshot so concurrent writes cannot shift the median.
+    // Only one page of keys and values needs to be resident at a time.
+    bounds.0 = start;
+    let mut offset = count / 2;
+    loop {
+        let mut page = pin.scan(&bounds, 128).await.map_err(crate::command::storage_error)?;
+        if offset < page.kvs.len() {
+            return Ok((bytes, Some(page.kvs.swap_remove(offset).key)));
+        }
+        offset -= page.kvs.len();
+        let last = page.kvs.pop().ok_or_else(|| ConnectError::internal("missing split median"))?;
+        bounds.0 = Excluded(last.key);
+    }
 }
 
-async fn resolve(ranges: &Ranges, right: &Range, fence: &MergeFence) -> Result<(), ConnectError> {
+pub(crate) async fn resolve(
+    ranges: &Ranges,
+    right: &Range,
+    fence: &MergeFence,
+) -> Result<(), ConnectError> {
     let original = ranges.get(fence.pair.left.id);
     let successor = ranges.for_key(&fence.pair.left.span.start).ok();
     let Some(left) = successor.or(original) else { return Ok(()) };
     let state = left.state.read().await;
     let decision = state.topology.decisions.get(&fence.id).cloned();
     let preparing = state.topology.preparing;
+    let drained = state.drained();
     drop(state);
     match decision {
         None if left.runtime.progress().is_leader => {
-            if left.id != fence.pair.left.id {
+            // A vote can land on the left between selection and the right
+            // fence. Recovery may need to close a timestamp past that fence.
+            // Release via the durable abort decision instead of waiting on it.
+            if left.id != fence.pair.left.id || !drained {
                 left.runtime.propose(KvCommand::AbortMerge { id: fence.id }).await?;
                 return Ok(());
             }

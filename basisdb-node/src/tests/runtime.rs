@@ -298,6 +298,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         join: false,
         split_keys: Vec::new(),
         time: crate::TimeConfig::LogIndex,
+        online_merges: false,
         merge_split_bytes: None,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
