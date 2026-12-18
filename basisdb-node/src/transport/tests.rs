@@ -207,12 +207,12 @@ impl RaftService for Recorder {
         std::future::ready(Err(ConnectError::unimplemented("the recorder takes no snapshots")))
     }
 
-    async fn range_call(
+    fn range_call(
         &self,
         _ctx: RequestContext,
         _request: ServiceRequest<'_, RangeCallRequest>,
-    ) -> ServiceResult<RangeCallResponse> {
-        Err(ConnectError::unimplemented("the recorder takes no range calls"))
+    ) -> impl std::future::Future<Output = ServiceResult<RangeCallResponse>> + Send {
+        std::future::ready(Err(ConnectError::unimplemented("the recorder takes no range calls")))
     }
 }
 

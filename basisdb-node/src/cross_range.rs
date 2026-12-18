@@ -54,7 +54,7 @@ pub(crate) enum Decision {
 pub(crate) struct Decided {
     pub(crate) attempt: Attempt,
     pub(crate) decision: Decision,
-    /// Encoded local TxnResponse for a committed branch.
+    /// Encoded local `TxnResponse` for a committed branch.
     pub(crate) response: Vec<u8>,
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn before(revision: Version, materialized: Version) -> Version {
     revision.saturating_sub(1).min(materialized)
 }
 
-pub(crate) fn admission_error(error: AdmissionError) -> ConnectError {
+pub(crate) fn admission_error(error: &AdmissionError) -> ConnectError {
     ConnectError::invalid_argument(error.to_string())
 }
 
@@ -171,11 +171,11 @@ impl Part {
     fn branch(&self, succeeded: bool) -> TxnCommand {
         let mut command = TxnCommand::default();
         if succeeded {
-            command.txn.success = self.command.txn.success.clone();
-            command.success = self.command.success.clone();
+            command.txn.success.clone_from(&self.command.txn.success);
+            command.success.clone_from(&self.command.success);
         } else {
-            command.txn.success = self.command.txn.failure.clone();
-            command.success = self.command.failure.clone();
+            command.txn.success.clone_from(&self.command.txn.failure);
+            command.success.clone_from(&self.command.failure);
         }
         command
     }
@@ -189,7 +189,7 @@ impl KvState {
             record.attempt.revision < watermark && certified.remove(id)
         }) {
             debug_assert_eq!(id, record.attempt.id);
-            admitted.forget(&record.attempt).map_err(admission_error)?;
+            admitted.forget(&record.attempt).map_err(|error| admission_error(&error))?;
         }
         Ok(())
     }
@@ -306,7 +306,7 @@ impl KvState {
             .cross
             .admitted
             .pending(attempt)
-            .map_err(admission_error)?
+            .map_err(|error| admission_error(&error))?
             .ok_or_else(|| {
                 ConnectError::failed_precondition("the range did not admit the attempt")
             })?
@@ -420,7 +420,7 @@ impl KvState {
         } else {
             Vec::new()
         };
-        self.cross.admitted.release(&attempt).map_err(admission_error)?;
+        self.cross.admitted.release(&attempt).map_err(|error| admission_error(&error))?;
         let decided = Decided { attempt, decision, response };
         self.cross.decided.insert(decided.attempt.id, decided.clone());
         Ok(KvApplyResult::Decided(decided))

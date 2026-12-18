@@ -63,7 +63,7 @@ async fn transaction_range_and_watch_share_one_revision() -> Result<()> {
     assert_eq!((200, body), post_json(addr, "Txn", &request)?);
 
     let earlier = api.range_at(range(b"a", b"\0", write.revision - 1)).await?;
-    assert!(earlier.kvs.is_empty());
+    assert_eq!(earlier.kvs.len(), 0);
     let now = api.range_at(range(b"a", b"\0", 0)).await?;
     assert_eq!(2, now.kvs.len());
     assert!(now.kvs.iter().all(|key| key.mod_revision == write.revision));
@@ -213,7 +213,7 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
                 home,
                 RangeCall::Claim {
                     client: session.client_id,
-                    sequence: id as u64,
+                    sequence: u64::try_from(id)?,
                     attempt: attempt.clone(),
                     replace: None,
                 },
@@ -250,7 +250,7 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
         assert_eq!(status.state.as_known(), Some(expected));
         let late = ranges.get(RangeId(2)).unwrap();
         if delivered < 2 {
-            let part = parts.get(&participant(late.id)).unwrap().clone();
+            let part = parts[&participant(late.id)].clone();
             let answer = late
                 .runtime
                 .propose_at(

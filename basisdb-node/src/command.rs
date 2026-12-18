@@ -340,8 +340,8 @@ impl KvState {
                         self.cross
                             .admitted
                             .close(revision)
-                            .map_err(crate::cross_range::admission_error)?;
-                        Err(crate::cross_range::admission_error(error))
+                            .map_err(|error| crate::cross_range::admission_error(&error))?;
+                        Err(crate::cross_range::admission_error(&error))
                     }
                 }
             }

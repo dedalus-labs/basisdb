@@ -142,7 +142,7 @@ impl Range {
                     .cross
                     .admitted
                     .status(&attempt)
-                    .map_err(crate::cross_range::admission_error)?;
+                    .map_err(|error| crate::cross_range::admission_error(&error))?;
                 Ok(RangeAnswer::Status(status))
             }
             RangeCall::Compare(attempt) => {
