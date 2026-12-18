@@ -81,10 +81,9 @@ fn revision_predicates_count_toward_the_encoded_limit() {
     assert!(matches!(WriteBatch::try_from(txn), Err(KvError::Limit(_))));
 }
 
-/// A guarded change names one distinct key. Long keys must not consume
-/// three copies of that key in the replicated representation.
+/// A compact entry could fit even when the proposed Txn exceeds the limit.
 #[test]
-fn guarded_edits_share_each_key_with_its_revision_check() -> Result<(), KvError> {
+fn guarded_edits_are_charged_for_the_replicated_transaction() -> Result<(), KvError> {
     let mut txn = Txn::default();
     for n in 0..4096usize {
         let mut key = [keys::PREFIX, &n.to_be_bytes()].concat();
@@ -104,11 +103,6 @@ fn guarded_edits_share_each_key_with_its_revision_check() -> Result<(), KvError>
     let size = postcard::experimental::serialized_size(&txn)
         .map_err(|e| KvError::Internal(e.to_string()))?;
     assert!(size > MAX_BATCH_BYTES);
-    let writes = WriteBatch::try_from(txn.clone())?.into_writes();
-    let bytes = postcard::to_stdvec(&writes).map_err(|e| KvError::Internal(e.to_string()))?;
-    assert!(bytes.len() <= MAX_BATCH_BYTES);
-    let decoded: basisdb_mvcc::txn::WriteSet =
-        postcard::from_bytes(&bytes).map_err(|e| KvError::Internal(e.to_string()))?;
-    assert_eq!(decoded.into_txn(), txn);
+    assert!(matches!(WriteBatch::try_from(txn), Err(KvError::Limit(_))));
     Ok(())
 }

@@ -9,7 +9,6 @@
 
 use std::ops::Bound::{Excluded, Included};
 
-use basisdb_mvcc::txn::WriteSet;
 use basisdb_mvcc::value::ValueBudget;
 use basisdb_mvcc::{KeyRange, Op, Target, Txn};
 
@@ -25,7 +24,7 @@ const MAX_ITEMS: usize = 65_536;
 /// SQL reports rows at execution time. Only the commit decision is needed.
 #[derive(Debug)]
 pub struct WriteBatch {
-    writes: WriteSet,
+    txn: Txn,
     put_bytes: usize,
 }
 
@@ -34,15 +33,9 @@ impl WriteBatch {
     pub fn put_bytes(&self) -> usize {
         self.put_bytes
     }
-
-    /// The exact representation sized during admission.
-    pub fn into_writes(self) -> WriteSet {
-        self.writes
-    }
-
-    /// The transaction evaluated by an in-process store.
+    /// Consume the batch without rebuilding operations from a wire request.
     pub fn into_txn(self) -> Txn {
-        self.writes.into_txn()
+        self.txn
     }
 }
 
@@ -78,17 +71,16 @@ impl TryFrom<Txn> for WriteBatch {
                 _ => return Err(KvError::Internal("SQL writes only puts and deletes".into())),
             }
         }
-        basisdb_mvcc::txn::check_writes(&txn.success)
-            .map_err(|e| KvError::Internal(e.to_string()))?;
-        let writes = WriteSet::new(txn.compares, txn.success);
-        let bytes = postcard::experimental::serialized_size(&writes)
+        let bytes = postcard::experimental::serialized_size(&txn)
             .map_err(|e| KvError::Internal(format!("cannot size SQL transaction: {e}")))?;
         if bytes > MAX_BATCH_BYTES {
             return Err(KvError::Limit(format!(
                 "SQL transaction encodes to {bytes} bytes, above {MAX_BATCH_BYTES}"
             )));
         }
-        Ok(Self { writes, put_bytes })
+        basisdb_mvcc::txn::check_writes(&txn.success)
+            .map_err(|e| KvError::Internal(e.to_string()))?;
+        Ok(Self { txn, put_bytes })
     }
 }
 

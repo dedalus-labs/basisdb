@@ -22,8 +22,8 @@ use tokio::sync::{Barrier, Notify};
 use super::cluster::Cluster;
 use super::versioned::ALL;
 use super::{WAIT_LIMIT, until};
+use crate::command::{KvCommand, KvEntry};
 use crate::service::KvApi;
-use crate::txn::TxnCommand;
 use basisdb_sql::kv::WriteBatch;
 
 /// How often a statement follows leadership before the test gives up.
@@ -114,22 +114,19 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         ],
         failure: Vec::new(),
     };
-    let writes = WriteBatch::try_from(txn.clone())?.into_writes();
-    let size = postcard::experimental::serialized_size(&writes)?;
-    let entry = crate::command::KvEntry {
-        at_ms: u64::MAX,
-        command: crate::command::KvCommand::Write(writes),
+    let command = KvCommand::sql_write(WriteBatch::try_from(txn.clone())?);
+    // Pin the previous Postcard tag and the zero client and sequence fields.
+    let encoded = postcard::to_stdvec(&command)?;
+    assert_eq!(&encoded[..3], &[5, 0, 0]);
+    let KvCommand::Txn { txn: admitted, .. } = postcard::from_bytes(&encoded)? else {
+        bail!("SQL writes must use the existing transaction command");
     };
-    let encoded = postcard::to_stdvec(&entry)?;
-    let overhead = encoded.len() - size;
-    assert!(basisdb_sql::kv::MAX_BATCH_BYTES + overhead <= crate::transport::MAX_COMMAND_BYTES);
-    let decoded: crate::command::KvEntry = postcard::from_bytes(&encoded)?;
-    let crate::command::KvCommand::Write(writes) = decoded.command else {
-        bail!("lost write batch");
-    };
-    let admitted = TxnCommand::write(writes);
     assert!(admitted.success.is_empty() && admitted.failure.is_empty());
     assert_eq!(txn, admitted.txn);
+
+    let entry = KvEntry { at_ms: u64::MAX, command };
+    let overhead = postcard::to_stdvec(&entry)?.len() - postcard::to_stdvec(&txn)?.len();
+    assert!(basisdb_sql::kv::MAX_BATCH_BYTES + overhead <= crate::transport::MAX_COMMAND_BYTES);
     let unbounded = Txn {
         compares: vec![Compare {
             keys: (Bound::Included(b"sql/".to_vec()), Bound::Unbounded),
