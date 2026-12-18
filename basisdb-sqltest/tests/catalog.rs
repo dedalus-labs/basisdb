@@ -6,6 +6,9 @@
 //! Exercise virtual PostgreSQL relations over the same transactional view
 //! as user queries. Identifiers returned by `pg_class` must connect all views.
 
+#[path = "catalog/constraints.rs"]
+mod constraints;
+
 use basisdb_sql::kv::Memory;
 use basisdb_sql::serve::{Login, serve};
 use std::sync::Arc;

@@ -71,8 +71,7 @@ fn sql_error(error: SqlError) -> PgWireError {
 }
 
 fn failure(error: impl Into<ServeError>) -> PgWireError {
-    let error = error.into();
-    invalid(error.sqlstate(), &error.to_string())
+    PgWireError::UserError(Box::new(super::diagnostic::info(&error.into(), "")))
 }
 
 pub(super) async fn begin(

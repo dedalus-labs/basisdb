@@ -23,7 +23,7 @@ use crate::rows::RowError;
 use crate::session::{Output, Tag};
 use crate::write::Plan;
 use crate::{SqlError, bind};
-pub(crate) use format::{format, quote};
+pub(crate) use format::{format, quote, text};
 pub(crate) use program::Program;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

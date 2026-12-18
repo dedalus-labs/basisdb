@@ -170,7 +170,7 @@ impl Objects {
                     desc.primary_key.iter().map(|&i| (desc.columns[i].clone(), false)).collect();
                 indexes.push(Index {
                     table: desc.name.clone(),
-                    name: format!("{}_pkey", desc.name),
+                    name: desc.primary_index_name(),
                     kind: index::Kind::Primary,
                     hashed: false,
                     positions: positions(&desc.primary_key)?,

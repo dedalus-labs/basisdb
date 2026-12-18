@@ -79,6 +79,11 @@ async fn invariant_copy_is_atomic_and_obeys_rollback() -> Result<()> {
     ] {
         let error = import(&db, data).await.err().ok_or("invalid load succeeded")?;
         assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some(expected));
+        if expected == "23505" {
+            let violation = error.as_db_error().ok_or("expected a database error")?;
+            assert_eq!(violation.constraint(), Some("sample_pkey"));
+            assert_eq!(violation.detail(), Some("Key (id)=(1) already exists."));
+        }
         let count: i64 = db.query_one("SELECT count(*) FROM sample", &[]).await?.try_get(0)?;
         assert_eq!(count, 0);
     }

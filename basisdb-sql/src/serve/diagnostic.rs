@@ -14,7 +14,9 @@ use crate::SqlError;
 
 pub(super) fn info(error: &ServeError, query: &str) -> ErrorInfo {
     let mut info = ErrorInfo::new("ERROR".into(), error.sqlstate().into(), error.to_string());
-    if let ServeError::Rows(RowError::UniqueIndex { columns, values, .. }) = error {
+    if let ServeError::Rows(RowError::UniqueIndex { table, name, columns, values }) = error {
+        info.table = Some(table.clone());
+        info.constraint = Some(name.clone());
         info.detail = Some(format!("Key ({columns})=({values}) already exists."));
     }
     if matches!(

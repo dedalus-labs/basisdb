@@ -71,6 +71,7 @@ impl Index {
     pub(super) fn replace(
         &self,
         plan: &mut Plan<'_>,
+        table: &TableDesc,
         key: &[u8],
         old: Option<&[Value]>,
         new: Option<&[Value]>,
@@ -90,27 +91,11 @@ impl Index {
         if let Some((next, value)) = after {
             if plan.get(next.clone())?.is_some() {
                 let row = new.ok_or_else(|| RowError::Corrupt("missing index row".into()))?;
-                return Err(self.duplicate(row));
+                return Err(RowError::unique(table, self.name.clone(), &self.columns, row));
             }
             plan.put(next, value, None);
         }
         Ok(())
-    }
-
-    /// The error for a second row that would own `row`'s entry.
-    pub(super) fn duplicate(&self, row: &[Value]) -> RowError {
-        let values = self
-            .columns
-            .iter()
-            .map(|&i| match &row[i] {
-                Value::Str(s) => s.clone(),
-                Value::Int(n) => n.to_string(),
-                Value::Float(n) => n.get().to_string(),
-                v => format!("{v:?}"),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        RowError::UniqueIndex { name: self.name.clone(), columns: self.labels.join(", "), values }
     }
 }
 

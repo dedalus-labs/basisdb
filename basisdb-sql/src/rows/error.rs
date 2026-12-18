@@ -5,6 +5,9 @@
 
 //! Row errors preserve the originating SQLSTATE.
 
+use crate::catalog::{TableDesc, pg};
+use basisdb_mvcc::Value;
+
 /// A statement that fails while it reads or computes rows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RowError {
@@ -39,11 +42,9 @@ pub enum RowError {
     Input(#[from] crate::SqlError),
     #[error("Column {column} of table {table} cannot hold NULL.")]
     NotNull { table: String, column: String },
-    #[error("Table {table} already has a row with primary key {key}.")]
-    Unique { table: String, key: String },
-    /// A secondary index already owns the proposed key.
+    /// A primary or secondary unique index already owns the proposed key.
     #[error(r#"duplicate key value violates unique constraint "{name}""#)]
-    UniqueIndex { name: String, columns: String, values: String },
+    UniqueIndex { table: String, name: String, columns: String, values: String },
     #[error("Table {0} already exists.")]
     DuplicateTable(String),
     #[error(r#""{name}" is not a {kind}"#)]
@@ -65,6 +66,32 @@ pub enum RowError {
 }
 
 impl RowError {
+    /// Render the key in declared index order using the session's SQL type
+    /// formatting. Successful writes never need to allocate column labels.
+    pub(crate) fn unique(
+        table: &TableDesc,
+        name: String,
+        positions: &[usize],
+        row: &[Value],
+    ) -> Self {
+        let mut columns = Vec::with_capacity(positions.len());
+        let mut values = Vec::with_capacity(positions.len());
+        for &i in positions {
+            let column = &table.columns[i];
+            columns.push(pg::identifier(&column.name));
+            match crate::routine::text(&row[i], column.ty) {
+                Ok(value) => values.push(value),
+                Err(error) => return error,
+            }
+        }
+        Self::UniqueIndex {
+            table: table.name.clone(),
+            name,
+            columns: columns.join(", "),
+            values: values.join(", "),
+        }
+    }
+
     /// The Postgres error code a client sees.
     pub fn sqlstate(&self) -> &'static str {
         match self {
@@ -79,7 +106,7 @@ impl RowError {
             Self::DivisionByZero => "22012",
             Self::Input(error) => error.sqlstate(),
             Self::NotNull { .. } => "23502",
-            Self::Unique { .. } | Self::UniqueIndex { .. } => "23505",
+            Self::UniqueIndex { .. } => "23505",
             Self::DuplicateTable(_) => "42P07",
             Self::UndefinedTable(_) => "42P01",
             Self::WrongObject { .. } => "42809",
