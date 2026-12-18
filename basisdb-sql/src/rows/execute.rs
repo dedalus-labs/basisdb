@@ -14,6 +14,15 @@ pub(super) type Row = Vec<Value>;
 pub(super) type Rows = Vec<Row>;
 type Reader<'a> = dyn FnMut(&str, Option<&LExpr>) -> Result<Rows, RowError> + 'a;
 
+/// Runs `plan` over `rows`, the scanned table's rows in key order.
+pub fn run(plan: &Logical, rows: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>, RowError> {
+    let mut input = Some(rows);
+    Execution::new(&mut crate::Planner::new(0), &mut |_, _| {
+        input.take().ok_or_else(|| RowError::Unsupported("more than one preloaded scan".into()))
+    })
+    .run(plan)
+}
+
 pub(crate) struct Execution<'a> {
     pub(super) read: &'a mut Reader<'a>,
     pub(super) planner: &'a mut crate::Planner,

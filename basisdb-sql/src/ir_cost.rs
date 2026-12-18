@@ -67,7 +67,7 @@ async fn bound_index_candidates() {
 async fn compare(db: &Memory, sql: &str, max_candidates: usize, expected: usize) -> usize {
     let pin = db.snapshot().await.expect("snapshot");
     let mut batch = Batch::default();
-    let mut plan = Plan::new(&pin, &mut batch, false);
+    let mut plan = Plan::new(pin.as_ref(), &mut batch, false);
     let desc = plan.require_table("events").expect("events schema");
     let lookup = |key: &str| (key == "events").then(|| TableSchema::Rows(desc.clone()));
     let ast = crate::parse(sql).expect("parse");

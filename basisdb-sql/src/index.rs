@@ -19,7 +19,7 @@ use std::ops::Bound::{Excluded, Included};
 use basisdb_mvcc::txn::prefix_range;
 use basisdb_mvcc::{KeyValue, Value};
 use sqlparser::ast::{
-    BinaryOperator, CreateIndex, Expr, ObjectName, ObjectType, OrderBySort, Statement,
+    BinaryOperator, CreateIndex, Expr, IndexColumn, ObjectName, ObjectType, OrderBySort, Statement,
     Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -96,7 +96,7 @@ fn metadata_key(name: &str) -> Vec<u8> {
 }
 
 pub(crate) fn exists(plan: &mut Plan<'_>, name: &str) -> Result<bool, RowError> {
-    let Some(record) = plan.get(metadata_key(name)) else { return Ok(false) };
+    let Some(record) = plan.get(metadata_key(name))? else { return Ok(false) };
     owner(&record)?;
     Ok(true)
 }
@@ -126,7 +126,7 @@ pub(crate) fn ddl(plan: &mut Plan<'_>, statement: &Statement) -> Result<(), RowE
                 return Err(RowError::Unsupported("dropping multiple indexes".into()));
             };
             let name = identifier(name)?;
-            match plan.get(metadata_key(&name)) {
+            match plan.get(metadata_key(&name))? {
                 Some(record) => remove(plan, &record),
                 None if *if_exists => Ok(()),
                 None => Err(RowError::UndefinedTable(name)),
@@ -173,42 +173,7 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
         }
         return Err(RowError::DuplicateTable(name));
     }
-    let mut fields = Vec::with_capacity(columns.len());
-    for field in columns {
-        let col = &field.column;
-        let desc = match &col.options.sort {
-            None | Some(OrderBySort::Asc) => false,
-            Some(OrderBySort::Desc) => true,
-            Some(_) => return Err(RowError::Unsupported(field.to_string())),
-        };
-        if col.options.nulls_first.is_some_and(|first| first != desc)
-            || col.with_fill.is_some()
-            || field.operator_class.is_some()
-        {
-            return Err(RowError::Unsupported(field.to_string()));
-        }
-        let expr = match &col.expr {
-            Expr::Collate { expr, collation } if identifier(collation)? == "C" => expr.as_ref(),
-            expr => expr,
-        };
-        let Expr::Identifier(id) = expr else {
-            return Err(RowError::Unsupported(field.to_string()));
-        };
-        let field_name = ident_name(id);
-        if matches!(col.expr, Expr::Collate { .. })
-            && !table.columns.iter().any(|c| c.name == field_name && c.ty == LType::Text)
-        {
-            return Err(RowError::Unsupported(format!("collation on {field_name}")));
-        }
-        // A directional key must be unreadable to an older ascending-only decoder.
-        let column = Value::Str(field_name);
-        fields.push(if desc {
-            Value::List(vec![column, Value::Str("desc".into())])
-        } else {
-            column
-        });
-    }
-
+    let fields = columns.iter().map(|field| bind_key(field, &table)).collect::<Result<_, _>>()?;
     let filter = if let Some(expr) = predicate {
         let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = expr else {
             return Err(RowError::Unsupported(expr.to_string()));
@@ -232,12 +197,12 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
     let index = Index::bind(&name, &table, &metadata)?;
     // A free name owns no entries. This scan's range compare also covers
     // every entry the build writes, so the build pays one compare per row.
-    if !plan.scan(prefix_range(index.prefix())).is_empty() {
+    if !plan.scan(prefix_range(index.prefix()))?.is_empty() {
         return Err(RowError::Corrupt(format!("entries without an index {name}")));
     }
     for (kv, row) in plan.read(&table, None)? {
         // Deletions are invisible to the range's "nothing newer" check.
-        plan.get(kv.key.clone());
+        plan.observe(&kv);
         if let Some((entry, value)) = index.entry(&kv.key, Some(&row))?
             && !plan.put_scanned(entry, value)
         {
@@ -246,6 +211,37 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
     }
     plan.put(metadata_key(&name), metadata, None);
     Ok(())
+}
+
+fn bind_key(field: &IndexColumn, table: &TableDesc) -> Result<Value, RowError> {
+    let col = &field.column;
+    let desc = match &col.options.sort {
+        None | Some(OrderBySort::Asc) => false,
+        Some(OrderBySort::Desc) => true,
+        Some(_) => return Err(RowError::Unsupported(field.to_string())),
+    };
+    if col.options.nulls_first.is_some_and(|first| first != desc)
+        || col.with_fill.is_some()
+        || field.operator_class.is_some()
+    {
+        return Err(RowError::Unsupported(field.to_string()));
+    }
+    let expr = match &col.expr {
+        Expr::Collate { expr, collation } if identifier(collation)? == "C" => expr.as_ref(),
+        expr => expr,
+    };
+    let Expr::Identifier(id) = expr else {
+        return Err(RowError::Unsupported(field.to_string()));
+    };
+    let field_name = ident_name(id);
+    if matches!(col.expr, Expr::Collate { .. })
+        && !table.columns.iter().any(|c| c.name == field_name && c.ty == LType::Text)
+    {
+        return Err(RowError::Unsupported(format!("collation on {field_name}")));
+    }
+    // A directional key must be unreadable to an older ascending-only decoder.
+    let column = Value::Str(field_name);
+    Ok(if desc { Value::List(vec![column, Value::Str("desc".into())]) } else { column })
 }
 
 fn index_name(record: &KeyValue) -> Result<&str, RowError> {
@@ -257,7 +253,7 @@ fn remove(plan: &mut Plan<'_>, record: &KeyValue) -> Result<(), RowError> {
     let name = index_name(record)?;
     let start = [ENTRIES, name.as_bytes(), &[0]].concat();
     let end = [ENTRIES, name.as_bytes(), &[1]].concat();
-    plan.delete_range((Included(start), Excluded(end)));
+    plan.delete_range((Included(start), Excluded(end)))?;
     plan.delete(record);
     Ok(())
 }
@@ -283,9 +279,9 @@ fn owner(record: &KeyValue) -> Result<&str, RowError> {
 /// protect each descriptor from a concurrent DROP.
 fn catalog(plan: &mut Plan<'_>, table: &str) -> Result<Vec<KeyValue>, RowError> {
     let mut records = Vec::new();
-    for record in plan.scan((Included(CATALOG.to_vec()), Excluded(b"sql/i0".to_vec()))) {
+    for record in plan.scan((Included(CATALOG.to_vec()), Excluded(b"sql/i0".to_vec())))? {
         if owner(&record)? == table {
-            plan.get(record.key.clone());
+            plan.observe(&record);
             records.push(record);
         }
     }
@@ -445,13 +441,13 @@ impl Index {
         }
         if let Some((old, owner)) = before {
             let found =
-                plan.get(old).filter(|seen| seen.record.value == owner).ok_or_else(|| {
+                plan.get(old)?.filter(|seen| seen.record.value == owner).ok_or_else(|| {
                     RowError::Corrupt(format!("missing or misowned key in {}", self.name))
                 })?;
             plan.delete(&found);
         }
         if let Some((next, value)) = after {
-            if plan.get(next.clone()).is_some() {
+            if plan.get(next.clone())?.is_some() {
                 return Err(RowError::UniqueIndex(self.name.clone()));
             }
             plan.put(next, value, None);

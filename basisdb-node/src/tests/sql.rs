@@ -11,15 +11,15 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Compare, CompareResult, Op, SharedPin, Target, Txn, Value};
-use basisdb_sql::kv::{Kv, KvError, keys};
+use basisdb_mvcc::{Compare, CompareResult, Op, Target, Txn, Value};
+use basisdb_sql::kv::{Kv, KvError, Pinned, keys};
 use basisdb_sql::serve::{Catalog, CatalogError, ServeError};
 use basisdb_sql::session::{Output, execute};
 use tokio::sync::{Barrier, Notify};
 
-use super::WAIT_LIMIT;
 use super::cluster::Cluster;
 use super::versioned::ALL;
+use super::{WAIT_LIMIT, until};
 use crate::service::KvApi;
 use crate::sql::request_of;
 use crate::txn::admit;
@@ -146,7 +146,7 @@ impl Catalog for Racing {
 }
 
 impl Kv for Racing {
-    async fn snapshot(&self) -> Result<SharedPin, KvError> {
+    async fn snapshot(&self) -> Result<Pinned, KvError> {
         let pin = self.api.snapshot().await;
         self.snapshots.wait().await;
         pin
@@ -196,5 +196,39 @@ async fn invariant_full_table_update_conflicts_with_insert() -> Result<()> {
     let after = rows(run(&cluster, &ALL, "SELECT id, name FROM t ORDER BY id").await?)?;
     let names: Vec<Value> = after.into_iter().map(|row| row[1].clone()).collect();
     assert_eq!(vec![Value::Str("a".into()), Value::Str("b".into()), Value::Str("c".into())], names);
+    Ok(())
+}
+
+/// The same store must serve every catalog read, index probe and row scan.
+/// Kill the leader after a checkpoint and verify that the replacement sees
+/// the grant but cannot restore one that was revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preserve_sql_grants_on_sorted_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_runs(dir.path(), &[]).await?;
+    run(&cluster, &ALL, "CREATE TABLE grants (id BIGINT PRIMARY KEY, actor TEXT)").await?;
+    run(&cluster, &ALL, "CREATE UNIQUE INDEX actors ON grants (actor DESC)").await?;
+    for id in 1..=12 {
+        run(&cluster, &ALL, &format!("INSERT INTO grants VALUES ({id}, 'user{id}')")).await?;
+    }
+    let voters: Vec<_> = cluster.runtimes.iter().map(AsRef::as_ref).collect();
+    until(&voters, || async { Ok(voters.iter().all(|r| r.status().borrow().snapshot_index > 0)) })
+        .await?;
+    let leader = cluster.group(&ALL).leader().await?;
+    let snapshot = cluster.apis[leader].snapshot().await?;
+    run(&cluster, &ALL, "DELETE FROM grants WHERE actor='user2'").await?;
+    // The earlier pin still sees the row even after the live view drops it.
+    assert!(snapshot.get(&keys::row("grants", &Value::Int(2))?)?.is_some());
+    let check = "SELECT id FROM grants WHERE actor IN ('user1','user2','user12') ORDER BY id";
+    let expected = vec![vec![Value::Int(1)], vec![Value::Int(12)]];
+    assert_eq!(rows(run(&cluster, &ALL, check).await?)?, expected);
+    let leader = cluster.group(&ALL).leader().await?;
+    cluster.kill(leader);
+    let voters: Vec<_> = ALL.into_iter().filter(|i| *i != leader).collect();
+    assert_eq!(rows(run(&cluster, &voters, check).await?)?, expected);
+    assert_eq!(
+        rows(run(&cluster, &voters, "SELECT count(*) FROM grants").await?)?,
+        vec![vec![Value::Int(11)]]
+    );
     Ok(())
 }

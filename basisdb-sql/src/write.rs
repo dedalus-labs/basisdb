@@ -25,12 +25,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 
-use basisdb_mvcc::{
-    Compare, CompareResult, KeyRange, KeyValue, Op, Record, SharedPin, Target, Txn, Value,
-};
+use basisdb_mvcc::{Compare, CompareResult, KeyRange, KeyValue, Op, Record, Target, Txn, Value};
 
 use crate::catalog::{ColumnDefault, TableDesc};
-use crate::kv::keys;
+use crate::kv::{Snapshot, keys};
 use crate::logical::LExpr;
 use crate::rows::{RowError, eval, keeps};
 use crate::{
@@ -95,7 +93,7 @@ impl Batch {
 
 /// A statement reads the current snapshot overlaid with this connection's writes.
 pub(crate) struct Plan<'a> {
-    pin: &'a SharedPin,
+    pin: &'a dyn Snapshot,
     batch: &'a mut Batch,
     explicit: bool,
 }
@@ -107,7 +105,7 @@ fn staged(key: Vec<u8>, value: Value) -> KeyValue {
 }
 
 impl<'a> Plan<'a> {
-    pub(crate) fn new(pin: &'a SharedPin, batch: &'a mut Batch, explicit: bool) -> Self {
+    pub(crate) fn new(pin: &'a dyn Snapshot, batch: &'a mut Batch, explicit: bool) -> Self {
         Self { pin, batch, explicit }
     }
 
@@ -115,7 +113,7 @@ impl<'a> Plan<'a> {
         self.batch.timestamp
     }
 
-    pub(crate) fn snapshot(&self) -> &SharedPin {
+    pub(crate) fn snapshot(&self) -> &dyn Snapshot {
         self.pin
     }
 
@@ -124,20 +122,20 @@ impl<'a> Plan<'a> {
     }
 
     /// The key as this transaction sees it. The commit validates its first read.
-    pub(crate) fn get(&mut self, key: Vec<u8>) -> Option<KeyValue> {
+    pub(crate) fn get(&mut self, key: Vec<u8>) -> Result<Option<KeyValue>, RowError> {
         if let Some(value) = self.batch.changes.get(&key) {
-            return value.clone().map(|v| staged(key, v));
+            return Ok(value.clone().map(|v| staged(key, v)));
         }
         if self.batch.deletes.iter().any(|range| range.contains(&key)) {
-            return None;
+            return Ok(None);
         }
-        let found = self.pin.get(&key);
+        let found = self.pin.get(&key)?;
         self.batch.compare(key, found.as_ref());
-        found
+        Ok(found)
     }
 
     /// Every live key in range, including earlier writes in this transaction.
-    pub(crate) fn scan(&mut self, range: KeyRange) -> Vec<KeyValue> {
+    pub(crate) fn scan(&mut self, range: KeyRange) -> Result<Vec<KeyValue>, RowError> {
         self.batch.compares.push(Compare {
             keys: range.clone(),
             target: Target::Mod(self.pin.version() + 1),
@@ -146,7 +144,7 @@ impl<'a> Plan<'a> {
         let mut start = range.0.clone();
         let mut out = Vec::new();
         loop {
-            let page = self.pin.scan(&(start.clone(), range.1.clone()), ROW_PAGE);
+            let page = self.pin.scan(&(start.clone(), range.1.clone()), ROW_PAGE)?;
             if let Some(last) = page.kvs.last() {
                 start = Bound::Excluded(last.key.clone());
             }
@@ -157,7 +155,7 @@ impl<'a> Plan<'a> {
         }
         let changes = &self.batch.changes;
         if changes.is_empty() && self.batch.deletes.is_empty() {
-            return out;
+            return Ok(out);
         }
         out.retain(|kv| {
             !changes.contains_key(&kv.key)
@@ -169,7 +167,7 @@ impl<'a> Plan<'a> {
             }
         }
         out.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        out
+        Ok(out)
     }
 
     pub(crate) fn put(&mut self, key: Vec<u8>, value: Value, seen: Option<&KeyValue>) {
@@ -194,22 +192,23 @@ impl<'a> Plan<'a> {
         self.batch.changes.insert(seen.key.clone(), None);
     }
 
-    pub(crate) fn delete_range(&mut self, range: KeyRange) {
+    pub(crate) fn delete_range(&mut self, range: KeyRange) -> Result<(), RowError> {
         if self.explicit {
             // A later statement can recreate the relation and reuse the
             // same keys. Fold each deletion into the corresponding write
             // because a KV transaction must touch each key only once.
-            for entry in self.scan(range) {
+            for entry in self.scan(range)? {
                 self.delete(&entry);
             }
         } else {
             self.batch.deletes.push(range);
         }
+        Ok(())
     }
 
     /// The table `name`, or `None` when it does not exist.
     pub(crate) fn describe(&mut self, name: &str) -> Result<Option<TableDesc>, RowError> {
-        self.get(keys::descriptor(name))
+        self.get(keys::descriptor(name))?
             .map(|kv| keys::decode_descriptor(&kv.record.value))
             .transpose()
     }
@@ -288,7 +287,7 @@ pub(crate) fn create(
     for (index, column) in desc.columns.iter().enumerate() {
         if column.default == Some(ColumnDefault::Identity) {
             let key = schema::identity_key(&desc.name, index);
-            if plan.get(key.clone()).is_some() {
+            if plan.get(key.clone())?.is_some() {
                 return Err(RowError::Corrupt("orphan identity counter".into()));
             }
             plan.put(key, Value::Int(0), None);
@@ -299,18 +298,18 @@ pub(crate) fn create(
 
 pub(crate) fn drop(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
     let seen = plan
-        .get(keys::descriptor(name))
+        .get(keys::descriptor(name))?
         .ok_or_else(|| RowError::UndefinedTable(name.to_owned()))?;
     let desc = keys::decode_descriptor(&seen.record.value)?;
     for (idx, c) in desc.columns.iter().enumerate() {
         if c.default == Some(ColumnDefault::Identity)
-            && let Some(counter) = plan.get(schema::identity_key(name, idx))
+            && let Some(counter) = plan.get(schema::identity_key(name, idx))?
         {
             plan.delete(&counter);
         }
     }
     index::drop_table(plan, name)?;
-    plan.delete_range(keys::rows(name));
+    plan.delete_range(keys::rows(name))?;
     plan.delete(&seen);
     Ok(())
 }
@@ -343,7 +342,7 @@ pub(crate) fn insert(
         if desc.primary_key.is_empty() {
             key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
-        let seen = plan.get(key.clone());
+        let seen = plan.get(key.clone())?;
         let repeated = !inserted.insert(key.clone());
         if repeated || (seen.is_some() && conflict.is_none()) {
             let pk =
@@ -444,5 +443,42 @@ fn render(value: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Str(s) => format!("'{s}'"),
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::KvError;
+    use basisdb_mvcc::{Page, Version};
+
+    struct Interrupted;
+
+    impl Snapshot for Interrupted {
+        fn version(&self) -> Version {
+            7
+        }
+
+        fn get(&self, _: &[u8]) -> Result<Option<KeyValue>, KvError> {
+            Err(KvError::Unavailable("descriptor read".into()))
+        }
+
+        fn scan(&self, range: &KeyRange, _: usize) -> Result<Page, KvError> {
+            if matches!(range.0, Bound::Excluded(_)) {
+                return Err(KvError::Internal("second page".into()));
+            }
+            Ok(Page { kvs: vec![staged(b"k".to_vec(), Value::Int(1))], more: true })
+        }
+    }
+
+    /// A read failure must never authorize a create or expose a partial scan.
+    #[test]
+    fn distinguish_failed_reads_from_absence() {
+        let mut batch = Batch::default();
+        let mut plan = Plan::new(&Interrupted, &mut batch, true);
+        assert!(matches!(plan.describe("grants"),Err(e) if e.sqlstate()=="57P03"));
+        let page = plan.scan((Bound::Unbounded, Bound::Unbounded));
+        assert!(matches!(page, Err(e) if e.sqlstate()=="XX000"));
+        assert!(batch.into_txn().is_none());
     }
 }

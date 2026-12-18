@@ -42,7 +42,7 @@ pub(crate) fn ddl(
             let name = object_name(name).map_err(Error::from)?;
             let key = keys::descriptor(&name);
             let seen =
-                plan.get(key.clone()).ok_or_else(|| RowError::UndefinedTable(name.clone()))?;
+                plan.get(key.clone())?.ok_or_else(|| RowError::UndefinedTable(name.clone()))?;
             let mut desc = keys::decode_descriptor(&seen.record.value)?;
             let start = desc.columns.len();
             for op in operations {
@@ -69,7 +69,7 @@ pub(crate) fn ddl(
             // A missing map field already means NULL. Backfill non-null
             // defaults in the same commit so readers see one coherent schema.
             if desc.columns[start..].iter().any(|c| c.not_null || c.default.is_some()) {
-                for row in plan.scan(keys::rows(&name)) {
+                for row in plan.scan(keys::rows(&name))? {
                     let mut values = keys::decode_row(&desc, &row.record.value)?;
                     for (idx, slot) in values.iter_mut().enumerate().skip(start) {
                         *slot = default_value(&desc, idx, plan.timestamp())?;
@@ -116,7 +116,7 @@ pub(crate) async fn reserve(
         let key = identity_key(&desc.name, index);
         let count = i64::try_from(count).map_err(|_| RowError::Overflow(column.name.clone()))?;
         let advance = |reservation: &mut Plan<'_>| -> Result<i64, RowError> {
-            let seen = reservation.get(key.clone());
+            let seen = reservation.get(key.clone())?;
             let last = match seen.as_ref().map(|entry| &entry.record.value) {
                 None => 0, // Descriptors created before the first generated value.
                 Some(Value::Int(n)) => *n,
@@ -132,13 +132,13 @@ pub(crate) async fn reserve(
             advance(plan)?
         } else {
             let table = keys::descriptor(&desc.name);
-            let original = plan.snapshot().get(&table).ok_or(RowError::Conflict)?.mod_revision;
+            let original = plan.snapshot().get(&table)?.ok_or(RowError::Conflict)?.mod_revision;
             let mut attempts = 0;
             loop {
                 let pin = db.snapshot().await?;
                 let mut separate = Batch::default();
-                let mut allocation = Plan::new(&pin, &mut separate, false);
-                if allocation.get(table.clone()).is_none_or(|v| v.mod_revision != original) {
+                let mut allocation = Plan::new(pin.as_ref(), &mut separate, false);
+                if allocation.get(table.clone())?.is_none_or(|v| v.mod_revision != original) {
                     return Err(RowError::Conflict.into());
                 }
                 let prior = advance(&mut allocation)?;

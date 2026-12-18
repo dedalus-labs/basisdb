@@ -7,7 +7,6 @@
 //! optimistic validation for FOR UPDATE. A competing commit can proceed,
 //! but any write based on an invalidated read will fail with 40001.
 
-use basisdb_mvcc::SharedPin;
 use pgwire::api::results::{Response, Tag};
 use sqlparser::ast::{
     LockClause, LockType, Statement, TransactionAccessMode, TransactionIsolationLevel,
@@ -15,6 +14,7 @@ use sqlparser::ast::{
 };
 
 use super::{Catalog, Kv, ServeError, response};
+use crate::kv::Pinned;
 use crate::rows::RowError;
 use crate::session;
 use crate::write::Batch;
@@ -25,7 +25,7 @@ pub(super) enum Transaction {
     Idle,
     Open {
         batch: Batch,
-        snapshot: SharedPin,
+        snapshot: Pinned,
     },
     Aborted,
 }
@@ -42,15 +42,7 @@ impl Transaction {
                 return Ok(Response::TransactionEnd(Tag::new("ROLLBACK")));
             }
             Statement::Commit { chain: false, modifier: None, .. } => {
-                let tag = match std::mem::take(self) {
-                    Self::Aborted => "ROLLBACK",
-                    Self::Idle => "COMMIT",
-                    Self::Open { batch, snapshot: _snapshot } => {
-                        session::commit(db, batch).await?;
-                        "COMMIT"
-                    }
-                };
-                return Ok(Response::TransactionEnd(Tag::new(tag)));
+                return self.commit(db).await;
             }
             _ if matches!(self, Self::Aborted) => return Err(ServeError::Aborted),
             Statement::StartTransaction {
@@ -98,10 +90,22 @@ impl Transaction {
             query.locks.clear();
         }
         let batch = match self {
-            Self::Open { batch, snapshot } => Some((batch, &*snapshot)),
+            Self::Open { batch, snapshot } => Some((batch, &**snapshot)),
             Self::Idle => None,
             Self::Aborted => return Err(ServeError::Aborted),
         };
         response(session::execute_in(db, &statement, batch, &mut crate::Planner::default()).await?)
+    }
+
+    async fn commit(&mut self, db: &impl Kv) -> Result<Response, ServeError> {
+        let tag = match std::mem::take(self) {
+            Self::Aborted => "ROLLBACK",
+            Self::Idle => "COMMIT",
+            Self::Open { batch, snapshot: _snapshot } => {
+                session::commit(db, batch).await?;
+                "COMMIT"
+            }
+        };
+        Ok(Response::TransactionEnd(Tag::new(tag)))
     }
 }
