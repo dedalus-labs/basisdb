@@ -31,6 +31,10 @@ disk = "stable"
 # client_ca = "certs/client-ca.crt"
 
 [cluster]
+# Observe leader request and CPU load in /metrics.
+# observe_load = true
+# load_thresholds = { requests_per_second = 1000, cpu_seconds_per_second = 0.75 }
+# balance_leaders = true
 raft_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 peers = [
   { id = 0, host = "127.0.0.1", client_port = 19090, raft_port = 19091 },

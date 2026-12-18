@@ -206,6 +206,14 @@ impl RaftService for Recorder {
     ) -> impl Future<Output = ServiceResult<Ack>> + Send {
         std::future::ready(Err(ConnectError::unimplemented("the recorder takes no snapshots")))
     }
+
+    fn balance(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, SignedBalance>,
+    ) -> impl Future<Output = ServiceResult<SignedBalance>> + Send {
+        std::future::ready(Err(ConnectError::unimplemented("the recorder has no load data")))
+    }
 }
 
 fn heartbeat(to: NodeId, term: u64) -> Message {
@@ -244,6 +252,9 @@ fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<N
         durability: Durability::Stable,
         join: false,
         split_keys: Vec::new(),
+        observe_load: false,
+        balance_leaders: false,
+        load_thresholds: crate::LoadThresholds::default(),
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,

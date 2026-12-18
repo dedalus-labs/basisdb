@@ -21,14 +21,16 @@ mod snapshot;
 pub(crate) mod snapshot_gc;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use tokio::time::Instant;
 
-use dedalus_raft::LogIndex;
 use dedalus_raft::raft::Persistent;
+use dedalus_raft::{LogIndex, Term};
 use prometheus_client::metrics::histogram::Histogram;
 use thiserror::Error;
 use tokio::sync::{RwLock, watch};
@@ -36,8 +38,9 @@ use tokio::sync::{RwLock, watch};
 use crate::command::KvState;
 use crate::config::{ConfigError, NodeConfig};
 use crate::incarnation::{IncarnationError, MemberId, Slot};
+use crate::load::{self, Footprint, Load, LoadReport};
 use crate::metrics::Progress;
-use crate::range::RangeId;
+use crate::range::{RangeId, Span};
 use crate::snapshot::SnapshotError;
 use crate::store::StoreError;
 use crate::transport::PeerTransport;
@@ -96,6 +99,7 @@ pub(crate) struct Shared {
     clients: StdRwLock<BTreeMap<Slot, SocketAddr>>,
     failed: AtomicBool,
     status: watch::Sender<Status>,
+    load: Option<StdMutex<Load>>,
     /// Set once every runtime thread has ended, however it ended.
     ended: watch::Sender<bool>,
     /// The durable Raft state the Ready loop left when it stopped cleanly.
@@ -121,6 +125,31 @@ pub(crate) struct RaftRuntime {
 }
 
 impl RaftRuntime {
+    pub(crate) fn load_report(&self, span: &Span) -> Option<LoadReport> {
+        let load = lock_std(self.shared.load.as_ref()?);
+        Some(if let Some(term) = self.shared.load_term() {
+            load.report(term, Instant::now(), span)
+        } else {
+            LoadReport::default()
+        })
+    }
+
+    pub(crate) async fn observe_read<T, E>(
+        &self,
+        footprint: impl FnOnce() -> Footprint,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let term = self.shared.load_term();
+        let mut cpu = 0.0;
+        let result = load::measure(read, term.map(|_| &mut cpu)).await;
+        if let Some(term) = term
+            && result.is_ok()
+        {
+            self.shared.record_load(term, cpu, footprint());
+        }
+        result
+    }
+
     /// What the Ready loop published after its last turn.
     pub(crate) fn status(&self) -> watch::Receiver<Status> {
         self.shared.status.subscribe()
@@ -152,5 +181,22 @@ impl RaftRuntime {
 
     fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Acquire)
+    }
+}
+
+impl Shared {
+    fn load_term(&self) -> Option<Term> {
+        self.load.as_ref()?;
+        let status = self.status.borrow();
+        (status.role == "leader").then_some(status.term)
+    }
+
+    fn record_load(&self, term: Term, cpu: f64, footprint: Footprint) {
+        if let Some(load) = &self.load {
+            let mut load = lock_std(load);
+            if self.load_term() == Some(term) {
+                load.record(term, Instant::now(), cpu, footprint);
+            }
+        }
     }
 }

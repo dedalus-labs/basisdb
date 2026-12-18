@@ -8,7 +8,7 @@
 use dedalus_raft::raft::Message;
 use dedalus_raft::{
     Command, ConfigChange, ConfigChangeError, LogIndex, NodeId, ProposeError, SnapshotOutcome,
-    TransferError,
+    Term, TransferError,
 };
 use tokio::sync::oneshot;
 
@@ -27,7 +27,7 @@ pub(crate) enum Input {
     /// A membership change, answered once it commits.
     Configure(ConfigChange, Reply<LogIndex>),
     /// Hand leadership away, answered once this node steps down.
-    Transfer(NodeId, Reply<Option<NodeId>>),
+    Transfer(NodeId, Option<Term>, Reply<Option<NodeId>>),
     /// Answered once the learner holds everything committed when it was asked.
     CaughtUp(NodeId, Reply<()>),
     /// The applier has applied through this index. A level, so the highest seen wins.

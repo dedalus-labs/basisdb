@@ -31,6 +31,7 @@ use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{KvApplyResult, KvCommand, KvState, conflict_error, storage_error};
+use crate::load::Footprint;
 use crate::service::{KvApi, admit_puts};
 use crate::session::{MutationRequest, MutationResult};
 use crate::v1::{validate_mutation_request, validate_value};
@@ -54,6 +55,10 @@ pub(crate) struct TxnCommand {
 }
 
 impl TxnCommand {
+    pub(crate) fn load_footprint(&self) -> Footprint {
+        Footprint::covering(&self.key_ranges())
+    }
+
     /// Every key the transaction compares, reads or writes, as ranges.
     fn key_ranges(&self) -> Vec<KeyRange> {
         let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {

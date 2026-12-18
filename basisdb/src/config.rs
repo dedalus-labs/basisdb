@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use basisdb_core::{SharedString, fs};
 use basisdb_node::{
-    AdminToken, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey, RetentionPolicy,
-    Rollback, Slot, StoreConfig, TokenDigest, raft_config,
+    AdminToken, ClientAuth, Durability, IncarnationStore, LoadThresholds, NodeConfig, RaftKey,
+    RetentionPolicy, Rollback, Slot, StoreConfig, TokenDigest, raft_config,
 };
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ReadOnly;
@@ -241,6 +241,12 @@ struct ClusterSection {
     /// Keys where one range ends and the next begins, in increasing order.
     #[serde(default)]
     split_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_load: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    balance_leaders: bool,
+    #[serde(default, skip_serializing_if = "LoadThresholds::is_empty")]
+    load_thresholds: LoadThresholds,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -321,6 +327,16 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
     if !retention.is_empty() && config.storage.run_store_dir.is_none() {
         return Err(miette::miette!("prefix retention requires storage.run_store_dir"));
     }
+    if !config.cluster.load_thresholds.is_valid() {
+        return Err(miette::miette!("range load thresholds must be finite and positive"));
+    }
+    if config.cluster.balance_leaders
+        && (!config.cluster.observe_load || config.cluster.load_thresholds.is_empty())
+    {
+        return Err(miette::miette!(
+            "leader balancing requires load observation and at least one load threshold"
+        ));
+    }
     Ok(NodeConfig {
         tls,
         slot,
@@ -340,6 +356,9 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         durability,
         join: config.cluster.join,
         split_keys: config.cluster.split_keys.into_iter().map(String::into_bytes).collect(),
+        observe_load: config.cluster.observe_load,
+        balance_leaders: config.cluster.balance_leaders,
+        load_thresholds: config.cluster.load_thresholds,
         snapshot_entries: config.storage.snapshot_entries,
         snapshot_catch_up_entries: config.storage.snapshot_catch_up_entries,
         auth,
@@ -515,6 +534,23 @@ mod tests {
 
         assert_eq!(config.slot, Slot(0));
         assert_eq!(config.peers.len(), 1);
+        assert!(!config.observe_load);
+    }
+
+    #[test]
+    fn range_load_thresholds_must_be_finite_and_positive() {
+        let example = include_str!("../../basisdb.example.toml");
+        for limit in ["0", "-1", "inf", "nan"] {
+            let contents =
+                format!("{example}\n[cluster.load_thresholds]\nrequests_per_second = {limit}\n",);
+            assert!(parse_node_config(&contents).is_err());
+        }
+        let contents =
+            format!("{example}\n[cluster.load_thresholds]\nrequests_per_second = 2000\n");
+        assert_eq!(
+            parse_node_config(&contents).unwrap().load_thresholds.requests_per_second,
+            Some(2000.0)
+        );
     }
 
     #[test]

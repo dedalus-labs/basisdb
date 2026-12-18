@@ -17,6 +17,9 @@ service RaftService {
   // Snapshots travel on their own connection so a large transfer never delays
   // heartbeats.
   rpc InstallSnapshot(stream SnapshotChunk) returns (Ack);
+
+  // Read load observations or request a term-guarded transfer.
+  rpc Balance(SignedBalance) returns (SignedBalance);
 }
 
 // Envelope carries one or more Raft messages from one sender.
@@ -49,3 +52,8 @@ message SnapshotChunk {
 }
 
 message Ack {}
+
+message SignedBalance {
+  bytes body = 1;
+  string signature = 2;
+}
