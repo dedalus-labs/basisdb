@@ -434,8 +434,7 @@ impl KvState {
                 let fence = MergeFence {
                     id: MergeId { right: pair.right.id, fence_index: index },
                     live_bytes: crate::merge::measure(&self.read_store(), &pair.right, u64::MAX)
-                        .await?
-                        .0,
+                        .await?,
                     pair,
                     closed: self.read_store().applied(),
                 };

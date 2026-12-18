@@ -63,7 +63,9 @@ pub struct NodeConfig {
     pub split_keys: Vec<Vec<u8>>,
     /// Source and semantics of commit revisions.
     pub time: crate::TimeConfig,
-    /// When set, enable automatic merge candidates below half this byte limit.
+    /// Propose merges below half the split threshold when enabled.
+    pub online_merges: bool,
+    /// Split a sorted range when its live bytes exceed this threshold.
     pub merge_split_bytes: Option<u64>,
     /// Applied entries past the last snapshot that trigger the next one.
     pub snapshot_entries: u64,
@@ -193,6 +195,7 @@ impl NodeConfig {
             config.retention.clear();
             config.run_store_dir = None;
             config.merge_split_bytes = None;
+            config.online_merges = false;
         }
         config
     }
