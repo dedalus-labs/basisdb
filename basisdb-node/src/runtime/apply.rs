@@ -164,21 +164,30 @@ impl Applier {
         let runs = self.runs.as_mut().ok_or(RuntimeError::MissingRunCheckpoint)?;
         let previous_watermark = runs.engine.manifest().watermark;
         runs::installed(self.executor.block_on(runs.engine.install_flush(result?)))?;
+        // Expiry takes priority. Keep the imaging slot while the selected merge
+        // runs so a later checkpoint cannot publish or sweep its inputs.
+        let expiry = if !self.config.retention.is_empty()
+            && previous_watermark < runs.engine.manifest().watermark
+        {
+            runs::installed(self.executor.block_on(runs.engine.reclaim_covered_runs()))?;
+            self.executor.block_on(runs.engine.prepare_retention_compaction())?
+        } else {
+            None
+        };
+        let job = match expiry {
+            Some(job) => Some(job),
+            None => runs.engine.prepare_tiered_compaction()?,
+        };
+        if let Some(job) = job {
+            let inputs = self.inputs.clone();
+            let executor = self.executor.clone();
+            self.executor.spawn_blocking(move || {
+                let result = executor.block_on(job.run());
+                let _ = inputs.send(Input::RunsCompacted(meta, Box::new(result)));
+            });
+            return Ok(());
+        }
         if !self.config.retention.is_empty() {
-            if previous_watermark < runs.engine.manifest().watermark {
-                runs::installed(self.executor.block_on(runs.engine.reclaim_covered_runs()))?;
-                if let Some(compaction) =
-                    self.executor.block_on(runs.engine.prepare_retention_compaction())?
-                {
-                    let inputs = self.inputs.clone();
-                    let executor = self.executor.clone();
-                    self.executor.spawn_blocking(move || {
-                        let result = executor.block_on(compaction.run());
-                        let _ = inputs.send(Input::RunsCompacted(meta, Box::new(result)));
-                    });
-                    return Ok(());
-                }
-            }
             self.executor.block_on(runs.engine.sweep())?;
         }
         let checkpoint = runs.engine.capture_checkpoint()?;

@@ -25,6 +25,7 @@ use super::test_config;
 use crate::command::{KvCommand, KvEntry, KvState};
 use crate::config::StoreConfig;
 use crate::range::Ranges;
+use crate::read_store::ReadStore;
 use crate::service::KvApi;
 use crate::txn::{Report, TxnCommand};
 
@@ -221,14 +222,18 @@ impl Model {
         let state = &self.state;
         self.rt.block_on(async {
             let mut guard = state.write().await;
-            let watermark = guard.store.watermark();
-            let applied = guard.store.applied();
+            let ReadStore::Memory(store) = &guard.store else {
+                panic!("the model exports a memory snapshot");
+            };
+            let watermark = store.watermark();
+            let applied = store.applied();
             let exported: Vec<_> =
-                guard.store.pin(watermark).expect("pin watermark").export(applied).collect();
+                store.pin(watermark).expect("pin watermark").export(applied).collect();
             let mut replacement = KvState::with_feed(cap);
             replacement.applied = guard.applied;
-            replacement.store =
-                Arc::new(Store::import(watermark, applied, exported).expect("import snapshot"));
+            replacement.store = ReadStore::Memory(Arc::new(
+                Store::import(watermark, applied, exported).expect("import snapshot"),
+            ));
             replacement.snapshots_installed = guard.snapshots_installed + 1;
             *guard = replacement;
         });

@@ -140,6 +140,8 @@ async fn invariant_run_checkpoint_carries_history_to_a_late_node() -> Result<()>
     })?;
     let found = cluster.apis[2].range_at(range(b"s/", b"s0", old)).await?;
     assert_eq!(expected.kvs, found.kvs);
-    assert_eq!(cluster.states[2].read().await.store.bytes(), 0);
+    assert!(matches!(cluster.states[2].read().await.store, crate::read_store::ReadStore::Runs(_)));
+    cluster.runtimes[2].crash();
+    cluster.runtimes[2].ended().await;
     Ok(())
 }

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::command::KvState;
+use crate::read_store::ReadStore;
 use crate::store::sync_dir;
 
 const CURRENT_FILE: &str = "current";
@@ -142,14 +143,15 @@ impl Image {
         Self { meta, contents: Contents::Runs(digest) }
     }
 
-    pub(crate) fn new(meta: SnapshotMeta, state: &KvState) -> Result<Self, VersionError> {
-        let contents = match state.snapshot_runs {
-            Some(digest) => Contents::Runs(digest),
-            None => Contents::Memory {
+    pub(crate) fn new(meta: SnapshotMeta, state: &KvState) -> Result<Self, SnapshotError> {
+        let contents = match (&state.store, state.snapshot_runs) {
+            (_, Some(digest)) => Contents::Runs(digest),
+            (ReadStore::Memory(store), None) => Contents::Memory {
                 state: Box::new(state.clone()),
-                pin: state.store.pin_shared(state.store.watermark())?,
-                through: state.store.applied(),
+                pin: store.pin_shared(store.watermark())?,
+                through: store.applied(),
             },
+            (ReadStore::Runs(_), None) => return Err(SnapshotError::StoreMismatch),
         };
         Ok(Self { meta, contents })
     }
@@ -252,7 +254,8 @@ pub(crate) fn read_file(path: &Path) -> Result<(SnapshotMeta, KvState), Snapshot
             _ => return Err(SnapshotError::Truncated { path: path.to_path_buf() }),
         }
     }
-    state.store = Arc::new(Store::import(head.watermark, head.applied, versions)?);
+    state.store =
+        ReadStore::Memory(Arc::new(Store::import(head.watermark, head.applied, versions)?));
     Ok((meta, state))
 }
 

@@ -9,17 +9,17 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use basisdb_mvcc::{Conflict, Store, Txn, TxnOutcome, VersionError};
+use basisdb_mvcc::{Conflict, Txn, TxnOutcome, VersionError};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactResponse, DeleteResponse, PutResponse, RegisterSessionResponse, TxnResponse,
 };
-use basisdb_storage::Engine;
+use basisdb_storage::{Engine, Span};
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::incarnation::{MemberId, Slot};
-use crate::read_store::ReadStore;
+use crate::read_store::{ReadStore, WriteStore};
 use crate::session::SessionState;
 use crate::txn::TxnCommand;
 use crate::watch::Changes;
@@ -103,12 +103,9 @@ pub(crate) enum KvApplyResult {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct KvState {
     next_client_id: u64,
-    /// Every version of every key, at the index of the entry that wrote it.
-    /// A snapshot writes it after the rest of the state, version by version.
+    /// A snapshot encodes memory versions separately or names a run checkpoint.
     #[serde(skip)]
-    pub(crate) store: Arc<Store>,
-    #[serde(skip)]
-    pub(crate) runs: Option<basisdb_storage::Reader>,
+    pub(crate) store: ReadStore,
     /// A received snapshot references the checkpoint by its digest.
     #[serde(skip)]
     pub(crate) snapshot_runs: Option<[u8; 32]>,
@@ -138,10 +135,7 @@ pub(crate) struct KvState {
 
 impl KvState {
     pub(crate) fn read_store(&self) -> ReadStore {
-        self.runs.as_ref().map_or_else(
-            || ReadStore::Memory(self.store.clone()),
-            |reader| ReadStore::Runs(reader.clone()),
-        )
+        self.store.clone()
     }
 
     pub(crate) fn new() -> Self {
@@ -169,6 +163,7 @@ impl KvState {
         entry: KvEntry,
         engine: Option<&mut Engine>,
     ) -> Result<KvApplyResult, ConnectError> {
+        let writer = self.store.writer(engine).map_err(storage_error)?;
         self.applied = index;
         // Log time only moves forward, even when a new leader's clock lags the old one's.
         self.clock_ms = self.clock_ms.max(entry.at_ms);
@@ -200,12 +195,12 @@ impl KvState {
                     body,
                     &if_match,
                     if_none_match,
-                    engine,
+                    writer,
                 )
                 .await
             }
             KvCommand::Delete { client_id, sequence, namespace, key, if_match } => {
-                self.apply_delete(index, client_id, sequence, &namespace, &key, &if_match, engine)
+                self.apply_delete(index, client_id, sequence, &namespace, &key, &if_match, writer)
                     .await
             }
             KvCommand::SetPeer { slot, raft_addr, client_addr, member } => {
@@ -215,39 +210,52 @@ impl KvState {
                 self.apply_ingest(index, client_id, sequence, table, lines)
             }
             KvCommand::Txn { client_id, sequence, txn } => {
-                self.apply_txn(index, client_id, sequence, txn, engine).await
+                self.apply_txn(index, client_id, sequence, txn, writer).await
             }
-            KvCommand::Compact { below } => self.apply_compact(below, engine),
-            KvCommand::ExpirePrefix { mut prefix, start, end, retain_ms } => {
-                if let Some(cutoff) = self.clock_ms.checked_sub(retain_ms) {
-                    prefix.extend_from_slice(&cutoff.to_be_bytes());
-                    let span = basisdb_storage::Span {
-                        start,
-                        end: end.filter(|end| end < &prefix).or(Some(prefix)),
-                    };
-                    let engine = engine.ok_or_else(|| {
-                        ConnectError::failed_precondition("prefix retention requires sorted runs")
-                    })?;
-                    if !span.is_empty() {
-                        engine.apply_range_tombstone(index, span.clone()).map_err(storage_error)?;
-                        self.changes.replay_deletes(index, span);
-                    }
-                }
-                Ok(KvApplyResult::Expired)
+            KvCommand::Compact { below } => self.apply_compact(below, writer),
+            KvCommand::ExpirePrefix { prefix, start, end, retain_ms } => {
+                self.apply_expiration(index, prefix, Span { start, end }, retain_ms, writer)
             }
         }
+    }
+
+    fn apply_expiration(
+        &self,
+        index: LogIndex,
+        mut prefix: Vec<u8>,
+        mut span: Span,
+        retain_ms: u64,
+        writer: WriteStore<'_>,
+    ) -> Result<KvApplyResult, ConnectError> {
+        let Some(cutoff) = self.clock_ms.checked_sub(retain_ms) else {
+            return Ok(KvApplyResult::Expired);
+        };
+        let WriteStore::Runs(engine) = writer else {
+            return Err(ConnectError::failed_precondition("prefix retention requires sorted runs"));
+        };
+        prefix.extend_from_slice(&cutoff.to_be_bytes());
+        span.end = span.end.filter(|end| end < &prefix).or(Some(prefix));
+        if !span.is_empty() {
+            engine.apply_range_tombstone(index, span.clone()).map_err(storage_error)?;
+            self.changes.replay_deletes(index, span);
+        }
+        Ok(KvApplyResult::Expired)
     }
 
     pub(crate) async fn apply_operations(
         &self,
         index: LogIndex,
         txn: Txn,
-        engine: Option<&mut Engine>,
+        writer: WriteStore<'_>,
     ) -> Result<TxnOutcome, ConnectError> {
         let events = self.changes.events();
-        match engine {
-            Some(engine) => engine.apply(index, txn, events).await.map_err(storage_error),
-            None => self.store.apply(index, txn, events).map_err(|error| conflict_error(&error)),
+        match writer {
+            WriteStore::Runs(engine) => {
+                engine.apply(index, txn, events).await.map_err(storage_error)
+            }
+            WriteStore::Memory(store) => {
+                store.apply(index, txn, events).map_err(|error| conflict_error(&error))
+            }
         }
     }
 
@@ -351,12 +359,39 @@ mod tests {
     use crate::v1::KvName;
 
     #[tokio::test]
+    async fn reject_a_mismatched_writer_before_advancing_the_log() -> Result<()> {
+        let objects = Arc::new(InMemory::new());
+        let mut first = Engine::open(objects.clone(), "a".into(), EngineOptions::default()).await?;
+        let mut second = Engine::open(objects, "b".into(), EngineOptions::default()).await?;
+        let mut state = KvState::new();
+        let entry = KvEntry { at_ms: 10, command: KvCommand::RegisterSession };
+        assert!(state.apply_command(1, entry.clone(), Some(&mut first)).await.is_err());
+        state.store = ReadStore::Runs(first.reader().clone());
+        for writer in [None, Some(&mut second)] {
+            let Err(error) = state.apply_command(1, entry.clone(), writer).await else {
+                anyhow::bail!("accepted a writer from another store");
+            };
+            assert!(matches!(
+                error
+                    .source_arc()
+                    .as_ref()
+                    .and_then(|source| source.downcast_ref::<basisdb_storage::Error>()),
+                Some(basisdb_storage::Error::WriterMismatch)
+            ));
+        }
+        assert_eq!(state.applied, 0);
+        assert_eq!(state.clock_ms, 0);
+        assert!(state.sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn run_applies_keep_sessions_and_use_only_the_disk_engine() -> Result<()> {
         let mut engine =
             Engine::open(Arc::new(InMemory::new()), "replica".into(), EngineOptions::default())
                 .await?;
         let mut state = KvState::new();
-        state.runs = Some(engine.reader().clone());
+        state.store = ReadStore::Runs(engine.reader().clone());
         let entry = |command| KvEntry { at_ms: 0, command };
         state.apply_command(1, entry(KvCommand::RegisterSession), Some(&mut engine)).await?;
         let command = KvCommand::Put {
@@ -372,7 +407,7 @@ mod tests {
         engine.flush(2).await?;
         let result = state.apply_command(3, entry(command), Some(&mut engine)).await?;
         assert!(matches!(result, KvApplyResult::Put(reply) if reply.generation == 2));
-        assert_eq!(state.store.bytes(), 0);
+        assert_eq!(state.store.applied(), 2);
         let name = KvName::new("test", "key")?;
         assert_eq!(state.record(&name).await?.unwrap().body, b"value");
         Ok(())

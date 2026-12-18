@@ -232,6 +232,12 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// A replica's reader must observe the writes of this exact engine,
+    /// including after a reopen at the same path.
+    pub fn belongs_to(&self, engine: &Engine) -> bool {
+        Arc::ptr_eq(&self.shared, &engine.shared)
+    }
+
     /// Account for all visible runs and both active and sealed memory.
     pub fn bytes(&self) -> u64 {
         let view = self.shared.view();

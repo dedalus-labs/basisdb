@@ -275,7 +275,7 @@ async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
         bail!("unexpected retry response");
     };
     assert_eq!(retry.generation, record.generation);
-    assert_eq!(state.read().await.store.bytes(), 0, "the memory store stays empty");
+    assert!(matches!(state.read().await.store, crate::read_store::ReadStore::Runs(_)));
     recovered.stop();
     driver.await??;
     Ok(())
@@ -542,9 +542,11 @@ async fn wait_for_replicated_key(
             .iter()
             .all(|state| {
                 state.try_read().is_ok_and(|state| {
-                    state
-                        .store
-                        .get(&name.store_key(), state.store.applied())
+                    let crate::read_store::ReadStore::Memory(store) = &state.store else {
+                        return false;
+                    };
+                    store
+                        .get(&name.store_key(), store.applied())
                         .is_ok_and(|record| record.is_some())
                 })
             })
