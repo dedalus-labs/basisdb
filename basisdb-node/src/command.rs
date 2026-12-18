@@ -325,9 +325,7 @@ impl KvState {
         engine: Option<&mut Engine>,
     ) -> Result<KvApplyResult, ConnectError> {
         self.applied = self.applied.max(index);
-        if matches!(entry.command, KvCommand::FenceMerge { .. } | KvCommand::PrepareMerge(_))
-            && !self.drained()
-        {
+        if matches!(entry.command, KvCommand::FenceMerge { .. }) && !self.drained() {
             return Err(ConnectError::unavailable("transaction work is still draining"));
         }
         if let KvCommand::Admit { participant, part, .. } = &entry.command
@@ -340,9 +338,6 @@ impl KvState {
         }
         if self.topology.blocks_changes() {
             return match entry.command {
-                // The timestamp was persisted before dispatch. Recovery may
-                // close a missing vote without changing the fenced keyspace.
-                KvCommand::Close => Ok(KvApplyResult::Closed),
                 KvCommand::FenceMerge { pair } => match &self.topology.fence {
                     Some(fence) if fence.pair == pair => {
                         Ok(KvApplyResult::MergeFenced(fence.clone()))
@@ -450,7 +445,8 @@ impl KvState {
                 if self.topology.preparing.is_some_and(|pending| pending != id) {
                     return Err(ConnectError::unavailable("range is preparing another merge"));
                 }
-                if self.write_fence.is_some()
+                if !self.drained()
+                    || self.write_fence.is_some()
                     || self.topology.unpublished.is_some()
                     || self.topology.split.is_some()
                     || self.topology.owner.as_ref().is_some_and(|owner| owner != &fence.pair.left)

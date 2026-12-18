@@ -169,7 +169,7 @@ impl KvApi {
                 self.ranges.close_snapshot(&range, revision).await?;
                 range.runtime.wait_resolved(revision, std::slice::from_ref(&keys)).await?;
                 let state = range.state.read().await;
-                if state.topology.blocks_changes()
+                if state.topology.retired.is_some()
                     || state.topology.owner.as_ref().is_some_and(|current| current != &owner)
                 {
                     return Err(ConnectError::unavailable(
@@ -234,7 +234,7 @@ impl KvState {
     pub(crate) fn readable(&self, revision: LogIndex) -> Result<LogIndex, ConnectError> {
         let closed = self.topology.fence.as_ref().map_or_else(
             || self.closed.max(self.applied).max(self.topology.revision),
-            |fence| fence.closed,
+            |fence| self.closed.max(fence.closed),
         );
         if revision > closed {
             return Err(ConnectError::out_of_range(format!(

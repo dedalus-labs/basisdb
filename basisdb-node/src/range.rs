@@ -654,6 +654,9 @@ impl Ranges {
     ) -> Result<(), ConnectError> {
         timeout(Duration::from_secs(5), async {
             while range.runtime.closed() < revision {
+                if range.state.read().await.topology.blocks_changes() {
+                    return Err(ConnectError::unavailable("range is fenced for a merge"));
+                }
                 match self.call(range, RangeCall::Close(revision)).await {
                     Ok(RangeAnswer::Closed) => return range.runtime.wait_closed(revision).await,
                     Ok(_) => {

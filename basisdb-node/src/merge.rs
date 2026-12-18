@@ -137,7 +137,9 @@ async fn choose(ranges: &Ranges, split_bytes: u64) -> Result<(), ConnectError> {
         let b = r.state.read().await;
         let reads_left = a.read_store();
         let reads_right = b.read_store();
-        let eligible = !a.topology.blocks_changes()
+        let eligible = a.drained()
+            && b.drained()
+            && !a.topology.blocks_changes()
             && !b.topology.blocks_changes()
             && a.topology.preparing.is_none()
             && b.topology.preparing.is_none()
@@ -250,17 +252,25 @@ async fn scan_live(
     }
 }
 
-async fn resolve(ranges: &Ranges, right: &Range, fence: &MergeFence) -> Result<(), ConnectError> {
+pub(crate) async fn resolve(
+    ranges: &Ranges,
+    right: &Range,
+    fence: &MergeFence,
+) -> Result<(), ConnectError> {
     let original = ranges.get(fence.pair.left.id);
     let successor = ranges.for_key(&fence.pair.left.span.start).ok();
     let Some(left) = successor.or(original) else { return Ok(()) };
     let state = left.state.read().await;
     let decision = state.topology.decisions.get(&fence.id).cloned();
     let preparing = state.topology.preparing;
+    let drained = state.drained();
     drop(state);
     match decision {
         None if left.runtime.progress().is_leader => {
-            if left.id != fence.pair.left.id {
+            // A vote can land on the left between selection and the right
+            // fence. Recovery may need to close a timestamp past that fence.
+            // Release via the durable abort decision instead of waiting on it.
+            if left.id != fence.pair.left.id || !drained {
                 left.runtime.propose(KvCommand::AbortMerge { id: fence.id }).await?;
                 return Ok(());
             }
