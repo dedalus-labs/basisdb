@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use basisdb_proto::generated::basisdb::kv::v1::{WatchRequest, WatchResponse};
 use connectrpc::ServiceStream;
 use futures_util::StreamExt;
@@ -122,14 +122,22 @@ async fn invariant_run_checkpoint_carries_history_to_a_late_node() -> Result<()>
     until(&voters, || async {
         Ok(voters.iter().all(|runtime| runtime.status().borrow().snapshot_index > 0))
     })
-    .await?;
+    .await
+    .with_context(|| {
+        let indices = voters.map(|runtime| runtime.status().borrow().snapshot_index);
+        format!("waiting for both voters to checkpoint, snapshot indices {indices:?}")
+    })?;
     cluster.launch(2)?;
     let last = appended[appended.len() - 1];
     until(&[&cluster.runtimes[2]], || async {
         let state = cluster.states[2].read().await;
         Ok(state.snapshots_installed > 0 && state.applied >= last)
     })
-    .await?;
+    .await
+    .with_context(|| {
+        let progress = cluster.states[2].try_read().ok().map(|s| (s.snapshots_installed, s.applied));
+        format!("waiting for replica 2 to install a checkpoint and apply through {last}, (installed, applied) = {progress:?}")
+    })?;
     let found = cluster.apis[2].range_at(range(b"s/", b"s0", old)).await?;
     assert_eq!(expected.kvs, found.kvs);
     assert_eq!(cluster.states[2].read().await.store.bytes(), 0);
