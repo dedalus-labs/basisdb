@@ -17,23 +17,32 @@ use crate::range::RangeId;
 use crate::snapshot::SnapshotError;
 use crate::store::sync_dir;
 
-/// How the replica materializes its committed key history.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Where the replica keeps its versioned data. Raft always has its own journal.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Backend {
-    /// Sorted runs on this node's own volume. Snapshots carry the files.
-    #[default]
-    Disk,
-    /// Sorted runs on a dedicated, cluster-wide mount. Snapshots carry a digest.
-    Shared(PathBuf),
-    /// Resident versions with the same durable Raft log and full snapshot images.
+    /// Live data stays on the replica's volume under `data_dir`.
+    Disk {
+        /// Publish immutable checkpoints here for peers to fetch by digest.
+        /// With no repository, Raft transfers the checkpoint files directly.
+        shared_checkpoints: Option<PathBuf>,
+    },
+    /// Keep data resident and recover from Raft snapshots and the journal.
     Memory,
 }
 
+impl Default for Backend {
+    fn default() -> Self {
+        Self::Disk { shared_checkpoints: None }
+    }
+}
+
 impl Backend {
-    fn name(&self) -> &'static str {
+    // These are persisted layout identifiers. Changing the public type
+    // must not invalidate a volume already initialized with one of them.
+    fn marker(&self) -> &'static str {
         match self {
-            Self::Disk => "disk",
-            Self::Shared(_) => "shared",
+            Self::Disk { shared_checkpoints: None } => "disk",
+            Self::Disk { shared_checkpoints: Some(_) } => "shared",
             Self::Memory => "memory",
         }
     }
@@ -41,13 +50,13 @@ impl Backend {
     /// Both disk layouts store a manifest reference in the Raft image.
     pub(crate) fn check_image(&self, state: &KvState) -> Result<(), SnapshotError> {
         match (self, state.snapshot_runs) {
-            (Self::Disk | Self::Shared(_), Some(_)) | (Self::Memory, None) => Ok(()),
+            (Self::Disk { .. }, Some(_)) | (Self::Memory, None) => Ok(()),
             _ => Err(SnapshotError::StoreMismatch),
         }
     }
 
-    pub(crate) fn is_local(&self) -> bool {
-        matches!(self, Self::Disk)
+    pub(crate) fn streams_snapshots(&self) -> bool {
+        matches!(self, Self::Disk { shared_checkpoints: None })
     }
 }
 
@@ -60,7 +69,7 @@ impl NodeConfig {
     ) -> Result<(), BackendError> {
         let home = Path::new(self.storage.data_dir.as_str());
         let path = home.join("backend");
-        let requested = self.backend.name();
+        let requested = self.backend.marker();
         match fs_err::read_to_string(&path) {
             Ok(recorded) if recorded == requested => return Ok(()),
             Ok(recorded) => return Err(BackendError::Mismatch { path, recorded, requested }),
@@ -70,12 +79,12 @@ impl NodeConfig {
         if home.join(RANGES_DIR).try_exists()? {
             // Older nodes have no marker. Never reinterpret the old default
             // as local runs. An explicit legacy backend must match every image.
-            if self.backend.is_local() {
+            if self.backend.streams_snapshots() {
                 return Err(BackendError::Unmarked(path));
             }
             for id in ids {
                 let range = self.for_range(id);
-                if Path::new(range.storage.data_dir.as_str()).join("runs").try_exists()? {
+                if range.run_directory().try_exists()? {
                     return Err(BackendError::Unmarked(path));
                 }
                 if let Some((_, state)) = crate::snapshot::read(&range.snapshot_dir())? {
@@ -91,12 +100,18 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// Local `data_dir` has already been narrowed by `for_range`. The shared
-    /// mount instead serves all ranges and must preserve its existing layout.
-    pub(crate) fn run_directory(&self, range: RangeId) -> Option<PathBuf> {
+    /// The replica's working files never move to a checkpoint repository.
+    pub(crate) fn run_directory(&self) -> PathBuf {
+        Path::new(self.storage.data_dir.as_str()).join("runs")
+    }
+
+    /// Both checkpoint layouts retain the original per-range object names.
+    pub(crate) fn checkpoint_root(&self, range: RangeId) -> Option<PathBuf> {
         match &self.backend {
-            Backend::Disk => Some(Path::new(self.storage.data_dir.as_str()).join("runs")),
-            Backend::Shared(root) => Some(root.join("ranges").join(range.to_string())),
+            Backend::Disk { shared_checkpoints: Some(root) } => {
+                Some(root.join(RANGES_DIR).join(range.to_string()))
+            }
+            Backend::Disk { shared_checkpoints: None } => Some(self.run_directory()),
             Backend::Memory => None,
         }
     }
@@ -107,7 +122,7 @@ pub(crate) enum BackendError {
     #[error("storage backend mismatch at {path}: recorded {recorded:?}, requested {requested}")]
     Mismatch { path: PathBuf, recorded: String, requested: &'static str },
     #[error(
-        "missing {0} for existing data. For a legacy node select backend = \"memory\" or restore its original run_store_dir. For a disk node restore its marker from backup"
+        "missing {0} for existing data. For a legacy node select backend = \"memory\" or restore its original shared directory. For a disk node restore its marker from backup"
     )]
     Unmarked(PathBuf),
     #[error("cannot bind storage backend: {0}")]

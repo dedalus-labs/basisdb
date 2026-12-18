@@ -54,7 +54,7 @@ def write(node: int, knobs: Knobs) -> None:
     retention = ""
     if os.environ.get("BASISDB_RETENTION") == "1":
         retention = (
-            'run_store_dir = "/runs"\n'
+            'shared_dir = "/runs"\n'
             '[[storage.prefix_retention]]\nprefix = "retention/"\n'
             'retention = "7d"\nperiod = "1s"\n'
         )

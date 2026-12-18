@@ -11,12 +11,14 @@ use std::sync::atomic::Ordering;
 
 use futures_util::TryStreamExt;
 use object_store::path::Path;
-use object_store::{CopyMode, CopyOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{
+    CopyMode, CopyOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, WriteMultipart,
+};
 use sha2::{Digest, Sha256};
 
 use crate::engine::{Engine, RUNS, Shared, join_path};
 use crate::error::{Corruption, Error};
-use crate::manifest::Manifest;
+use crate::manifest::{FileRef, Manifest};
 use crate::read::View;
 use crate::run::Run;
 
@@ -41,8 +43,8 @@ impl Engine {
         })
     }
 
-    /// Install a shared snapshot in this replica's private root on the same
-    /// object store. Raft must first approve the snapshot's log position.
+    /// Install a snapshot in this replica's private root. Raft must first
+    /// approve the snapshot's log position.
     pub async fn restore_checkpoint(
         &mut self,
         shared_root: &Path,
@@ -50,7 +52,7 @@ impl Engine {
     ) -> Result<(), Error> {
         self.check_writer()?;
         let path = join_path(shared_root, &RunCheckpoint::manifest_path(&digest));
-        let store = &*self.shared.store;
+        let store = &*self.shared.checkpoints;
         let got = store.get(&path).await.map_err(|error| Error::store(&path, error))?;
         let bytes = got.bytes().await.map_err(|error| Error::store(&path, error))?;
         let mut next = RunCheckpoint::decode(&bytes, &digest)
@@ -65,7 +67,11 @@ impl Engine {
             file.location =
                 format!("{RUNS}/snapshot-{:020}-{position}-{}", next.sequence, hex(&file.sha256));
             let target = join_path(&self.shared.root, &file.location);
-            copy_once(store, &source, &target).await?;
+            if Arc::ptr_eq(&self.shared.store, &self.shared.checkpoints) {
+                copy_once(store, &source, &target).await?;
+            } else {
+                transfer(store, &source, &*self.shared.store, &target, file).await?;
+            }
             runs.push(Arc::new(Run::lazy(
                 self.shared.claim_id(),
                 file.clone(),
@@ -110,7 +116,7 @@ impl RunCheckpoint {
         shared_root: &Path,
         protected: &[[u8; 32]],
     ) -> Result<(), Error> {
-        let store = &*self.shared.store;
+        let store = &*self.shared.checkpoints;
         let mut live = HashSet::new();
         for digest in protected {
             let path = join_path(shared_root, &Self::manifest_path(digest));
@@ -145,12 +151,24 @@ impl RunCheckpoint {
     /// Copy runs to a shared root disjoint from every replica's private root,
     /// then publish the manifest. The returned digest addresses the manifest.
     pub async fn publish(&self, shared_root: &Path) -> Result<[u8; 32], Error> {
-        let store = &*self.shared.store;
+        let store = &*self.shared.checkpoints;
         let mut manifest = self.manifest.clone();
         for (file, run) in manifest.runs.iter_mut().zip(&self.runs) {
             file.location = RunCheckpoint::run_path(&file.sha256);
             let target = join_path(shared_root, &file.location);
-            copy_once(store, run.location(), &target).await?;
+            if Arc::ptr_eq(&self.shared.store, &self.shared.checkpoints) {
+                copy_once(store, run.location(), &target).await?;
+                continue;
+            }
+            // The name commits to the contents. Repeated checkpoints need
+            // only transfer newly created runs.
+            match store.head(&target).await {
+                Ok(meta) if meta.size == file.bytes => continue,
+                Ok(_) => return Err(Error::corrupt(&target, Corruption::FileDigest)),
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(Error::store(&target, error)),
+            }
+            transfer(&*self.shared.store, run.location(), store, &target, file).await?;
         }
         let bytes = manifest.encode();
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
@@ -169,6 +187,44 @@ async fn copy_once(store: &dyn ObjectStore, source: &Path, target: &Path) -> Res
         Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
         Err(error) => Err(Error::store(target, error)),
     }
+}
+
+/// A cross-store copy cannot use a filesystem hard link. Publish only
+/// complete, verified objects, with one part in flight at a time.
+async fn transfer(
+    from: &dyn ObjectStore,
+    source: &Path,
+    to: &dyn ObjectStore,
+    target: &Path,
+    file: &FileRef,
+) -> Result<(), Error> {
+    let read = |e| Error::store(source, e);
+    let write = |e| Error::store(target, e);
+    let input = from.get(source).await.map_err(read)?;
+    if input.meta.size != file.bytes {
+        return Err(Error::corrupt(source, Corruption::FileDigest));
+    }
+    let mut stream = input.into_stream();
+    let mut upload = WriteMultipart::new(to.put_multipart(target).await.map_err(write)?);
+    let copy = async {
+        let mut hash = Sha256::new();
+        while let Some(chunk) = stream.try_next().await.map_err(read)? {
+            hash.update(&chunk);
+            upload.wait_for_capacity(1).await.map_err(write)?;
+            upload.put(chunk);
+        }
+        if hash.finalize().as_slice() != file.sha256 {
+            return Err(Error::corrupt(source, Corruption::FileDigest));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = copy {
+        upload.abort().await.map_err(write)?;
+        return Err(error);
+    }
+    upload.finish().await.map_err(write)?;
+    Ok(())
 }
 
 fn hex(digest: &[u8; 32]) -> String {

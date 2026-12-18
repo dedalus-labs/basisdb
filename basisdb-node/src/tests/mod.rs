@@ -225,7 +225,7 @@ async fn invariant_restart_recovers_committed_state() -> Result<()> {
 async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut config = test_config(&dir.path().join("node"));
-    config.backend = crate::Backend::Disk;
+    config.backend = crate::Backend::default();
     config.snapshot_entries = 3;
     let (_, runtime, _) = Ranges::open_first(&config).await?;
     let driver = tokio::spawn(runtime.clone().run());
@@ -629,12 +629,19 @@ async fn wal_only_node_rejects_backend_changes_before_replay() -> Result<()> {
     use crate::range::RangeError;
 
     let dir = tempfile::tempdir()?;
-    for backend in [Backend::Disk, Backend::Memory, Backend::Shared(dir.path().join("shared"))] {
+    let local = Backend::default();
+    let shared = Backend::Disk { shared_checkpoints: Some(dir.path().join("shared")) };
+    for (backend, marker, other) in [
+        (local.clone(), "disk", Backend::Memory),
+        (Backend::Memory, "memory", local.clone()),
+        (shared, "shared", local),
+    ] {
         let home = tempfile::tempdir_in(dir.path())?;
         let mut config = test_config(home.path());
         config.backend = backend.clone();
         drop(Ranges::open(&config).await?);
-        config.backend = if backend == Backend::Disk { Backend::Memory } else { Backend::Disk };
+        assert_eq!(fs_err::read_to_string(home.path().join("backend"))?, marker);
+        config.backend = other;
         assert!(matches!(
             Ranges::open(&config).await,
             Err(RangeError::Backend(BackendError::Mismatch { .. }))

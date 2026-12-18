@@ -18,7 +18,7 @@ use crate::store::sync_dir;
 pub(crate) struct SnapshotGc {
     directory: PathBuf,
     owner: String,
-    local: bool,
+    stream_files: bool,
 }
 
 impl SnapshotGc {
@@ -28,13 +28,13 @@ impl SnapshotGc {
             .map_err(|error| SnapshotError::Io(io::Error::other(error)))?
     }
 
-    pub(crate) fn new(directory: PathBuf, owner: String, local: bool) -> Self {
-        Self { directory, owner, local }
+    pub(crate) fn new(directory: PathBuf, owner: String, stream_files: bool) -> Self {
+        Self { directory, owner, stream_files }
     }
 
-    /// Only replicas with separate volumes need to transfer checkpoint objects.
+    /// Peer transfers include file contents unless the repository is shared.
     pub(crate) fn local_directory(&self) -> Option<&std::path::Path> {
-        self.local.then_some(&self.directory)
+        self.stream_files.then_some(&self.directory)
     }
 
     pub(crate) fn hold(&self) -> Result<File, SnapshotError> {
@@ -94,10 +94,18 @@ impl SnapshotGc {
                 SnapshotError::Io(io::Error::other("shared snapshot directory has no parent"))
             })?
             .join("replicas");
-        for replica in fs_err::read_dir(replicas).map_err(SnapshotError::Io)? {
-            let replica = replica.map_err(SnapshotError::Io)?;
-            if !self.directory.join("roots").join(replica.file_name()).exists() {
-                return Ok(());
+        if replicas.try_exists().map_err(SnapshotError::Io)? {
+            for replica in fs_err::read_dir(replicas).map_err(SnapshotError::Io)? {
+                let replica = replica.map_err(SnapshotError::Io)?;
+                if !self
+                    .directory
+                    .join("roots")
+                    .join(replica.file_name())
+                    .try_exists()
+                    .map_err(SnapshotError::Io)?
+                {
+                    return Ok(());
+                }
             }
         }
         let mut protected = Vec::new();

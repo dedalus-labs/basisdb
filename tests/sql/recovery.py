@@ -49,7 +49,7 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
             r"(?m)^snapshot_entries = \d+$", "snapshot_entries = 3", node.read_text()
         )
         if mode == "shared":
-            config = config.replace("[storage]", '[storage]\nrun_store_dir = "runs"')
+            config = config.replace("[storage]", '[storage]\nshared_dir = "runs"')
         if mode == "memory":
             config = config.replace('backend = "disk"', 'backend = "memory"')
         if tomllib.loads(config)["storage"]["snapshot_entries"] != 3:
@@ -81,10 +81,12 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
         if proc.wait(timeout=10) != -signal.SIGKILL:
             raise AssertionError("node exited before the crash")
     local = tmp / "data/ranges/1/runs"
-    if mode in ("disk", "shared"):
-        root = local if mode == "disk" else tmp / "runs/ranges/1"
-        if not any(root.glob("replicas/*/runs/*")):
-            raise AssertionError(f"missing sorted runs in {root}")
+    if mode in ("disk", "shared") and not any(local.glob("replicas/*/runs/*")):
+        raise AssertionError("live data must stay on the replica volume")
+    if mode == "shared":
+        repo = tmp / "runs/ranges/1"
+        if (repo / "replicas").exists() or not any(repo.glob("shared/snapshots/*")):
+            raise AssertionError("the shared directory must hold only checkpoints")
     if mode == "memory" and local.exists():
         raise AssertionError("memory mode created sorted runs")
     with serve_node(bdb, node, client):

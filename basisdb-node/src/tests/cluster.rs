@@ -18,7 +18,6 @@ use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
 use super::group::Group;
-use crate::RaftKey;
 use crate::command::KvState;
 use crate::config::{NodeConfig, RetentionPolicy, StoreConfig};
 use crate::incarnation::{Durability, Slot};
@@ -26,6 +25,7 @@ use crate::range::Ranges;
 use crate::runtime::RaftRuntime;
 use crate::service::{KvApi, kv_app};
 use crate::transport::raft_app;
+use crate::{Backend, RaftKey};
 
 /// Three nodes on loopback, each serving its Raft and client APIs until
 /// killed or dropped. A late node is opened but stays unreachable until
@@ -42,14 +42,14 @@ pub(super) struct Cluster {
 }
 
 struct Options {
-    backend: crate::Backend,
+    backend: Backend,
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { backend: crate::Backend::Memory, retention: Vec::new(), tls: None }
+        Self { backend: Backend::Memory, retention: Vec::new(), tls: None }
     }
 }
 
@@ -79,7 +79,7 @@ impl Cluster {
             StoreConfig::default(),
             late,
             &[],
-            Options { backend: crate::Backend::Disk, ..Options::default() },
+            Options { backend: Backend::default(), ..Options::default() },
         )
         .await
     }
@@ -91,7 +91,10 @@ impl Cluster {
             StoreConfig::default(),
             late,
             &[],
-            Options { backend: crate::Backend::Shared(dir.join("runs")), ..Options::default() },
+            Options {
+                backend: Backend::Disk { shared_checkpoints: Some(dir.join("runs")) },
+                ..Options::default()
+            },
         )
         .await
     }
@@ -107,7 +110,7 @@ impl Cluster {
             &[],
             &[],
             Options {
-                backend: crate::Backend::Shared(dir.join("runs")),
+                backend: Backend::Disk { shared_checkpoints: Some(dir.join("runs")) },
                 retention: retention.to_vec(),
                 ..Options::default()
             },

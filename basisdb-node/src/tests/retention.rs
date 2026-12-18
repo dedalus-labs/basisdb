@@ -84,7 +84,7 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let runs = temp.path().join("runs");
     let mut config = test_config(&temp.path().join("node"));
-    config.backend = crate::Backend::Shared(runs.clone());
+    config.backend = crate::Backend::Disk { shared_checkpoints: Some(runs.clone()) };
     config.snapshot_entries = 1;
     let now = u64::try_from(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
@@ -101,8 +101,11 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     for batch in batches {
         wait_for_checkpoint(&runtime, put_keys(&runtime, batch).await?).await?;
     }
-    let replica =
-        runs.join("ranges/1/replicas").join(runtime.member().node().0.to_string()).join("runs");
+    let replica = temp
+        .path()
+        .join("node/ranges/1/runs/replicas")
+        .join(runtime.member().node().0.to_string())
+        .join("runs");
     let before = bytes(&replica)?;
     let original: Vec<_> = fs_err::read_dir(&replica)?
         .map(|entry| entry.map(|entry| entry.path()))
