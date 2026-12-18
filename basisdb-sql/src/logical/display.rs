@@ -135,7 +135,7 @@ impl fmt::Display for LExpr {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
             }
             Self::Like { expr, pattern } => {
-                write!(f, "{expr} LIKE {}", Literal::Text(pattern.clone()))
+                write!(f, "{expr} LIKE {}", Literal::from(pattern.clone()))
             }
             Self::In(e, list) => {
                 let list: Vec<String> = list.iter().map(ToString::to_string).collect();

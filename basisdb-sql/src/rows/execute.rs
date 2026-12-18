@@ -211,7 +211,10 @@ impl<'a> Execution<'a> {
 pub(crate) fn local(expr: &LExpr) -> bool {
     match expr {
         LExpr::Column { .. } | LExpr::Lit(_) | LExpr::Typed { .. } => true,
-        LExpr::Not(e) | LExpr::IsNull { expr: e, .. } | LExpr::Like { expr: e, .. } => local(e),
+        LExpr::Not(e) | LExpr::IsNull { expr: e, .. } => local(e),
+        LExpr::Like { expr, pattern } => {
+            pattern.as_ref().is_none_or(|p| !p.ends_with('\\')) && local(expr)
+        }
         LExpr::Call { function: crate::logical::Function::IsFinite, args } => {
             args.iter().all(local)
         }

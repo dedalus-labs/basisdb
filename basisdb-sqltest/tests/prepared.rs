@@ -359,3 +359,42 @@ async fn invariant_float_send_matches_postgres_network_bytes() -> TestResult<()>
     assert_eq!(row.try_get::<_, f64>(3)?.to_bits(), 9_f64.to_bits());
     Ok(())
 }
+
+/// Describing a LIKE expression must infer both input types without
+/// capturing the pattern. Each execution uses its own values and escapes.
+#[tokio::test]
+async fn invariant_prepared_patterns_preserve_text_and_nulls() -> TestResult<()> {
+    let client = connect().await?;
+    let sql = "SELECT $1 LIKE $2, $1 NOT LIKE $2";
+    let read = client.prepare(sql).await?;
+    assert_eq!(read.params(), &[Type::TEXT, Type::TEXT]);
+    for (value, pattern, expected) in [
+        (Some("ä_"), Some(r"_\_"), Some(true)),
+        (Some("ä%"), Some(r"_\_"), Some(false)),
+        (Some("a%b"), Some(r"a\%b"), Some(true)),
+        (Some("a'b"), Some("a'%"), Some(true)),
+        (Some("abc"), None, None),
+        (None, Some("%"), None),
+        (Some("abc"), Some(r"x\"), Some(false)),
+        (Some("a"), Some(r"a\"), Some(false)),
+        (Some(""), Some(r"%\"), Some(false)),
+        (Some("ab"), Some(r"%___\"), Some(false)),
+        (Some(r"a\"), Some(r"a\\"), Some(true)),
+        (None, Some(r"\"), None),
+    ] {
+        let row = client.query_one(&read, &[&value, &pattern]).await?;
+        assert_eq!(row.try_get::<_, Option<bool>>(0)?, expected);
+        assert_eq!(row.try_get::<_, Option<bool>>(1)?, expected.map(|b| !b));
+    }
+    for pattern in [r"a\", r"%\", r"%___\", r"%___%\"] {
+        let Err(error) = client.query(&read, &[&"abc", &pattern]).await else {
+            return Err(format!("accepted a dangling escape in {pattern}").into());
+        };
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_ESCAPE_SEQUENCE));
+    }
+    let Err(error) = client.prepare_typed(sql, &[Type::TEXT, Type::INT4]).await else {
+        return Err("accepted an integer pattern".into());
+    };
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION));
+    Ok(())
+}

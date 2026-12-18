@@ -38,6 +38,8 @@ pub enum SqlError {
     Temporal(#[from] crate::temporal::TemporalError),
     #[error(transparent)]
     Bit(#[from] crate::bits::BitError),
+    #[error("LIKE pattern must not end with escape character")]
+    InvalidLikeEscape,
     #[error("operator is not unique: {0}")]
     AmbiguousOperator(String),
     #[error("operator does not exist: {0}")]
@@ -118,6 +120,7 @@ impl SqlError {
             Self::Temporal(error) => error.sqlstate(),
             Self::Interval(e) => e.sqlstate(),
             Self::Bit(error) => error.sqlstate(),
+            Self::InvalidLikeEscape => "22025",
             Self::AmbiguousOperator(_) => "42725",
             Self::InvalidCast { .. } => "42846",
             Self::Located { source, .. } => source.sqlstate(),

@@ -215,20 +215,23 @@ impl<'a> Exprs<'a> {
             Expr::AtTimeZone { timestamp, time_zone } => self.timezone(time_zone, timestamp),
             Expr::Function(func) => self.function(func),
             Expr::Like { expr, pattern, negated, any: false, escape_char: None } => {
-                let expr = self.bind(expr)?;
-                let Expr::Value(value) = pattern.as_ref() else {
-                    return Err(unsupported("a non-literal LIKE pattern"));
-                };
-                let Value::SingleQuotedString(pattern) = &value.value else {
-                    return Err(unsupported("LIKE without a text pattern"));
-                };
-                if !matches!(expr.ty(), LType::Text | LType::Unknown) {
-                    return Err(unsupported(format!("LIKE over {}", expr.ty())));
+                let expr = self.bind_as(expr, LType::Text)?;
+                let pattern = self.bind_as(pattern, LType::Text)?;
+                let (left, right) = (expr.ty(), pattern.ty());
+                if !is_compatible(left, LType::Text) || !is_compatible(right, LType::Text) {
+                    let op = if *negated { "!~~" } else { "~~" };
+                    return Err(SqlError::MissingOperator(format!("{left} {op} {right}")));
                 }
-                if pattern.chars().rev().take_while(|&c| c == '\\').count() % 2 != 0 {
-                    return Err(unsupported("a dangling LIKE escape"));
-                }
-                let test = LExpr::Like { expr: Box::new(expr), pattern: pattern.clone() };
+                // Describe supplies a typed NULL. Bound portals supply the
+                // actual text or NULL at the same parameter position.
+                let pattern = match pattern {
+                    LExpr::Lit(Literal::Text(p)) | LExpr::Typed { value: Literal::Text(p), .. } => {
+                        Some(p)
+                    }
+                    LExpr::Lit(Literal::Null) | LExpr::Typed { value: Literal::Null, .. } => None,
+                    _ => return Err(unsupported("a non-literal LIKE pattern")),
+                };
+                let test = LExpr::Like { expr: Box::new(expr), pattern };
                 Ok(if *negated { LExpr::Not(Box::new(test)) } else { test })
             }
             Expr::In { expr, target: InTarget::List(items), negated, global: false } => {
