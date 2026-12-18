@@ -106,9 +106,8 @@ impl RaftRuntime {
         {
             Some(
                 self.topology_gate
-                    .acquire()
-                    .await
-                    .map_err(|_| ConnectError::unavailable("range topology is closed"))?,
+                    .try_acquire()
+                    .map_err(|_| ConnectError::unavailable("range is draining transactions"))?,
             )
         } else {
             None
@@ -119,11 +118,13 @@ impl RaftRuntime {
         ) {
             let guard = self
                 .topology_gate
-                .acquire()
+                .acquire_many(super::ADMISSION_PERMITS)
                 .await
                 .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
             self.topology_barrier().await?;
-            if self.clock.is_some() {
+            // A late left vote may depend on the frozen right range. Prepare
+            // records an abort at apply instead of waiting for that vote here.
+            if self.clock.is_some() && !matches!(command, KvCommand::PrepareMerge(_)) {
                 timeout(PROPOSAL_TIMEOUT, async {
                     let mut status = self.status();
                     while !self.state.read().await.drained() {
@@ -173,6 +174,9 @@ impl RaftRuntime {
             ConnectError::failed_precondition("the range does not use timestamp revisions")
         })?;
         if self.shared.closed.load(Ordering::Acquire) < revision {
+            if self.state.read().await.topology.blocks_changes() {
+                return Err(ConnectError::unavailable("range is fenced for a merge"));
+            }
             clock.check_close(revision).map_err(|error| error.connect_error())?;
             self.propose_at(KvCommand::Close, revision).await?;
         }
@@ -261,7 +265,7 @@ impl RaftRuntime {
         }
         let _topology = self
             .topology_gate
-            .acquire()
+            .acquire_many(super::ADMISSION_PERMITS)
             .await
             .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
         if self.config.merge_split_bytes.is_some() {

@@ -230,6 +230,7 @@ impl Cluster {
                     }
                     other => other.unwrap_or(crate::TimeConfig::LogIndex),
                 },
+                online_merges: options.topology,
                 merge_split_bytes: options.topology.then_some(512 * 1024 * 1024),
                 snapshot_entries,
                 snapshot_catch_up_entries: 0,

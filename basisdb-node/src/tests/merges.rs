@@ -30,6 +30,7 @@ async fn merge_fences_writes_moves_history_and_reopens_with_one_owner() -> Resul
     config.durability = crate::incarnation::Durability::Stable;
     config.run_store_dir = Some(root.path().join("runs"));
     config.split_keys = vec![b"m".to_vec()];
+    config.online_merges = true;
     config.merge_split_bytes = Some(512 * 1024 * 1024);
 
     let ranges = Arc::new(Ranges::open(&config).await?);
@@ -162,15 +163,20 @@ async fn merge_fences_writes_moves_history_and_reopens_with_one_owner() -> Resul
 
 #[tokio::test]
 async fn a_committed_abort_prevents_a_delayed_install_and_releases_the_fence() -> Result<()> {
-    abort_merge(crate::TimeConfig::LogIndex).await
+    abort_merge(crate::TimeConfig::LogIndex, false).await
 }
 
 #[tokio::test]
-async fn missing_vote_can_be_closed_while_a_merge_fences_the_participant() -> Result<()> {
-    abort_merge(crate::TimeConfig::Local).await
+async fn merge_freezes_the_source_until_the_matching_release() -> Result<()> {
+    abort_merge(crate::TimeConfig::Local, false).await
 }
 
-async fn abort_merge(time: crate::TimeConfig) -> Result<()> {
+#[tokio::test]
+async fn prepare_aborts_when_a_vote_races_the_drain_check() -> Result<()> {
+    abort_merge(crate::TimeConfig::Local, true).await
+}
+
+async fn abort_merge(time: crate::TimeConfig, race_prepare: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut config = test_config(root.path());
     config.time = time;
@@ -209,14 +215,55 @@ async fn abort_merge(time: crate::TimeConfig) -> Result<()> {
         let parts = crate::cross_range::plan(&ranges, &txn)?;
         let attempt = basisdb_mvcc::admission::Attempt {
             id: 1,
-            revision: clock.attempt(right.runtime.closed())?,
+            revision: clock.attempt(clock.snapshot()? + (150_000 << 11))?,
             participants: parts.keys().copied().collect(),
             fingerprint: [1; 32],
         };
-        right.call(RangeCall::Close(attempt.revision)).await?;
-        let answer = right.call(RangeCall::Status(attempt)).await?;
+        let frozen = right.runtime.closed();
+        assert!(attempt.revision > frozen);
+        assert!(right.state.read().await.readable(frozen).is_ok());
+        let vote = left
+            .call(RangeCall::Admit {
+                attempt: attempt.clone(),
+                part: parts
+                    .into_iter()
+                    .find(|(peer, _)| peer.range == left.id.0)
+                    .context("left participant")?
+                    .1,
+            })
+            .await?;
+        assert!(matches!(vote, RangeAnswer::Admitted(basisdb_mvcc::admission::Vote::Admitted)));
+        if race_prepare {
+            let reply = left.runtime.propose(KvCommand::PrepareMerge(fence.clone())).await?;
+            assert!(matches!(reply, KvApplyResult::MergeOutcome(MergeDecision::Aborted)));
+        } else {
+            crate::merge::resolve(&ranges, &right, &fence).await?;
+        }
+        assert_eq!(
+            left.state.read().await.topology.decisions.get(&fence.id),
+            Some(&MergeDecision::Aborted)
+        );
+        assert!(matches!(right.call(RangeCall::Close(attempt.revision)).await,
+            Err(error) if error.code == ErrorCode::Unavailable));
+        // A proposal already queued before the fence must also be refused at apply.
+        assert!(matches!(right.runtime.propose_at(KvCommand::Close, attempt.revision).await,
+            Err(error) if error.code == ErrorCode::Unavailable));
+        assert_eq!(right.runtime.closed(), frozen);
+        assert_eq!(right.state.read().await.cross.admitted.closed(), frozen);
+        let answer = right.call(RangeCall::Status(attempt.clone())).await?;
+        assert!(matches!(answer, RangeAnswer::Status(
+            basisdb_mvcc::admission::Status::Missing { closed }) if closed == frozen));
+        let answer = right
+            .call(RangeCall::Status(basisdb_mvcc::admission::Attempt {
+                revision: frozen.saturating_sub(1),
+                ..attempt.clone()
+            }))
+            .await?;
         assert!(matches!(answer, RangeAnswer::Decided(record)
             if record.decision == crate::cross_range::Decision::Abort));
+        left.call(RangeCall::Decide { attempt, decision: crate::cross_range::Decision::Abort })
+            .await?;
+        assert!(left.state.read().await.drained());
     }
     let committed = left.runtime.propose(KvCommand::AbortMerge { id: fence.id }).await?;
     assert!(matches!(committed, KvApplyResult::MergeOutcome(MergeDecision::Aborted)));
@@ -228,7 +275,11 @@ async fn abort_merge(time: crate::TimeConfig) -> Result<()> {
         }))
         .await?;
     assert!(matches!(replay, KvApplyResult::MergeOutcome(MergeDecision::Aborted)));
+    let frozen = right.runtime.closed();
     right.runtime.propose(KvCommand::ReleaseMerge { id: fence.id }).await?;
+    if !time.is_legacy() {
+        assert!(right.runtime.closed() > frozen);
+    }
     assert_eq!(ranges.live().count(), 2);
     let api = KvApi::new(ranges.clone());
     for key in [b"a", b"z"] {
@@ -261,6 +312,7 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
     config.time = time;
     config.durability = crate::incarnation::Durability::Stable;
     config.run_store_dir = Some(root.path().join("runs"));
+    config.online_merges = true;
     config.merge_split_bytes = Some(512 * 1024 * 1024);
     let ranges = Arc::new(Ranges::open(&config).await?);
     let driver = tokio::spawn({
@@ -298,7 +350,14 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
     };
     let mut retry = None;
     let descriptor = ranges.descriptor(ranges.first()).context("initial range")?;
-    crate::meta::schedule_split(&ranges, descriptor, b"m".to_vec()).await?;
+    let child_id = crate::meta::schedule_split(&ranges, descriptor.clone(), b"m".to_vec()).await?;
+    assert_eq!(child_id, RangeId(2));
+    assert_eq!(
+        crate::meta::schedule_split(&ranges, descriptor.clone(), b"m".to_vec()).await?,
+        child_id
+    );
+    let conflict = crate::meta::schedule_split(&ranges, descriptor, b"n".to_vec()).await;
+    assert_eq!(conflict.expect_err("conflicting split").code, ErrorCode::Aborted);
     let split_worker = tokio::spawn({
         let ranges = ranges.clone();
         async move { crate::merge::run(&ranges, 1).await }
@@ -346,7 +405,7 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
     if let Some((txn, response, token)) = retry {
         let status = api.transaction_outcome(&token).await?;
         assert_eq!(status.state.as_known(),Some(basisdb_proto::generated::basisdb::kv::v1::transaction_status_response::State::STATE_COMMITTED));
-        let replay = api.txn_apply(txn).await?;
+        let replay = api.txn_apply(txn.clone()).await?;
         assert_eq!(response.revision, replay.revision);
         let stream = watch.as_mut().context("watch was not started")?;
         let event = tokio::time::timeout(Duration::from_secs(5), stream.next())
@@ -354,6 +413,18 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
             .context("watch ended")??;
         assert_eq!(event.revision, response.revision);
         assert_eq!(event.events.len(), 2);
+        let owner = ranges.first();
+        let below = api
+            .txn_apply(TxnRequest { success: vec![put(b"zz", b"advance")], ..Default::default() })
+            .await?
+            .revision;
+        assert!(below > response.revision);
+        owner.runtime.propose(KvCommand::Compact { below }).await?;
+        assert!(owner.state.read().await.read_store().watermark() > response.revision);
+        assert_eq!(api.txn_apply(txn).await?.revision, response.revision);
+        let latest = api.range_at(range(b"a", b"zz", 0)).await?;
+        assert_eq!(latest.kvs.len(), 2);
+        assert!(latest.kvs.iter().all(|kv| kv.mod_revision == response.revision));
     }
     merge_worker.abort();
     catalog.abort();
@@ -369,6 +440,15 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Result<()> {
+    recover_after_fence(RangeId(2)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_recovers_after_the_left_leader_disappears_at_the_fence() -> Result<()> {
+    recover_after_fence(RangeId(1)).await
+}
+
+async fn recover_after_fence(lost: RangeId) -> Result<()> {
     let root = tempfile::tempdir()?;
     let cluster = super::cluster::Cluster::start_topology(root.path()).await?;
     for api in &cluster.apis {
@@ -412,7 +492,7 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
     // A fence whose reply was lost to a leader change may still have
     // committed, so the new leader's committed fence answers the retry.
     let mut attempts = 0;
-    let (right, fence) = loop {
+    let fence = loop {
         let node = leader(RangeId(2), None).await?;
         let ranges = &cluster.apis[node].ranges;
         let pair = MergePair {
@@ -425,17 +505,18 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
         };
         let source = ranges.get(RangeId(2)).context("right range")?;
         if let Some(fence) = source.state.read().await.topology.fence.clone() {
-            break (node, fence);
+            break fence;
         }
         match source.runtime.propose(KvCommand::FenceMerge { pair }).await {
-            Ok(KvApplyResult::MergeFenced(fence)) => break (node, fence),
+            Ok(KvApplyResult::MergeFenced(fence)) => break fence,
             Ok(_) => anyhow::bail!("merge fence was not committed"),
             Err(error) if moved(&error) && attempts < MOVES => attempts += 1,
             Err(error) => return Err(error.into()),
         }
     };
-    cluster.kill(right);
-    let recovered = leader(RangeId(2), Some(right)).await?;
+    let stopped = leader(lost, None).await?;
+    cluster.kill(stopped);
+    let recovered = leader(RangeId(2), Some(stopped)).await?;
     let source = cluster.apis[recovered].ranges.get(RangeId(2)).context("re-elected range")?;
     source.runtime.topology_barrier().await?;
     assert_eq!(source.state.read().await.topology.fence.as_ref(), Some(&fence));
@@ -443,13 +524,13 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
         .apis
         .iter()
         .enumerate()
-        .filter(|(node, _)| *node != right)
+        .filter(|(node, _)| *node != stopped)
         .map(|(_, api)| {
             let ranges = api.ranges.clone();
             tokio::spawn(async move { crate::merge::run(&ranges, 512 * 1024 * 1024).await })
         })
         .collect::<Vec<_>>();
-    let live_left = leader(RangeId(1), Some(right)).await?;
+    let live_left = leader(RangeId(1), Some(stopped)).await?;
     let verified = async {
         let api = &cluster.apis[live_left];
         wait_for_generation(&api.ranges, 2).await?;
@@ -466,4 +547,67 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
         let _ = task.await;
     }
     verified
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_splits_keep_every_acknowledged_value_readable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut config = test_config(&root.path().join("node"));
+    config.durability = crate::incarnation::Durability::Stable;
+    config.run_store_dir = Some(root.path().join("runs"));
+    config.online_merges = false;
+    // Each record has eight live bytes. Two rounds leave four groups of 16.
+    let threshold = 128;
+    config.merge_split_bytes = Some(threshold);
+    let ranges = Arc::new(Ranges::open(&config).await?);
+    let driver = tokio::spawn({
+        let ranges = ranges.clone();
+        async move {
+            futures_util::future::try_join_all(ranges.all().map(|r| r.runtime.clone().run())).await
+        }
+    });
+    let catalog = tokio::spawn({
+        let ranges = ranges.clone();
+        async move { crate::meta::run(&ranges).await }
+    });
+    wait_for_generation(&ranges, 1).await?;
+    wait_for_runtime_leader(&ranges.first().runtime).await?;
+    let api = KvApi::new(ranges.clone());
+    let keys: Vec<_> = (1_u32..=64).map(u32::to_be_bytes).collect();
+    let success = keys.iter().rev().map(|key| put(key, key)).collect();
+    assert!(api.txn_apply(TxnRequest { success, ..Default::default() }).await?.succeeded);
+    let worker = tokio::spawn({
+        let ranges = ranges.clone();
+        async move { crate::merge::run(&ranges, threshold).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ranges.descriptors().len() < 4 || ranges.live().count() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("waiting for automatic splits")?;
+    for group in ranges.live() {
+        wait_for_runtime_leader(&group.runtime).await?;
+    }
+    let spans = ranges.descriptors();
+    assert_eq!(spans.len(), 4);
+    for (descriptor, key) in spans.iter().skip(1).zip(keys.iter().step_by(16).skip(1)) {
+        assert_eq!(descriptor.span.start, *key);
+    }
+    for key in &keys {
+        let reply = api.range_at(range(key, b"", 0)).await?;
+        assert_eq!(reply.kvs.len(), 1);
+        assert_eq!(reply.kvs[0].value, *key);
+    }
+    worker.abort();
+    catalog.abort();
+    let _ = worker.await;
+    let _ = catalog.await;
+    for group in ranges.all() {
+        group.runtime.stop();
+    }
+    driver.await??;
+    ranges.shutdown(&config).await?;
+    Ok(())
 }

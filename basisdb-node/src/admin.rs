@@ -14,8 +14,8 @@ use basisdb_proto::generated::basisdb::admin::v1::{
     AdminService, AdminServiceClient, BumpRangeGenerationRequest, BumpRangeGenerationResponse,
     ChangeMembershipRequest, ChangeMembershipResponse, DigestRequest, DigestResponse,
     FenceRangeWritesRequest, FenceRangeWritesResponse, MembershipChange, MembershipRequest,
-    MembershipResponse, RejoinRequest, RejoinResponse, SetMembersRequest,
-    TransferLeadershipRequest, TransferLeadershipResponse,
+    MembershipResponse, RejoinRequest, RejoinResponse, SetMembersRequest, SplitRangeRequest,
+    SplitRangeResponse, TransferLeadershipRequest, TransferLeadershipResponse,
 };
 use connectrpc::client::{ClientConfig, HttpClient};
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
@@ -171,6 +171,36 @@ impl AdminService for KvApi {
         }
         let index = admit(runtime, member, raft_addr, client_addr).await?;
         Response::ok(RejoinResponse { index, ..Default::default() })
+    }
+
+    async fn split_range(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, SplitRangeRequest>,
+    ) -> ServiceResult<SplitRangeResponse> {
+        crate::versioned::validate_key(request.split_key)?;
+        if request.range_id == 0 || request.expected_generation == 0 {
+            return Err(ConnectError::invalid_argument("a data range and generation are required"));
+        }
+        let range = self.ranges.select(request.range_id)?;
+        if range.runtime.config().merge_split_bytes.is_none() {
+            return Err(ConnectError::failed_precondition("online splits require [ranges]"));
+        }
+        let meta = self
+            .ranges
+            .meta()
+            .ok_or_else(|| ConnectError::unavailable("metadata range is absent"))?;
+        meta.runtime.read_index().await?;
+        let previous = self
+            .ranges
+            .descriptor(&range)
+            .ok_or_else(|| ConnectError::unavailable("range directory is not ready"))?;
+        if previous.generation != request.expected_generation {
+            return Err(ConnectError::aborted("the data range generation changed"));
+        }
+        let child =
+            crate::meta::schedule_split(&self.ranges, previous, request.split_key.to_vec()).await?;
+        Response::ok(SplitRangeResponse { child_range_id: child.0, ..Default::default() })
     }
 
     async fn bump_range_generation(

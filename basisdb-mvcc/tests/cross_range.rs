@@ -94,6 +94,24 @@ fn future_and_compacted_refusals_stay_final() -> Result<(), AdmissionError> {
 }
 
 #[test]
+fn replay_after_retiring_a_decision_cannot_recreate_its_intent() -> Result<(), AdmissionError> {
+    let mut log = Admissions::default();
+    let attempt = attempt(2);
+    let local = participant(0);
+    assert_eq!(log.admit(attempt.clone(), 1, local, request(5))?, Vote::Admitted);
+    log.close(REVISION + 1)?;
+    assert!(log.release(&attempt)?.is_some());
+    log.forget(&attempt)?;
+    let replay = Admission { watermark: REVISION + 1, ..request(5) };
+    assert_eq!(
+        log.admit(attempt.clone(), REVISION + 2, local, replay)?,
+        Vote::Refused(Refusal::Late { closed: REVISION + 1 })
+    );
+    assert!(log.pending(&attempt)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn missing_or_stale_participant_never_votes() {
     let attempt = attempt(2);
     let mut statuses = BTreeMap::from([
