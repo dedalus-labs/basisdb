@@ -13,6 +13,8 @@
 #   $1         Seconds of workload, default 60.
 #   BASISDB_TLS   Set to 1 to exercise mutual TLS on both node ports.
 #   WORKLOAD   register (default) or append, as singleton_driver_jepsen takes.
+#   BASISDB_CROSS_RANGE   Overrides the timestamped split layout, which append
+#                        otherwise enables by default.
 set -euo pipefail
 
 # The directory that holds this script, build.sh and the Compose config.
@@ -20,6 +22,11 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly HERE
 
 readonly SECONDS_OF_WORKLOAD=${1:-60}
+# List-append exercises transactions across ranges. The register workload
+# still runs on the compatibility layout unless the caller overrides it.
+if [[ "${WORKLOAD:-register}" == append ]]; then
+  export BASISDB_CROSS_RANGE="${BASISDB_CROSS_RANGE:-1}"
+fi
 
 # Compose scoped to a project of its own, so cleanup removes only this run.
 COMPOSE=(docker compose -p "basisdb-jepsen-$$" -f "$HERE/config/docker-compose.yaml")

@@ -5,14 +5,17 @@
 
 """Transfers guarded by a document field preserve the total balance."""
 
+import os
+
 import hegel
 import properties
 from hegel import generators
 from kv import Unavailable, replicas
-from versioned import b64, run, txn
+from versioned import b64, progress, run, txn
 
 ACCOUNTS = [b"bank/a", b"bank/b"]
 OPENING_BALANCE = 100
+CROSS_RANGE = os.environ.get("BASISDB_CROSS_RANGE") == "1"
 
 
 def put(key: bytes, balance: int) -> dict[str, object]:
@@ -72,6 +75,12 @@ class BankRules:
                 ],
             }), ACCOUNTS[0])
             after = run(start, balances, ACCOUNTS[0])
+            if CROSS_RANGE:
+                owners = run(
+                    start, lambda url: {progress(url, key).range_id for key in ACCOUNTS},
+                    ACCOUNTS[0],
+                )
+                properties.always(len(owners) == 2, "The bank accounts span ranges", {})
         except Unavailable:
             return
         properties.always(

@@ -50,6 +50,12 @@ class Progress(NamedTuple):
     watermark: int
     installs: int
     uptime_ms: int
+    resolved: int = 0
+
+    @property
+    def snapshot(self) -> int:
+        """The latest resolved timestamp, or the applied legacy revision."""
+        return self.resolved or self.applied
 
 
 def b64(data: bytes) -> str:
@@ -80,6 +86,7 @@ def progress(url: str, key: bytes = b"") -> Progress:
         watermark=int(entry.get("compactionWatermark", 0)),
         installs=int(entry.get("snapshotsInstalled", 0)),
         uptime_ms=int(status.get("uptimeMs", 0)),
+        resolved=int(entry.get("resolvedRevision", 0)),
     )
 
 

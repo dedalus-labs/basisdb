@@ -18,25 +18,25 @@ services:
     <<: *node
     networks:
       default: {ipv4_address: 10.237.0.11}
-    environment: {BASISDB_NODE: "1"}
+    environment: {BASISDB_NODE: "1", BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
     volumes: [./node-1.toml:/etc/basisdb.toml:ro, node-1:/data, knobs:/knobs:ro]
   node-2:
     <<: *node
     networks:
       default: {ipv4_address: 10.237.0.12}
-    environment: {BASISDB_NODE: "2"}
+    environment: {BASISDB_NODE: "2", BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
     volumes: [./node-2.toml:/etc/basisdb.toml:ro, node-2:/data, knobs:/knobs:ro]
   node-3:
     <<: *node
     networks:
       default: {ipv4_address: 10.237.0.13}
-    environment: {BASISDB_NODE: "3"}
+    environment: {BASISDB_NODE: "3", BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
     volumes: [./node-3.toml:/etc/basisdb.toml:ro, node-3:/data, knobs:/knobs:ro]
   node-4:
     <<: *node
     networks:
       default: {ipv4_address: 10.237.0.14}
-    environment: {BASISDB_NODE: "4"}
+    environment: {BASISDB_NODE: "4", BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
     volumes: [./node-4.toml:/etc/basisdb.toml:ro, node-4:/data, knobs:/knobs:ro]
   driver:
     image: basisdb-test/driver:${BASISDB_IMAGE_TAG:-local}
@@ -47,12 +47,14 @@ services:
       args: {NODE_IMAGE: "basisdb-test/node:${BASISDB_IMAGE_TAG:-local}"}
     volumes: [knobs:/knobs]
     environment:
+      BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"
       BASISDB_NODES: http://10.237.0.11:19090,http://10.237.0.12:19090,http://10.237.0.13:19090,http://10.237.0.14:19090
   jepsen:
     image: basisdb-test/jepsen:${BASISDB_IMAGE_TAG:-local}
     platform: linux/amd64
     container_name: bdb-jepsen
     hostname: jepsen
+    environment: {BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
     build: ../../jepsen
 
 volumes:

@@ -80,11 +80,11 @@ class CheckRules:
             at = run(0, lambda url: progress(url, key), key)
         except Unavailable:
             return
-        if at.applied == 0:
+        if at.snapshot == 0:
             return
-        revision = at.applied
+        revision = at.snapshot
         if case.draw(generators.weighted_booleans(0.5)):
-            revision = case.draw(generators.integers(max(at.watermark, 1), at.applied))
+            revision = case.draw(generators.integers(max(at.watermark, 1), at.snapshot))
         digests = agree(revision, range_id)
         if len(digests) > 1:
             check_agreement(revision, digests, "Replicas are compared at a revision")
@@ -124,9 +124,9 @@ class CheckRules:
         limit = case.draw(generators.integers(1, MAX_HISTORY_KEYS))
         try:
             at = progress(url, start)
-            if at.applied == 0:
+            if at.snapshot == 0:
                 return
-            revision = case.draw(generators.integers(max(at.watermark, 1), at.applied))
+            revision = case.draw(generators.integers(max(at.watermark, 1), at.snapshot))
             # Each range numbers its own revisions, so the read stays in start's range.
             _, end = span(url, start)
             kvs = range_at(url, start, end or EVERY_KEY, revision, limit).get("kvs", [])
