@@ -290,6 +290,15 @@ async fn split_bootstraps_a_new_group_then_the_small_children_merge() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Result<()> {
+    recover_after_fence(RangeId(2)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_recovers_after_the_left_leader_disappears_at_the_fence() -> Result<()> {
+    recover_after_fence(RangeId(1)).await
+}
+
+async fn recover_after_fence(lost: RangeId) -> Result<()> {
     let root = tempfile::tempdir()?;
     let cluster = super::cluster::Cluster::start_topology(root.path()).await?;
     for api in &cluster.apis {
@@ -333,7 +342,7 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
     // A fence whose reply was lost to a leader change may still have
     // committed, so the new leader's committed fence answers the retry.
     let mut attempts = 0;
-    let (right, fence) = loop {
+    let fence = loop {
         let node = leader(RangeId(2), None).await?;
         let ranges = &cluster.apis[node].ranges;
         let pair = MergePair {
@@ -346,17 +355,18 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
         };
         let source = ranges.get(RangeId(2)).context("right range")?;
         if let Some(fence) = source.state.read().await.topology.fence.clone() {
-            break (node, fence);
+            break fence;
         }
         match source.runtime.propose(KvCommand::FenceMerge { pair }).await {
-            Ok(KvApplyResult::MergeFenced(fence)) => break (node, fence),
+            Ok(KvApplyResult::MergeFenced(fence)) => break fence,
             Ok(_) => anyhow::bail!("merge fence was not committed"),
             Err(error) if moved(&error) && attempts < MOVES => attempts += 1,
             Err(error) => return Err(error.into()),
         }
     };
-    cluster.kill(right);
-    let recovered = leader(RangeId(2), Some(right)).await?;
+    let stopped = leader(lost, None).await?;
+    cluster.kill(stopped);
+    let recovered = leader(RangeId(2), Some(stopped)).await?;
     let source = cluster.apis[recovered].ranges.get(RangeId(2)).context("re-elected range")?;
     source.runtime.topology_barrier().await?;
     assert_eq!(source.state.read().await.topology.fence.as_ref(), Some(&fence));
@@ -364,13 +374,13 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
         .apis
         .iter()
         .enumerate()
-        .filter(|(node, _)| *node != right)
+        .filter(|(node, _)| *node != stopped)
         .map(|(_, api)| {
             let ranges = api.ranges.clone();
             tokio::spawn(async move { crate::merge::run(&ranges, 512 * 1024 * 1024).await })
         })
         .collect::<Vec<_>>();
-    let live_left = leader(RangeId(1), Some(right)).await?;
+    let live_left = leader(RangeId(1), Some(stopped)).await?;
     let verified = async {
         let api = &cluster.apis[live_left];
         wait_for_generation(&api.ranges, 2).await?;
