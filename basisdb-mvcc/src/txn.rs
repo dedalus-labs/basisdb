@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -286,54 +286,62 @@ fn order_numbers(int: i64, float: f64) -> Ordering {
     int.cmp(&truncated).then_with(|| whole.total_cmp(&float))
 }
 
-/// A half-open interval over key positions. The position immediately
-/// after a key precedes every proper extension, including a trailing NUL.
+/// A boundary in byte order. Both sides of a key precede every proper
+/// extension of that key, including one with a trailing NUL.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cut<'a> {
     First,
-    Key(&'a [u8], bool),
+    Key { key: &'a [u8], after: bool },
     Last,
 }
 
-/// For each start, keep the furthest end seen up to that start. Searching
-/// this prefix maximum handles overlapping and nested deletes without a
-/// quadratic pass over all writes. Visit puts in the original order so the
-/// first conflicting key is independent of the index.
-struct Deletes<'a>(Vec<(Cut<'a>, Cut<'a>)>);
+/// Sorted, disjoint spans for conflict checks. Execution keeps the original
+/// deletes because each one reports its own count.
+struct Deletes<'a>(Vec<Range<Cut<'a>>>);
 
 impl<'a> Deletes<'a> {
     fn new(ops: &'a [Op]) -> Self {
         use Cut::{First, Key, Last};
+
+        // Half-open spans let us merge touching boundaries without losing a
+        // gap when both deletes exclude the same key.
         let mut spans = Vec::new();
         for op in ops {
             let Op::DeleteRange { keys: (start, end) } = op else { continue };
             let lo = match start {
-                Bound::Included(key) => Key(key, false),
-                Bound::Excluded(key) => Key(key, true),
+                Bound::Included(key) => Key { key, after: false },
+                Bound::Excluded(key) => Key { key, after: true },
                 Bound::Unbounded => First,
             };
             let hi = match end {
-                Bound::Included(key) => Key(key, true),
-                Bound::Excluded(key) => Key(key, false),
+                Bound::Included(key) => Key { key, after: true },
+                Bound::Excluded(key) => Key { key, after: false },
                 Bound::Unbounded => Last,
             };
             if lo < hi {
-                spans.push((lo, hi));
+                spans.push(lo..hi);
             }
         }
-        spans.sort_unstable();
-        let mut furthest = First;
-        for (_, end) in &mut spans {
-            furthest = furthest.max(*end);
-            *end = furthest;
-        }
+
+        // In start order only the last retained span can overlap the next.
+        // dedup_by drops its first argument, so extend the second in place.
+        spans.sort_unstable_by_key(|span| span.start);
+        spans.dedup_by(|next, kept| {
+            if next.start > kept.end {
+                return false;
+            }
+            kept.end = kept.end.max(next.end);
+            true
+        });
         Self(spans)
     }
 
     fn contains(&self, key: &[u8]) -> bool {
-        let point = Cut::Key(key, false);
-        let i = self.0.partition_point(|&(start, _)| start <= point);
-        i > 0 && point < self.0[i - 1].1
+        let point = Cut::Key { key, after: false };
+        // Disjoint spans also have sorted ends. Only the first span ending
+        // past the key can contain it.
+        let i = self.0.partition_point(|span| span.end <= point);
+        self.0.get(i).is_some_and(|span| span.start <= point)
     }
 }
 
@@ -342,6 +350,7 @@ impl<'a> Deletes<'a> {
 pub fn check_writes(ops: &[Op]) -> Result<(), Conflict> {
     let deletes = Deletes::new(ops);
     let mut puts = HashSet::with_capacity(ops.len());
+    // Preserve write order so we report the first conflicting key.
     for op in ops {
         let (Op::Put { key, .. }
         | Op::Atomic { key, .. }
@@ -460,4 +469,25 @@ pub fn needs_resolution(ops: &[Op]) -> bool {
                 | Op::PutRefPatched { .. }
         )
     })
+}
+
+/// Overlap and contact form one span, but two open ends leave a key uncovered.
+#[test]
+fn delete_union_preserves_excluded_boundaries() {
+    use Bound::{Excluded, Included, Unbounded};
+
+    let ops = [
+        Op::DeleteRange { keys: (Excluded(b"m".to_vec()), Unbounded) },
+        Op::DeleteRange { keys: (Included(b"b".to_vec()), Excluded(b"h".to_vec())) },
+        Op::DeleteRange { keys: (Unbounded, Excluded(b"b".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"c".to_vec()), Included(b"d".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"g".to_vec()), Excluded(b"m".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"m".to_vec()), Excluded(b"m".to_vec())) },
+    ];
+    let deletes = Deletes::new(&ops);
+    assert_eq!(deletes.0.len(), 2);
+    assert!(deletes.contains(b"b"));
+    assert!(deletes.contains(b"f"));
+    assert!(!deletes.contains(b"m"));
+    assert!(deletes.contains(b"m\0"));
 }

@@ -170,6 +170,24 @@ fn large_branch_conflict_detection_is_exact(tc: TestCase) {
     }
 }
 
+/// Only the conflict index may merge deletes. Each operation reports the
+/// rows still visible when its turn arrives, even in reverse key order.
+#[test]
+fn overlapping_deletes_keep_individual_counts() -> Result<(), Conflict> {
+    use basisdb_mvcc::Response::DeleteRange;
+    let store = Store::new();
+    let success = (0..5).map(|i| Op::Put { key: key(i), value: Value::Null }).collect();
+    store.apply(1, Txn { success, ..Txn::default() }, Events::Skip)?;
+
+    let delete =
+        |lo, hi| Op::DeleteRange { keys: (Bound::Included(key(lo)), Bound::Excluded(key(hi))) };
+    let success = vec![delete(2, 5), delete(0, 4), delete(1, 3)];
+    let applied = store.apply(2, Txn { success, ..Txn::default() }, Events::Collect)?;
+    assert_eq!(applied.responses, [3, 2, 0].map(|deleted| DeleteRange { deleted }));
+    assert_eq!(applied.events.len(), 5);
+    Ok(())
+}
+
 /// A shorter nested delete cannot shorten an earlier delete. Even with
 /// overlapping bounds, conflicts are reported in the original write order.
 #[test]
