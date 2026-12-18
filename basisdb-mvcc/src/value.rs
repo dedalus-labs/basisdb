@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// A document value. Its order is the variant order, then the contents.
+use crate::Decimal;
+
+/// A document value. Its Rust order is the variant order, then the contents.
+/// New variants append because postcard encodes the variant index.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Value {
     Null,
@@ -22,6 +25,7 @@ pub enum Value {
     Bytes(Vec<u8>),
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
+    Decimal(Decimal),
 }
 
 /// An `f64` with a total order: negative NaN, negative numbers, -0, +0,
@@ -102,6 +106,8 @@ pub enum JsonError {
     NonFinite(f64),
     #[error("Bytes have no JSON form.")]
     Bytes,
+    #[error("Decimal has no lossless JSON conversion.")]
+    Decimal,
 }
 
 impl Value {
@@ -112,6 +118,7 @@ impl Value {
             Value::Null => 0,
             Value::Bool(_) => 1,
             Value::Int(_) | Value::Float(_) => 8,
+            Value::Decimal(decimal) => decimal.payload_bytes(),
             Value::Str(text) => text.len(),
             Value::Bytes(bytes) => bytes.len(),
             Value::List(items) => items.iter().map(Value::payload_bytes).sum(),
@@ -225,6 +232,7 @@ impl Value {
             Value::Bytes(_) => "bytes",
             Value::List(_) => "a list",
             Value::Map(_) => "a map",
+            Value::Decimal(_) => "a decimal",
         }
     }
 
@@ -263,6 +271,7 @@ impl Value {
                 .ok_or(JsonError::NonFinite(f.0))?,
             Value::Str(s) => serde_json::Value::String(s.clone()),
             Value::Bytes(_) => return Err(JsonError::Bytes),
+            Value::Decimal(_) => return Err(JsonError::Decimal),
             Value::List(items) => serde_json::Value::Array(
                 items.iter().map(Value::to_json).collect::<Result<_, _>>()?,
             ),

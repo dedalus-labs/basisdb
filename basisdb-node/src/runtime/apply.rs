@@ -215,7 +215,7 @@ impl Applier {
             index,
             command,
             self.runs.as_mut().map(|runs| &mut runs.engine),
-        ));
+        ))?;
         if let Err(error) = &applied.result
             && error.source_arc().is_some_and(|source| source.is::<basisdb_storage::Error>())
         {
@@ -323,12 +323,10 @@ async fn apply_entry(
     index: LogIndex,
     command: &Command,
     engine: Option<&mut basisdb_storage::Engine>,
-) -> Applied {
+) -> Result<Applied, RuntimeError> {
     let before = state.read_store().applied();
-    let Ok(entry) = postcard::from_bytes::<KvEntry>(&command.0) else {
-        let result = Err(ConnectError::internal("invalid Raft command payload"));
-        return Applied { before, after: before, route: None, result };
-    };
+    let entry = postcard::from_bytes::<KvEntry>(&command.0)
+        .map_err(|source| RuntimeError::CommandCodec { index, source })?;
     let route = match &entry.command {
         KvCommand::SetPeer { slot, raft_addr, client_addr, .. } => {
             Some((*slot, *raft_addr, *client_addr))
@@ -336,5 +334,19 @@ async fn apply_entry(
         _ => None,
     };
     let result = state.apply_command(index, entry, engine).await;
-    Applied { before, after: state.read_store().applied(), route, result }
+    Ok(Applied { before, after: state.read_store().applied(), route, result })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, KvState, RuntimeError, apply_entry};
+
+    #[tokio::test]
+    async fn an_unknown_committed_command_stops_apply() {
+        let mut state = KvState::new();
+        let command = Command(vec![0, 0x7f]);
+        let result = apply_entry(&mut state, 1, &command, None).await;
+        assert!(matches!(result, Err(RuntimeError::CommandCodec { index: 1, .. })));
+        assert_eq!(state.applied, 0);
+    }
 }

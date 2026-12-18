@@ -12,6 +12,7 @@
 //! applying log entry. One applier writes a `Store` while any number of
 //! threads read it.
 
+pub mod decimal;
 pub mod export;
 pub mod json_update;
 pub mod mutation;
@@ -21,11 +22,13 @@ mod sweep;
 pub mod txn;
 pub mod value;
 
+pub use decimal::{Decimal, DecimalError};
 pub use export::{Exported, ImportError};
 pub use mutation::{MAX_VALUE_BYTES, Mutation};
 pub use pin::{Pin, SharedPin};
 pub use store::{Event, Events, KeyValue, Page, Record, Store, Version, VersionError};
 pub use txn::{
-    Compare, CompareResult, Conflict, KeyRange, KeyRef, Op, Response, Target, Txn, TxnOutcome,
+    Compare, CompareMode, CompareResult, Conflict, KeyRange, KeyRef, Op, Response, Target, Txn,
+    TxnOutcome,
 };
 pub use value::{JsonError, OrderedF64, PathError, PathSeg, Value};

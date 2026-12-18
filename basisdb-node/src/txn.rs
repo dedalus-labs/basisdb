@@ -15,8 +15,8 @@ use std::ops::Bound;
 use basisdb_mvcc::json_update::{JsonCheck, JsonMaximum, JsonUpdate};
 use basisdb_mvcc::txn::{ValuePatch, check_refs};
 use basisdb_mvcc::{
-    Compare, CompareResult, KeyRange, KeyRef, MAX_VALUE_BYTES, Mutation, Op, Response, Target, Txn,
-    Value,
+    Compare, CompareMode, CompareResult, KeyRange, KeyRef, MAX_VALUE_BYTES, Mutation, Op, Response,
+    Target, Txn, Value,
 };
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::compare::TargetUnion;
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::op::Request;
@@ -356,7 +356,7 @@ impl KvApi {
         let range = self.ranges.for_keys(&txn.key_ranges())?;
         admit_puts(range, put_bytes).await?;
         let command =
-            KvCommand::Txn { client_id: request.client_id, sequence: request.sequence, txn };
+            KvCommand::TxnSpec07 { client_id: request.client_id, sequence: request.sequence, txn };
         match range.runtime.propose(command).await? {
             KvApplyResult::Txn(response) => Ok(response),
             _ => Err(ConnectError::internal("Raft txn command mismatch")),
@@ -374,6 +374,7 @@ impl KvState {
         sequence: u64,
         command: TxnCommand,
         engine: Option<&mut Engine>,
+        mode: CompareMode,
     ) -> Result<KvApplyResult, ConnectError> {
         let request = (client_id != 0).then(|| MutationRequest::Txn(command.clone()));
         if let Some(request) = &request {
@@ -389,7 +390,7 @@ impl KvState {
         let before = store.applied();
         let previous =
             [previous_keys(&txn.success, &success), previous_keys(&txn.failure, &failure)];
-        let outcome = self.apply_operations(index, txn, engine).await?;
+        let outcome = self.apply_operations(index, txn, engine, mode).await?;
         let (reports, previous) =
             if outcome.succeeded { (success, &previous[0]) } else { (failure, &previous[1]) };
         let mut responses = Vec::with_capacity(reports.len());

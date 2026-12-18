@@ -5,11 +5,13 @@
 
 //! Bounded conversions between document values and the public transaction API.
 
-use basisdb_mvcc::{MAX_VALUE_BYTES, OrderedF64, PathSeg, Value};
+use basisdb_mvcc::{Decimal, MAX_VALUE_BYTES, OrderedF64, PathSeg, Value};
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::{
     path_segment::Step, typed_value::Kind,
 };
-use basisdb_proto::generated::basisdb::kv::v1::{PathSegment, TypedValue, ValueList, ValueMap};
+use basisdb_proto::generated::basisdb::kv::v1::{
+    DecimalValue, PathSegment, TypedValue, ValueList, ValueMap,
+};
 use connectrpc::ConnectError;
 
 /// Bound recursive values and field lookups independently of request byte limits.
@@ -83,6 +85,16 @@ fn decode(wire: &TypedValue, depth: usize, size: &mut usize) -> Result<Value, Co
             }
             Value::Map(fields)
         }
+        Some(Kind::DecimalValue(decimal)) => {
+            *size += decimal.coefficient.len();
+            if *size > MAX_VALUE_BYTES {
+                return Err(ConnectError::invalid_argument("typed value exceeds size limit"));
+            }
+            Value::Decimal(
+                Decimal::new(decimal.coefficient.clone(), decimal.scale)
+                    .map_err(|error| ConnectError::invalid_argument(error.to_string()))?,
+            )
+        }
         None => return Err(ConnectError::invalid_argument("typed value has no kind")),
     };
     if *size > MAX_VALUE_BYTES {
@@ -99,6 +111,11 @@ pub(crate) fn wire_value(value: Value) -> TypedValue {
         Value::Float(value) => Kind::FloatValue(value.get()),
         Value::Str(value) => Kind::StringValue(value),
         Value::Bytes(value) => Kind::BytesValue(value),
+        Value::Decimal(decimal) => Kind::DecimalValue(Box::new(DecimalValue {
+            coefficient: decimal.coefficient().to_owned(),
+            scale: decimal.scale(),
+            ..Default::default()
+        })),
         Value::List(values) => Kind::ListValue(Box::new(ValueList {
             values: values.into_iter().map(wire_value).collect(),
             ..Default::default()

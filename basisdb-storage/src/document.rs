@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use basisdb_mvcc::{OrderedF64, Value};
+use basisdb_mvcc::{Decimal, OrderedF64, Value};
 
 use crate::codec::{Reader, put_bytes, put_varint};
 use crate::error::Corruption;
@@ -41,6 +41,11 @@ pub(crate) fn encode(out: &mut Vec<u8>, value: &Value) {
             for item in items {
                 encode(out, item);
             }
+        }
+        Value::Decimal(decimal) => {
+            out.push(8);
+            out.extend_from_slice(&decimal.scale().to_be_bytes());
+            put_bytes(out, decimal.coefficient().as_bytes());
         }
         Value::Map(fields) => {
             out.push(7);
@@ -82,6 +87,10 @@ fn decode_at(reader: &mut Reader<'_>, depth: usize) -> Result<Value, Corruption>
             }
             Value::Map(fields)
         }
+        8 => {
+            let scale = reader.u64("decimal scale")?.cast_signed();
+            Value::Decimal(Decimal::new(text(reader)?, scale).map_err(Corruption::Decimal)?)
+        }
         other => return Err(Corruption::Tag { what: "document", found: other }),
     })
 }
@@ -89,4 +98,41 @@ fn decode_at(reader: &mut Reader<'_>, depth: usize) -> Result<Value, Corruption>
 fn text(reader: &mut Reader<'_>) -> Result<String, Corruption> {
     let bytes = reader.bytes("string")?;
     String::from_utf8(bytes.to_vec()).map_err(|_| Corruption::Utf8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Corruption, Decimal, Reader, Value, decode, encode};
+
+    #[test]
+    fn document_tags_only_append() -> Result<(), Corruption> {
+        let original: [&[u8]; 8] = [
+            &[0],
+            &[1, 1],
+            &[2, 0, 0, 0, 0, 0, 0, 0, 42],
+            &[3, 128, 0, 0, 0, 0, 0, 0, 0],
+            &[4, 1, b'x'],
+            &[5, 1, 255],
+            &[6, 1, 0],
+            &[7, 0],
+        ];
+        for bytes in original {
+            let mut encoded = Vec::new();
+            encode(&mut encoded, &decode(&mut Reader::new(bytes))?);
+            assert_eq!(encoded, bytes);
+        }
+        let bytes = [8, 0, 0, 0, 0, 0, 0, 0, 2, 3, b'1', b'0', b'0'];
+        let decimal = Value::Decimal(Decimal::new("100".into(), 2).map_err(Corruption::Decimal)?);
+        assert_eq!(decode(&mut Reader::new(&bytes))?, decimal);
+        let mut encoded = Vec::new();
+        encode(&mut encoded, &decimal);
+        assert_eq!(encoded, bytes);
+        assert!(matches!(
+            decode(&mut Reader::new(&bytes[..bytes.len() - 1])),
+            Err(Corruption::Truncated { .. })
+        ));
+        let invalid = [8, 0, 0, 0, 0, 0, 0, 0, 0, 1, b'x'];
+        assert!(matches!(decode(&mut Reader::new(&invalid)), Err(Corruption::Decimal(_))));
+        Ok(())
+    }
 }

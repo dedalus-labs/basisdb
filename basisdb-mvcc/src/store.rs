@@ -20,7 +20,7 @@ use crossbeam_skiplist::SkipMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::txn::{self, Compare, Conflict, Op, Response, Txn, TxnOutcome};
+use crate::txn::{self, Compare, CompareMode, Conflict, Op, Response, Txn, TxnOutcome};
 use crate::value::Value;
 
 /// On one Raft range this is the applying log index.
@@ -130,6 +130,17 @@ impl Store {
         txn: Txn,
         events: Events,
     ) -> Result<TxnOutcome, Conflict> {
+        self.apply_with_mode(version, txn, events, CompareMode::Spec07)
+    }
+
+    /// Apply using the comparison rules recorded by the replicated command.
+    pub fn apply_with_mode(
+        &self,
+        version: Version,
+        txn: Txn,
+        events: Events,
+        mode: CompareMode,
+    ) -> Result<TxnOutcome, Conflict> {
         #[cfg(debug_assertions)]
         let _applier = Applier::enter(&self.applying);
         let last = self.applied.load(Ordering::Relaxed);
@@ -143,7 +154,7 @@ impl Store {
         // Every compare runs, so whether a transaction is refused never depends on compare order.
         let mut succeeded = true;
         for compare in &txn.compares {
-            succeeded &= self.holds(compare, last)?;
+            succeeded &= self.holds(compare, last, mode)?;
         }
         let ops = if succeeded { txn.success } else { txn.failure };
         let (ops, replies) = if txn::needs_resolution(&ops) {
@@ -205,15 +216,15 @@ impl Store {
         Ok(())
     }
 
-    fn holds(&self, compare: &Compare, at: Version) -> Result<bool, Conflict> {
+    fn holds(&self, compare: &Compare, at: Version, mode: CompareMode) -> Result<bool, Conflict> {
         let mut matched = false;
         let mut held = true;
         for entry in self.newest(versioned(&compare.keys), at) {
             let Some(record) = entry.value() else { continue };
             matched = true;
-            held &= compare.holds(Some((entry.key().1.0, record)))?;
+            held &= compare.holds_with_mode(Some((entry.key().1.0, record)), mode)?;
         }
-        if matched { Ok(held) } else { compare.holds(None) }
+        if matched { Ok(held) } else { compare.holds_with_mode(None, mode) }
     }
 
     fn execute(&self, op: Op, version: Version, events: &mut Option<Vec<Event>>) -> Response {

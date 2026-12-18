@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use basisdb_mvcc::{Conflict, Store, Txn, TxnOutcome, VersionError};
+use basisdb_mvcc::{CompareMode, Conflict, Store, Txn, TxnOutcome, VersionError};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactResponse, DeleteResponse, PutResponse, RegisterSessionResponse, TxnResponse,
 };
@@ -69,7 +69,7 @@ pub(crate) enum KvCommand {
         table: String,
         lines: Vec<String>,
     },
-    /// A versioned transaction; a nonzero `client_id` makes its retries return the first result.
+    /// A committed transaction that uses legacy value comparisons.
     Txn {
         client_id: u64,
         sequence: u64,
@@ -85,6 +85,13 @@ pub(crate) enum KvCommand {
         start: Vec<u8>,
         end: Option<Vec<u8>>,
         retain_ms: u64,
+    },
+    /// A transaction using spec 07 comparison rules.
+    /// Keep this separate so retained commands replay with their original rules.
+    TxnSpec07 {
+        client_id: u64,
+        sequence: u64,
+        txn: TxnCommand,
     },
 }
 
@@ -215,7 +222,10 @@ impl KvState {
                 self.apply_ingest(index, client_id, sequence, table, lines)
             }
             KvCommand::Txn { client_id, sequence, txn } => {
-                self.apply_txn(index, client_id, sequence, txn, engine).await
+                self.apply_txn(index, client_id, sequence, txn, engine, CompareMode::Legacy).await
+            }
+            KvCommand::TxnSpec07 { client_id, sequence, txn } => {
+                self.apply_txn(index, client_id, sequence, txn, engine, CompareMode::Spec07).await
             }
             KvCommand::Compact { below } => self.apply_compact(below, engine),
             KvCommand::ExpirePrefix { mut prefix, start, end, retain_ms } => {
@@ -243,11 +253,17 @@ impl KvState {
         index: LogIndex,
         txn: Txn,
         engine: Option<&mut Engine>,
+        mode: CompareMode,
     ) -> Result<TxnOutcome, ConnectError> {
         let events = self.changes.events();
         match engine {
-            Some(engine) => engine.apply(index, txn, events).await.map_err(storage_error),
-            None => self.store.apply(index, txn, events).map_err(|error| conflict_error(&error)),
+            Some(engine) => {
+                engine.apply_with_mode(index, txn, events, mode).await.map_err(storage_error)
+            }
+            None => self
+                .store
+                .apply_with_mode(index, txn, events, mode)
+                .map_err(|error| conflict_error(&error)),
         }
     }
 
