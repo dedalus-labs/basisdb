@@ -6,8 +6,10 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -36,6 +38,9 @@ REGRESSION = (
 HOST = "127.0.0.1"
 SEEDS = 200
 STEPS = 60
+ATTEMPTS = 3
+# The node logs this once every listener is bound.
+SERVING = "serving BasisDB KV API"
 
 
 def corpus(tmp: Path) -> Path:
@@ -61,40 +66,149 @@ def corpus(tmp: Path) -> Path:
     return tmp / regress
 
 
+def free_ports(count: int) -> list[str]:
+    """Ports the OS just reported free. Another process can still take one
+    before a server binds it, so each caller retries its startup."""
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for s in sockets:
+            s.bind((HOST, 0))
+        return [str(s.getsockname()[1]) for s in sockets]
+
+
+def in_use(log: Path) -> bool:
+    """Whether a server's log says a port it wanted was taken."""
+    text = " ".join(log.read_text(errors="replace").split()).lower()
+    return "address already in use" in text
+
+
+def stop(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # Also when the grace period is interrupted.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def start_postgres(tmp: Path, ctl: list[str | Path], env: dict[str, str]) -> str:
+    """Start PostgreSQL, retrying only when its port was taken."""
+    halt = [*ctl, "-m", "immediate", "stop"]
+    for attempt in range(ATTEMPTS):
+        (port, log) = (free_ports(1)[0], tmp / f"pg-{attempt}.log")
+        try:
+            started = subprocess.run(
+                [*ctl, "-l", log, "-o", f"-k {tmp} -h {HOST} -p {port}", "start"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                check=False,
+                timeout=120,
+            )
+        except BaseException:
+            subprocess.run(halt, env=env, capture_output=True, check=False)
+            raise
+        if started.returncode == 0:
+            return port
+        # pg_ctl -w can give up while the postmaster is still starting.
+        subprocess.run(halt, env=env, capture_output=True, check=False)
+        if not in_use(log):
+            raise RuntimeError(f"PostgreSQL failed to start. See {log}")
+    raise RuntimeError(f"PostgreSQL found no free port in {ATTEMPTS} attempts")
+
+
+def ready(proc: subprocess.Popen, target: dict[str, str], log: Path) -> bool:
+    """True once the node has bound its ports and answers SQL, false if it
+    exits first. The node logs SERVING only after every bind succeeds, so an
+    answer before then may come from another process on a taken port."""
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            ping = subprocess.run(
+                ["psql", "-XwAt", "-c", "SELECT 1"],
+                text=True,
+                errors="replace",
+                capture_output=True,
+                env=target,
+                check=False,
+                timeout=5,
+            )
+            answered = ping.returncode == 0 and ping.stdout.strip() == "1"
+            why = ping.stderr
+        except subprocess.TimeoutExpired:
+            # A stalled answer may come from whatever holds a taken port.
+            answered, why = False, "SELECT 1 timed out"
+        if proc.poll() is not None or in_use(log):
+            return False
+        if answered and SERVING in log.read_text(errors="replace"):
+            return True
+        if time.monotonic() >= deadline:
+            raise RuntimeError("BasisDB SQL failed readiness: " + why)
+        time.sleep(0.1)
+
+
+def start_basis(
+    tmp: Path, bdb: Path, env: dict[str, str]
+) -> tuple[subprocess.Popen, dict[str, str]]:
+    """Start a ready node, retrying only when one of its ports was taken.
+    Each attempt has fresh ports, configuration, data and log."""
+    for attempt in range(ATTEMPTS):
+        client, raft, sql = free_ports(3)
+        cfg = tmp / f"cluster-{attempt}"
+        subprocess.run(
+            [
+                bdb,
+                "init",
+                "--cluster",
+                "qualification",
+                "--host",
+                HOST,
+                "--client-port",
+                client,
+                "--raft-port",
+                raft,
+                "--data-dir",
+                tmp / f"data-{attempt}",
+                "--out",
+                cfg,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        node = cfg / "node-1.toml"
+        node.write_text(node.read_text().replace("[node]", f"[node]\nsql_port = {sql}"))
+        if tomllib.loads(node.read_text())["node"]["sql_port"] != int(sql):
+            raise RuntimeError("SQL listener was not configured")
+        token = tomllib.loads((cfg / "tokens.toml").read_text())["client_token"]
+        target = {**env, "PGPORT": sql, "PGPASSWORD": token}
+        log = tmp / f"bdb-{attempt}.log"
+        with log.open("w") as stream:
+            proc = subprocess.Popen(
+                [bdb, "start", "--config", node],
+                cwd=tmp,
+                env=env,
+                stdout=stream,
+                stderr=stream,
+            )
+        try:
+            if ready(proc, target, log):
+                return proc, target
+        except BaseException:
+            stop(proc)
+            raise
+        stop(proc)
+        if not in_use(log):
+            raise RuntimeError(f"BasisDB exited before readiness. See {log}")
+    raise RuntimeError(f"BasisDB found no free ports in {ATTEMPTS} attempts")
+
+
 @contextmanager
 def servers(tmp: Path, bdb: Path):
     """Fresh, password-authenticated servers on loopback. No external URL inputs."""
-    with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(4)]
-        for s in sockets:
-            s.bind((HOST, 0))
-        client, raft, bport, pport = (str(s.getsockname()[1]) for s in sockets)
-    cfg = tmp / "cluster"
-    subprocess.run(
-        [
-            bdb,
-            "init",
-            "--cluster",
-            "qualification",
-            "--host",
-            HOST,
-            "--client-port",
-            client,
-            "--raft-port",
-            raft,
-            "--data-dir",
-            tmp / "data",
-            "--out",
-            cfg,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-    node = cfg / "node-1.toml"
-    node.write_text(node.read_text().replace("[node]", f"[node]\nsql_port = {bport}"))
-    if tomllib.loads(node.read_text())["node"]["sql_port"] != int(bport):
-        raise RuntimeError("SQL listener was not configured")
-    token = tomllib.loads((cfg / "tokens.toml").read_text())["client_token"]
     pg = tmp / "pg"
     pwd = secrets.token_hex(32)
     (tmp / "password").write_text(pwd + "\n")
@@ -128,45 +242,13 @@ def servers(tmp: Path, bdb: Path):
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    subprocess.run(
-        [*ctl, "-l", tmp / "pg.log", "-o", f"-k {tmp} -h {HOST} -p {pport}", "start"],
-        check=True,
-        env=env,
-        stdout=subprocess.DEVNULL,
-    )
+    pport = start_postgres(tmp, ctl, env)
     try:
-        with (tmp / "bdb.log").open("w") as log:
-            proc = subprocess.Popen(
-                [bdb, "start", "--config", node],
-                cwd=tmp,
-                env=env,
-                stdout=log,
-                stderr=log,
-            )
-            try:
-                target = {**env, "PGPORT": bport, "PGPASSWORD": token}
-                deadline = time.monotonic() + 20
-                while True:
-                    ping = subprocess.run(
-                        ["psql", "-XwAt", "-c", "SELECT 1"],
-                        text=True,
-                        capture_output=True,
-                        env=target,
-                        check=False,
-                        timeout=5,
-                    )
-                    if ping.returncode == 0 and ping.stdout.strip() == "1":
-                        break
-                    if proc.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            "BasisDB SQL failed readiness: " + ping.stderr
-                        )
-                    time.sleep(0.1)
-                yield target, {**env, "PGPORT": pport, "PGPASSWORD": pwd}
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                proc.wait(timeout=10)
+        proc, target = start_basis(tmp, bdb, env)
+        try:
+            yield target, {**env, "PGPORT": pport, "PGPASSWORD": pwd}
+        finally:
+            stop(proc)
     finally:
         subprocess.run(
             [*ctl, "-m", "fast", "stop"], env=env, check=True, stdout=subprocess.DEVNULL
@@ -193,16 +275,22 @@ def main(out: Path) -> int:
         timeout: int | None = None,
     ) -> bool:
         with (out / f"{name}.log").open("w") as stream:
-            result = subprocess.run(
-                cmd,
-                cwd=ROOT,
-                env=env,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                check=False,
-                timeout=timeout,
-            )
-        passed = result.returncode == 0
+            try:
+                result = run_group(
+                    cmd,
+                    cwd=ROOT,
+                    env=env,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                )
+                passed = result.returncode == 0
+            except subprocess.TimeoutExpired:
+                print(f"timed out after {timeout}s", file=stream)
+                passed = False
+            except OSError as error:
+                print(f"could not run: {error}", file=stream)
+                passed = False
         results[name] = passed
         print(name, "PASS" if passed else "FAIL", flush=True)
         return passed
@@ -324,7 +412,7 @@ def main(out: Path) -> int:
                 passed = 0
                 with (out / f"{name}.jsonl").open("w") as stream:
                     for seed in range(1, SEEDS + 1):
-                        r = subprocess.run(
+                        row, code = checker_run(
                             [
                                 checker,
                                 "diff",
@@ -337,26 +425,92 @@ def main(out: Path) -> int:
                                 "--prefix",
                                 f"q_{name}_{seed}",
                             ],
-                            env=connections,
-                            check=False,
-                            text=True,
-                            capture_output=True,
-                            timeout=60,
+                            connections,
+                            seed,
                         )
-                        row = json.loads(r.stdout)
                         print(json.dumps(row), file=stream, flush=True)
-                        if (
-                            r.returncode == 0
-                            and row.get("seed") == seed
-                            and row.get("steps") == STEPS
-                            and row.get("tally", {}).get("queries", 0) > 0
-                            and (profile != "postgres" or row["tally"]["refused"] == 9)
-                        ):
+                        if code == 0 and passes(row, seed, profile):
                             passed += 1
                 results[name] = passed == SEEDS
                 print(name, f"{passed}/{SEEDS}", flush=True)
     (out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     return 0 if all(results.values()) else 1
+
+
+def run_group(
+    cmd: list, *, timeout: float | None, **popen
+) -> subprocess.CompletedProcess:
+    """Run a command in its own process group, then kill what remains of the
+    group, so neither a timeout nor a finished command leaves descendants
+    such as regression clients running."""
+    proc = subprocess.Popen(cmd, start_new_session=True, **popen)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def checker_run(cmd: list, env: dict[str, str], seed: int) -> tuple[dict, int | None]:
+    """One checker run's result row and exit code. A run that cannot start,
+    hangs, or prints anything but one strict UTF-8 JSON object yields an
+    error row, which fails its seed rather than the lane."""
+    try:
+        r = run_group(
+            cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        return {"seed": seed, "error": "timed out after 60s"}, None
+    except OSError as error:
+        return {"seed": seed, "error": f"could not run: {error}"}, None
+    stderr = r.stderr.decode(errors="replace")[-2000:]
+    try:
+        # UnicodeDecodeError is a ValueError; so are oversized integers.
+        row = json.loads(
+            r.stdout.decode(), parse_constant=reject_constant, parse_float=finite
+        )
+    except (ValueError, RecursionError):
+        return {"seed": seed, "error": f"exit {r.returncode}: {stderr}"}, r.returncode
+    if not isinstance(row, dict):
+        return {"seed": seed, "error": f"not an object: {row!r}"}, r.returncode
+    return row, r.returncode
+
+
+def reject_constant(name: str) -> None:
+    """JSON has no NaN or Infinity; Python's decoder accepts them unless told."""
+    raise ValueError(f"not JSON: {name}")
+
+
+def finite(text: str) -> float:
+    """A JSON number as a float, refusing one too large to be finite."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"not finite: {text}")
+    return value
+
+
+def passes(row: dict, seed: int, profile: str) -> bool:
+    """Whether a checker row reports a complete, error-free run. A row of
+    any other shape fails its seed."""
+    tally = row.get("tally")
+    if "error" in row or not isinstance(tally, dict):
+        return False
+    queries = tally.get("queries")
+    refused = tally.get("refused")
+    # Exact types: `True == 1` and `9.0 == 9` in Python.
+    return (
+        type(row.get("seed")) is int
+        and row["seed"] == seed
+        and type(row.get("steps")) is int
+        and row["steps"] == STEPS
+        and type(queries) is int
+        and queries > 0
+        and (profile != "postgres" or (type(refused) is int and refused == 9))
+    )
 
 
 if __name__ == "__main__":
