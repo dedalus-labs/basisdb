@@ -561,6 +561,11 @@ ProposeFence(r, l) ==
     /\ IsPublished(r)
     /\ rangeLearner[r] = Nil
     /\ Cardinality(rangeReplicas[r]) = ReplicaCount
+    /\ rangeStatus[l] = "serving"
+    /\ rangeLearner[l] = Nil
+    /\ rangeReplicas[l] = rangeReplicas[r]
+    /\ rangeWork[l] = "none"
+    /\ rangeWork[r] = "none"
     /\ nextMergeId \in MergeIds
     /\ directory[l] # Nil
     /\ directory[l].span.end = rangeSpan[r].start
@@ -610,6 +615,7 @@ ApplyFence ==
                          leftGen        |-> proposedEntry.leftGen,
                          right          |-> r,
                          rightGen       |-> rangeGeneration[r],
+                         rightReplicas  |-> fence.replicas,
                          rightStart     |-> rangeSpan[r].start,
                          rightEnd       |-> rangeSpan[r].end,
                          rightDecisions |-> rangeMergeDecisions[r]]
@@ -647,6 +653,7 @@ ResendMergeRequest(r, target) ==
                       leftGen        |-> fence.leftGen,
                       right          |-> r,
                       rightGen       |-> fence.gen,
+                      rightReplicas  |-> fence.replicas,
                       rightStart     |-> fence.span.start,
                       rightEnd       |-> fence.span.end,
                       rightDecisions |-> rangeMergeDecisions[r]]
@@ -679,6 +686,7 @@ DecideMerge(m) ==
        /\ rangeWork[l] = "none"
        /\ rangeLearner[l] = Nil
        /\ Cardinality(rangeReplicas[l]) = ReplicaCount
+       /\ rangeReplicas[l] = m.rightReplicas
        /\ rangeSpan[l].end = m.rightStart
        /\ prevGen = m.leftGen
        /\ prevGen < MaxGeneration
@@ -751,6 +759,7 @@ AbortMergeOnRequest(m) ==
           \/ ~IsPublished(l)
           \/ rangeLearner[l] # Nil
           \/ Cardinality(rangeReplicas[l]) # ReplicaCount
+          \/ rangeReplicas[l] # m.rightReplicas
           \/ rangeGeneration[l] = MaxGeneration
        /\ LET replyMsg == [type    |-> "MergeDecisionReply",
                            mergeId |-> mid,

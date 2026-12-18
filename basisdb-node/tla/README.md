@@ -8,6 +8,11 @@ split restarts and moves, drained-range checks for pending transactions and
 deferred entries, range 0 directory publishing, stale cached routes, leader
 crashes at any step, and a lossy, duplicating network.
 
+A merge starts with matching voter sets and no outstanding work on either
+side. The right range includes its fenced voter set in each request. If a
+move changes the left voter set before the decision, the left range aborts
+even when the number of voters stays the same.
+
 Each range's Raft group is modeled as an atomic, totally ordered state machine.
 Raft internals are checked separately in `dedalus-labs/raft`.
 
