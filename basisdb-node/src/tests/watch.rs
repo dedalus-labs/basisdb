@@ -13,7 +13,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use super::cluster::Cluster;
 use super::streams::{records, take};
 use super::versioned::{ALL, append_all, put, txn};
-use super::wait_for_cluster_leader;
+use super::{until, wait_for_cluster_leader};
 use crate::config::StoreConfig;
 
 /// More writes than the feed holds for a watcher that does not read.
@@ -83,6 +83,12 @@ async fn invariant_compaction_ends_a_lagging_watch() -> Result<()> {
                 .compact_below(CompactRequest { revision: second, ..Default::default() })
         })
         .await??;
+    // Leadership can move during the burst. Compaction must reach the node
+    // serving this watch before the history is unavailable there.
+    until(&[&cluster.runtimes[leader]], || async {
+        Ok(cluster.states[leader].read().await.read_store().watermark() >= second)
+    })
+    .await?;
     let ended = watch.next().await.expect("the watch ends with an error");
     let error = ended.expect_err("the watch is refused past the watermark");
     assert_eq!(ErrorCode::OutOfRange, error.code, "{error:?}");
