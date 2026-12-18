@@ -184,6 +184,14 @@ impl Cluster {
             cluster.tasks.push(Vec::new());
             cluster.held.push(Some((raft, client)));
         }
+        // A disconnected sender can still buffer the entire log and deliver
+        // it after compaction. Withhold the route until the replica launches
+        // so checkpoint tests must actually transfer a snapshot.
+        for &node in late {
+            for api in &cluster.apis {
+                api.ranges.transport().withhold_route(cluster.configs[node].slot);
+            }
+        }
         for node in (0..3).filter(|node| !late.contains(node)) {
             cluster.launch(node)?;
         }
@@ -195,6 +203,12 @@ impl Cluster {
         let (raft, client) = self.held[node].take().context("the node was launched already")?;
         let ranges = self.apis[node].ranges.clone();
         let raft = raft.listen(1024)?;
+        for api in &self.apis {
+            let transport = api.ranges.transport();
+            if !transport.contains(self.runtimes[node].member().node()) {
+                transport.add(self.configs[node].slot, self.configs[node].raft_addr);
+            }
+        }
         let tls = self.configs[node].tls.as_ref();
         let raft = crate::tls::Secure::new(raft, tls.map(|tls| tls.peer_server.clone()));
         let client = crate::tls::Secure::new(client, tls.map(|tls| tls.client_server.clone()));
