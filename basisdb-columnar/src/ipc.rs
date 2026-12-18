@@ -8,7 +8,8 @@
 //! A sorted segment stores its key columns as runs and writes a `Sorted`
 //! record after the footer, naming the key and locating the run table. A
 //! file without one, as every file was before segments sorted, reads as
-//! unsorted.
+//! unsorted. New sorted files can also append per-run integer bounds to
+//! this record. Readers predating that extension reject the extra bytes.
 
 use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -215,11 +216,17 @@ pub(crate) fn write_segment(
             postcard::to_stdvec(order.ends()).map_err(|error| corrupt(path, error.to_string()))?;
         Some(Sorted { key: sort_key, ends: out.append(&ends)? })
     };
+    let bounds = sorted.as_ref().map_or_else(Vec::new, |_| Bounds::build(segment, &columns));
     let mut footer = postcard::to_stdvec(&Footer { rows: segment.rows(), columns })
         .map_err(|error| corrupt(path, error.to_string()))?;
     if let Some(sorted) = sorted {
         footer.extend(
             postcard::to_stdvec(&sorted).map_err(|error| corrupt(path, error.to_string()))?,
+        );
+    }
+    if !bounds.is_empty() {
+        footer.extend(
+            postcard::to_stdvec(&bounds).map_err(|error| corrupt(path, error.to_string()))?,
         );
     }
     out.append(&footer)?;
@@ -279,6 +286,7 @@ struct Projected {
 }
 
 pub(crate) struct BatchReader {
+    bounds: Vec<Bounds>,
     path: PathBuf,
     file: Reader,
     footer: Footer,
@@ -288,6 +296,50 @@ pub(crate) struct BatchReader {
     /// The sort key's column names and the run ends, empty when unsorted.
     key: Vec<String>,
     ends: Vec<u32>,
+}
+
+/// Optional statistics for a non-null integer column. Each batch has
+/// one pair per intersecting composite run, in run order.
+#[derive(Serialize, Deserialize)]
+struct Bounds {
+    column: usize,
+    batches: Vec<Vec<(i64, i64)>>,
+}
+
+impl Bounds {
+    fn build(segment: &Segment, columns: &[Column]) -> Vec<Self> {
+        let order = segment.order();
+        // Bound the footer cost on fragmented or unusually wide segments.
+        if order.ends().len() > 4096 {
+            return Vec::new();
+        }
+        columns
+            .iter()
+            .enumerate()
+            .filter_map(|(column, c)| {
+                let array = &segment.columns()[column].array;
+                if !matches!(c.kind, Kind::Int(_)) || array.null_count() != 0 {
+                    return None;
+                }
+                let values = array.as_primitive::<Int64Type>().values();
+                let batches = (0..segment.rows())
+                    .step_by(BATCH_ROWS)
+                    .map(|start| {
+                        let rows = start..segment.rows().min(start + BATCH_ROWS);
+                        crate::sort::runs_within(order.ends(), &rows)
+                            .map(|run| {
+                                values[run].iter().fold((i64::MAX, i64::MIN), |(lo, hi), &v| {
+                                    (lo.min(v), hi.max(v))
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Some(Self { column, batches })
+            })
+            .take(8)
+            .collect()
+    }
 }
 
 /// A normal scan expands the keys. A run scan reads compact keys first,
@@ -339,13 +391,19 @@ impl BatchReader {
         if footer.rows > SEGMENT_ROWS {
             return Err(corrupt(path, "a segment exceeds its row limit"));
         }
+        let mut bounds: Vec<Bounds> = Vec::new();
         let (key, ends) = if rest.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             let (sorted, rest): (Sorted, _) = postcard::take_from_bytes(rest)
                 .map_err(|error| corrupt(path, error.to_string()))?;
             if !rest.is_empty() {
-                return Err(corrupt(path, "a footer has trailing bytes"));
+                let (stats, trailing) =
+                    postcard::take_from_bytes(rest).map_err(|e| corrupt(path, e.to_string()))?;
+                bounds = stats;
+                if !trailing.is_empty() || bounds.is_empty() || bounds.len() > 8 {
+                    return Err(corrupt(path, "invalid run bounds"));
+                }
             }
             let stored = |name: &String| {
                 footer
@@ -367,6 +425,23 @@ impl BatchReader {
             (sorted.key, ends)
         };
         let batches = footer.rows.div_ceil(BATCH_ROWS).max(1);
+        for stats in &bounds {
+            if !matches!(footer.columns.get(stats.column).map(|c| &c.kind), Some(Kind::Int(_)))
+                || stats.batches.len() != batches
+                || stats.batches.iter().enumerate().any(|(i, pairs)| {
+                    let start = i * BATCH_ROWS;
+                    pairs.len()
+                        != crate::sort::runs_within(
+                            &ends,
+                            &(start..footer.rows.min(start + BATCH_ROWS)),
+                        )
+                        .count()
+                        || pairs.iter().any(|(lo, hi)| lo > hi)
+                })
+            {
+                return Err(corrupt(path, "run bounds disagree with the column or run table"));
+            }
+        }
         let mut projection = Vec::new();
         let mut fields = Vec::new();
         for (index, column) in footer.columns.iter().enumerate() {
@@ -390,6 +465,7 @@ impl BatchReader {
             }
         }
         Ok(Self {
+            bounds,
             path: path.to_owned(),
             file,
             footer,
@@ -399,6 +475,15 @@ impl BatchReader {
             key,
             ends,
         })
+    }
+
+    pub(crate) fn bounds(&self, name: &str, batch: usize) -> Option<&[(i64, i64)]> {
+        self.bounds
+            .iter()
+            .find(|s| self.footer.columns[s.column].name == name)?
+            .batches
+            .get(batch)
+            .map(Vec::as_slice)
     }
 
     pub(crate) fn rows(&self) -> usize {

@@ -88,6 +88,20 @@ fn round_trips_a_sorted_segment_as_runs() {
         let credentials = encryption.zip(identity);
         let reader = BatchReader::open(&path, |_| true, credentials).unwrap();
         assert_eq!(reader.order(), (key.as_slice(), segment.order().ends()));
+        let name = column_name(&["n".into()], ScalarType::Int);
+        let values =
+            segment.column(&["n".into()], ScalarType::Int).unwrap().as_primitive::<Int64Type>();
+        for batch in 0..reader.batches() {
+            let start = batch * BATCH_ROWS;
+            let end = (start + BATCH_ROWS).min(segment.rows());
+            let expected: Vec<_> = crate::sort::runs_within(segment.order().ends(), &(start..end))
+                .map(|run| {
+                    let slice = &values.values()[run];
+                    (*slice.iter().min().unwrap(), *slice.iter().max().unwrap())
+                })
+                .collect();
+            assert_eq!(reader.bounds(&name, batch).unwrap(), expected);
+        }
         for column in &reader.footer.columns {
             assert_eq!(
                 matches!(column.kind, Kind::Runs(_)),

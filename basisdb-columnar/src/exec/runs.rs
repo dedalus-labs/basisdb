@@ -130,6 +130,27 @@ impl Runs {
     }
 }
 
+/// Select whole runs only if every referenced filter column is a key.
+pub(super) fn matching(
+    plan: &Plan,
+    file: &crate::store::SegmentFile,
+    index: usize,
+) -> Result<Option<Vec<usize>>, super::ExecError> {
+    let mut paths = Vec::new();
+    if let Some(expr) = &plan.filter {
+        expr.collect_paths(&mut paths);
+    }
+    if file.order().key().is_empty()
+        || file.fields().iter().any(|(p, t)| paths.contains(p) && !file.order().contains(p, *t))
+    {
+        return Ok(None);
+    }
+    let order = file.batch_order(index);
+    let keys = file.read_part(index, Scan::Keys(order.ends()))?;
+    let filter = plan.filter.as_ref().map(|e| bind(e, &keys, Want::Type(ScalarType::Bool)));
+    Ok(Some(selected(filter.as_ref(), &(0..keys.rows()))?))
+}
+
 /// A compact scan binds filters and group paths against the key batch,
 /// and varying expressions against the payload batch. Fall back to a normal
 /// scan when any path needs both representations.
