@@ -87,3 +87,6 @@ unknown-git = "deny"
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Arrow still requires chrono, which has no maintained release" },
+]
