@@ -181,6 +181,12 @@ bdb init --cluster logs --host 10.0.0.1 --host 10.0.0.2 --host 10.0.0.3 --out ./
 ./logs/tokens.toml
 ```
 
+For a multi-host cluster, `bdb init` selects ClockBound shared memory with a
+10 ms uncertainty limit. Configure ClockBound on each host or change
+[`[time]`](api.md#transactions-across-ranges) to use chronyd before starting.
+Clusters bound entirely to loopback use a shared host clock for development.
+One stable standalone node uses local time.
+
 Copy `node-<id>.toml` to the machine at that node's address and start it there. `tokens.toml`
 holds the client and admin tokens, and the configs keep only their digests. The directory is
 readable by its owner alone, and `bdb init` refuses a directory that already exists, so it never

@@ -87,6 +87,12 @@ impl RaftRuntime {
         command: KvCommand,
         minimum: basisdb_mvcc::Version,
     ) -> Result<KvApplyResult, ConnectError> {
+        if self.config.time == crate::TimeConfig::Loopback
+            && let KvCommand::SetPeer { raft_addr, client_addr, .. } = &command
+            && (!raft_addr.ip().is_loopback() || !client_addr.ip().is_loopback())
+        {
+            return Err(ConnectError::failed_precondition("loopback time requires loopback peers"));
+        }
         if self.config.merge_split_bytes.is_some() && command.changes_data() {
             let state = self.state.read().await;
             if state.topology.blocks_changes() || state.topology.preparing.is_some() {

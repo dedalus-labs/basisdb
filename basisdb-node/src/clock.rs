@@ -44,16 +44,20 @@ pub(crate) fn retention_boundary(before: Version, after: Version) -> Option<Vers
         .then(|| after.saturating_sub(RETENTION_US) << LOGICAL_BITS)
 }
 
-/// The source of commit timestamps for a cluster. Index revisions are
-/// available for deployments that have yet to activate time revisions.
+/// The source of commit timestamps. Only a stable standalone node can
+/// start without configuring an interval provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TimeConfig {
-    /// Compatibility mode with range-local log revisions.
-    #[default]
+    /// Exercise pre-timestamp log replay in unit tests only.
+    #[cfg(test)]
+    #[serde(skip)]
     LogIndex,
     /// Process-wide monotonic time for one stable replica.
+    #[default]
     Local,
+    /// Same-host development replicas sharing one kernel clock.
+    Loopback,
     /// A clock daemon publishes time bounds through `ClockBound` shared memory.
     SharedMemory {
         /// Widest acceptable interval, in microseconds.
@@ -69,29 +73,68 @@ pub enum TimeConfig {
     /// A bounded clock for loopback replicas on one test host.
     #[cfg(any(test, feature = "test-bounded-time"))]
     TestBounded,
+    /// Test a fast or slow clock without changing the host clock.
+    #[cfg(any(test, feature = "test-bounded-time"))]
+    TestSkew {
+        /// Signed offset in microseconds, limited to 100 ms.
+        offset_us: i32,
+    },
 }
 
 impl TimeConfig {
     /// Whether this configuration continues to assign log-index revisions.
     pub fn is_legacy(&self) -> bool {
-        *self == Self::LogIndex
+        #[cfg(test)]
+        {
+            *self == Self::LogIndex
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 }
 
+/// A failure to establish or use commit time. Startup errors from [`crate::launch`]
+/// can be downcast to this type.
 #[derive(Debug, Error)]
-pub(crate) enum ClockError {
-    #[error("local time requires one configured replica with stable storage")]
+#[non_exhaustive]
+pub enum ClockError {
+    /// A same-host clock was requested for a remote peer or listener.
+    #[error("loopback time requires loopback listeners and peer addresses")]
+    NonLoopback,
+    /// Local time cannot safely coordinate distributed replicas.
+    #[error(
+        "local time requires one stable standalone replica; configure a bounded [time] provider for a cluster"
+    )]
     LocalNeedsStandalone,
+    /// The standalone clock needs exclusive access to persistent state.
     #[error("local time could not exclusively lock the data directory")]
     DataLock(#[source] std::io::Error),
+    /// The named provider could not guarantee a bound.
     #[error("the {provider} clock is unavailable: {source}")]
-    Provider { provider: &'static str, source: basistime::TimeError },
+    Provider {
+        /// Configured provider name.
+        provider: &'static str,
+        /// Reason the reading failed.
+        source: basistime::TimeError,
+    },
+    /// The named provider returned unusable bounds.
+    #[error("the {provider} clock returned an invalid or out-of-range interval")]
+    InvalidInterval {
+        /// Configured provider name.
+        provider: &'static str,
+    },
+    /// A local timestamp cannot be represented.
     #[error("the clock returned an invalid or out-of-range timestamp interval")]
     Bounds,
+    /// No revision remains above the last committed revision.
     #[error("the timestamp space is exhausted")]
     Exhausted,
+    /// Commit time did not pass within the wait deadline.
     #[error("the timestamp did not pass the clock's earliest bound before the deadline")]
     Wait,
+    /// The proposed revision is too far ahead of the clock.
     #[error("the requested revision is beyond the clock's future skew limit")]
     Future,
 }
@@ -104,13 +147,33 @@ impl ClockError {
 
 pub(crate) enum Clock {
     Local { floor: AtomicU64, _lock: File },
-    Bounded { name: &'static str, source: Box<dyn basistime::TimeProvider>, earliest: AtomicU64 },
+    Bounded { name: &'static str, source: Box<dyn basistime::TimeProvider> },
 }
 
 impl Clock {
     pub(crate) fn open(config: &NodeConfig) -> Result<Option<Self>, ClockError> {
         let provider = match config.time {
+            #[cfg(test)]
             TimeConfig::LogIndex => return Ok(None),
+            TimeConfig::Loopback => {
+                if !config.listen.is_loopback()
+                    || config
+                        .peers
+                        .values()
+                        .chain(config.client_peers.values())
+                        .any(|a| !a.ip().is_loopback())
+                {
+                    return Err(ClockError::NonLoopback);
+                }
+                basistime::Provider::Assumed(basistime::AssumedConfig {
+                    max_offset: Duration::from_millis(1),
+                })
+            }
+            #[cfg(any(test, feature = "test-bounded-time"))]
+            TimeConfig::TestSkew { offset_us } => {
+                let source = Skewed::new(offset_us)?;
+                return Self::bounded("test-skew", Box::new(source)).map(Some);
+            }
             TimeConfig::Local => {
                 if config.join
                     || config.peers.len() != 1
@@ -149,9 +212,16 @@ impl Clock {
         let name = provider.key();
         let source =
             provider.open().map_err(|source| ClockError::Provider { provider: name, source })?;
-        let clock = Self::Bounded { name, source, earliest: AtomicU64::new(0) };
+        Self::bounded(name, source).map(Some)
+    }
+
+    fn bounded(
+        name: &'static str,
+        source: Box<dyn basistime::TimeProvider>,
+    ) -> Result<Self, ClockError> {
+        let clock = Self::Bounded { name, source };
         clock.bounds()?;
-        Ok(Some(clock))
+        Ok(clock)
     }
 
     pub(crate) fn is_local(&self) -> bool {
@@ -232,16 +302,13 @@ impl Clock {
     }
 
     pub(crate) async fn acknowledge(&self, revision: Version) -> Result<(), ClockError> {
-        let Self::Bounded { earliest: observed, .. } = self else {
+        let Self::Bounded { .. } = self else {
             self.observe(revision);
             return Ok(());
         };
         let deadline = Instant::now() + COMMIT_WAIT_TIMEOUT;
         let target = revision >> LOGICAL_BITS;
         loop {
-            if observed.load(Ordering::Acquire) > target {
-                return Ok(());
-            }
             let (earliest, _) = self.bounds()?;
             if earliest > target {
                 return Ok(());
@@ -255,7 +322,7 @@ impl Clock {
     }
 
     #[expect(clippy::disallowed_types, reason = "local mode reads the system UTC clock")]
-    fn bounds(&self) -> Result<(u64, u64), ClockError> {
+    pub(crate) fn bounds(&self) -> Result<(u64, u64), ClockError> {
         match self {
             Self::Local { .. } => {
                 let time = std::time::SystemTime::now()
@@ -265,16 +332,16 @@ impl Clock {
                 pack(us)?;
                 Ok((us, us))
             }
-            Self::Bounded { name, source, earliest: observed } => {
+            Self::Bounded { name, source } => {
                 let reading = source
                     .now_interval()
                     .map_err(|source| ClockError::Provider { provider: name, source })?;
-                let earliest = u64::try_from(reading.earliest.0).map_err(|_| ClockError::Bounds)?;
-                let latest = u64::try_from(reading.latest.0).map_err(|_| ClockError::Bounds)?;
+                let invalid = || ClockError::InvalidInterval { provider: name };
+                let earliest = u64::try_from(reading.earliest.0).map_err(|_| invalid())?;
+                let latest = u64::try_from(reading.latest.0).map_err(|_| invalid())?;
                 if earliest > latest || latest > MAX_TIME {
-                    return Err(ClockError::Bounds);
+                    return Err(invalid());
                 }
-                observed.fetch_max(earliest, Ordering::AcqRel);
                 Ok((earliest, latest))
             }
         }
@@ -306,4 +373,120 @@ fn available(
         revision = successor(revision)?;
     }
     Ok(revision)
+}
+
+/// Offset the reported clock while widening its uncertainty to keep real UTC
+/// inside the interval. No host clock or other replica is modified.
+#[cfg(any(test, feature = "test-bounded-time"))]
+struct Skewed {
+    source: basistime::Assumed,
+    offset_us: i32,
+}
+
+#[cfg(any(test, feature = "test-bounded-time"))]
+impl Skewed {
+    fn new(offset_us: i32) -> Result<Self, ClockError> {
+        let magnitude = offset_us.unsigned_abs();
+        if magnitude > 100_000 {
+            return Err(ClockError::InvalidInterval { provider: "test-skew" });
+        }
+        Ok(Self {
+            source: basistime::Assumed::new(Duration::from_micros(u64::from(magnitude) + 1_000)),
+            offset_us,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-bounded-time"))]
+impl basistime::TimeProvider for Skewed {
+    fn now_interval(&self) -> Result<basistime::ClockReading, basistime::TimeError> {
+        let mut reading = self.source.now_interval()?;
+        reading.earliest.0 += i128::from(self.offset_us);
+        reading.latest.0 += i128::from(self.offset_us);
+        Ok(reading)
+    }
+
+    fn name(&self) -> &'static str {
+        "test-skew"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use basistime::{ClockReading, TimeError, TimeProvider, Timestamp};
+    use hegel::{TestCase, generators as gs};
+
+    use super::*;
+
+    struct Manual {
+        earliest: Arc<AtomicU64>,
+        latest: u64,
+    }
+
+    impl TimeProvider for Manual {
+        fn now_interval(&self) -> Result<ClockReading, TimeError> {
+            let earliest = self.earliest.load(Ordering::Acquire);
+            if earliest == u64::MAX {
+                return Err(TimeError::Unsynchronized("test clock stopped"));
+            }
+            Ok(ClockReading {
+                earliest: Timestamp(i128::from(earliest)),
+                latest: Timestamp(i128::from(self.latest)),
+            })
+        }
+
+        fn name(&self) -> &'static str {
+            "manual"
+        }
+    }
+
+    #[hegel::test]
+    fn commit_wait_requires_strictly_later_earliest(tc: TestCase) {
+        let instant = tc.draw(gs::integers::<u64>().min_value(1).max_value(MAX_TIME - 1));
+        let logical = tc.draw(gs::integers::<u64>().max_value(LOGICAL_MASK));
+        let revision = pack(instant).unwrap() | logical;
+        let earliest = Arc::new(AtomicU64::new(instant - 1));
+        let clock = Clock::bounded(
+            "manual",
+            Box::new(Manual { earliest: earliest.clone(), latest: instant + 1 }),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            for lower in [instant - 1, instant] {
+                earliest.store(lower, Ordering::Release);
+                let mut wait = std::pin::pin!(clock.acknowledge(revision));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(wait.as_mut().poll(&mut context).is_pending());
+            }
+            earliest.store(instant + 1, Ordering::Release);
+            clock.acknowledge(revision).await.unwrap();
+            earliest.store(u64::MAX, Ordering::Release);
+            assert!(matches!(
+                clock.acknowledge(revision).await,
+                Err(ClockError::Provider { provider: "manual", .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn invalid_interval_names_the_provider() {
+        let source = Manual { earliest: Arc::new(AtomicU64::new(11)), latest: 10 };
+        assert!(matches!(
+            Clock::bounded("manual", Box::new(source)),
+            Err(ClockError::InvalidInterval { provider: "manual" })
+        ));
+    }
+
+    #[test]
+    fn proposals_advance_above_a_recovered_floor_and_skip_reserved_slots() {
+        let source = Manual { earliest: Arc::new(AtomicU64::new(19)), latest: 20 };
+        let clock = Clock::bounded("manual", Box::new(source)).unwrap();
+        let first = clock.proposal(0, 0, attempt_slot).unwrap();
+        assert_eq!(first, pack(20).unwrap() + 1);
+        let recovered = pack(40).unwrap() - 1;
+        assert_eq!(clock.proposal(recovered, 0, attempt_slot).unwrap(), recovered + 2);
+    }
 }

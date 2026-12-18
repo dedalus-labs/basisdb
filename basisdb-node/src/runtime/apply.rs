@@ -140,7 +140,10 @@ impl Applier {
                 }
                 if let Some(revision) = stamp {
                     let mut state = self.state.blocking_write();
-                    let previous = state.closed;
+                    let previous = state.closed.max(state.read_store().applied());
+                    if revision <= previous {
+                        return Err(RuntimeError::TimestampOrder { revision, previous });
+                    }
                     state
                         .cross
                         .admitted
@@ -148,6 +151,8 @@ impl Applier {
                         .map_err(|_| RuntimeError::TimestampOrder { revision, previous })?;
                     state.closed = revision;
                     self.shared.closed.store(revision, Ordering::Release);
+                } else if self.state.blocking_read().closed != 0 {
+                    return Err(RuntimeError::TimestampMode);
                 }
                 Some(match entry.command {
                     KvCommand::InstallMerge(merge) => self.install_merge(&at, &merge)?,

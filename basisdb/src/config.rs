@@ -29,7 +29,7 @@ struct ConfigFile {
     node: NodeSection,
     storage: StorageSection,
     cluster: ClusterSection,
-    #[serde(default, skip_serializing_if = "TimeConfig::is_legacy")]
+    #[serde(default)]
     time: TimeConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ranges: Option<RangesSection>,

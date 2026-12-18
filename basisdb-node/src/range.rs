@@ -335,6 +335,7 @@ impl Ranges {
             }
             range
         };
+        let clock = crate::clock::Clock::open(config).map_err(RuntimeError::from)?.map(Arc::new);
         let mut states = spans
             .iter()
             .map(|(id, _)| RaftRuntime::stored_state(&range_config(*id)))
@@ -348,7 +349,6 @@ impl Ranges {
         }
         let boot =
             config.durability.boot(config.slot, &states).await.map_err(RuntimeError::from)?;
-        let clock = crate::clock::Clock::open(config).map_err(RuntimeError::from)?.map(Arc::new);
         let mut hosted = BTreeMap::new();
         for (id, span) in spans {
             let range =

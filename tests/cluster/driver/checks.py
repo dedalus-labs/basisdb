@@ -7,12 +7,26 @@
 same keys at one revision, and each key's revisions and version agree with
 its own history."""
 
+import http.client
+import re
+import sys
+import time
 from threading import Lock
+from urllib.request import Request, urlopen
 
 import hegel
 import properties
 from hegel import generators
-from kv import Refused, Unavailable, replicas, span, spans
+from kv import (
+    CLIENT_TOKEN,
+    Refused,
+    Unavailable,
+    replicas,
+    rpc,
+    span,
+    spans,
+    tls_context,
+)
 from versioned import EVERY_KEY, digest, progress, range_at, run, unb64
 
 # Where a history check starts reading: the cycle, the fill keys, the
@@ -66,6 +80,55 @@ class CheckRules:
         # Each node's last uptime and how many restarts it has shown.
         self.uptimes: dict[int, int] = {}
         self.restarts: dict[int, int] = {}
+        self.leaders: dict[tuple[int, int], int] = {}
+        self.timestamps: dict[int, tuple[int, int]] = {}
+        self.timestamp_advanced = False
+
+    def check_clock(self, node: int, url: str) -> None:
+        """Compare committed positions across replicas, even if replies arrive out of order."""
+        request = Request(
+            f"{url}/metrics", headers={"Authorization": f"Bearer {CLIENT_TOKEN}"}
+        )
+        try:
+            with urlopen(request, timeout=1, context=tls_context()) as response:
+                metrics = response.read().decode()
+            ranges = rpc(url, "Status", {}).get("ranges", [])
+        except (OSError, http.client.HTTPException, Unavailable):
+            return
+        with self.observed_lock:
+            for label, term in re.findall(
+                r'basisdb_range_leader_term\{range="(\d+)"\} (\d+)', metrics
+            ):
+                if int(term):
+                    prior = self.leaders.setdefault((int(label), int(term)), node)
+                    properties.always(
+                        prior == node,
+                        "One leader per term",
+                        {"range": label, "term": term, "node": node, "prior": prior},
+                    )
+            for entry in ranges:
+                group = int(entry["rangeId"])
+                index = int(entry.get("appliedIndex", 0))
+                closed = int(entry.get("closedRevision", 0))
+                if not index or not closed:
+                    continue
+                last, timestamp = self.timestamps.get(group, (0, 0))
+                if last and index != last:
+                    properties.always(
+                        closed >= timestamp if index > last else closed <= timestamp,
+                        "Timestamps stay monotonic per range",
+                        {
+                            "range": group,
+                            "index": index,
+                            "closed": closed,
+                            "last": last,
+                            "timestamp": timestamp,
+                        },
+                    )
+                if last and index > last and closed > timestamp:
+                    self.timestamp_advanced = True
+                if index > last:
+                    self.timestamps[group] = (index, closed)
 
     @hegel.rule(weight=1)
     def compare_replicas(self, case: hegel.TestCase) -> None:
@@ -98,6 +161,7 @@ class CheckRules:
                 at = progress(url)
             except Unavailable:
                 continue
+            self.check_clock(node, url)
             if at.installs and at.mode != "leader":
                 properties.reachable("A follower installs a snapshot", at._asdict())
             with self.observed_lock:
@@ -159,3 +223,20 @@ class CheckRules:
             counted = counted and int(before.get("version", 0)) == version - 1
             properties.always(counted, "A key's version counts its writes", details)
             properties.reachable("A key is checked against its previous write", details)
+
+
+if __name__ == "__main__":
+    # Run alongside Jepsen, which does not run the state machine's rules.
+    checks = CheckRules()
+    # Allow for JVM startup before starting the observation window.
+    deadline = time.monotonic() + 180
+    started = False
+    while time.monotonic() < deadline:
+        for replica, endpoint in enumerate(replicas(), 1):
+            checks.check_clock(replica, endpoint)
+        if not started and checks.timestamp_advanced:
+            deadline = time.monotonic() + int(sys.argv[1])
+            started = True
+        time.sleep(0.5)
+    if not checks.leaders or not checks.timestamp_advanced:
+        sys.exit("no leader terms or advancing timestamps observed during Jepsen")

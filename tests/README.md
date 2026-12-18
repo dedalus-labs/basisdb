@@ -39,6 +39,8 @@ restarted every five seconds:
 
 ```sh
 tests/cluster/jepsen.sh 60
+# Shift node 2 by 3 ms and widen its bounds to include real time.
+BASISDB_CLOCK_SKEW_US=3000 WORKLOAD=append tests/cluster/jepsen.sh 60
 ```
 
 Its exit status is Jepsen's verdict.
