@@ -129,7 +129,7 @@ struct Damage {
 }
 
 enum Phase {
-    Open(Wal),
+    Open(Box<Wal>),
     Crashed(Crashed),
 }
 
@@ -156,7 +156,7 @@ impl Model {
         Model {
             encrypted,
             seal_before_append: false,
-            phase: Phase::Open(wal),
+            phase: Phase::Open(Box::new(wal)),
             dir,
             records: Vec::new(),
             synced: 0,
@@ -206,7 +206,7 @@ impl Model {
         self.synced = found.len();
         self.covered = self.active_len();
         self.durable = (0..=self.active).map(|id| read(self.dir.path(), id)).collect();
-        self.phase = Phase::Open(wal);
+        self.phase = Phase::Open(Box::new(wal));
         self.seal_before_append = self.encrypted;
     }
 }
@@ -372,4 +372,32 @@ fn open(dir: &Path, encrypted: bool) -> Result<Wal, WalError> {
 #[hegel::test]
 fn encrypted_recovery_keeps_every_synced_record(tc: TestCase) {
     hegel::stateful::machine(Model::new(true)).steps(100).run(tc);
+}
+
+/// A bit flip in an immutable frame or its tag must fail the entire read
+/// without appending even the earlier intact frames to the caller's buffer.
+#[hegel::test]
+fn encrypted_file_rejects_flipped_ciphertext(tc: TestCase) {
+    use basisdb_crypto::{Error, Reader, Writer};
+    use std::io::{Read, Write};
+
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("image");
+    let key = ClusterKey::from_bytes(&[8; 32]).expect("a 256-bit key");
+    let mut writer = Writer::create(&path, Some(&key)).expect("create image");
+    let len = draw_in(&tc, 1..16385);
+    writer.write_all(&vec![9; len]).expect("write image");
+    writer.finish().expect("seal image").sync_all().expect("sync image");
+    let mut raw = fs::read(&path).expect("read ciphertext");
+    let end = raw.len() - usize::try_from(basisdb_crypto::TRAILER).expect("small trailer");
+    raw[draw_in(&tc, HEADER_LEN..end)] ^= 1 << draw_in(&tc, 0..8);
+    fs::write(&path, raw).expect("inject fault");
+    let mut reader = Reader::open(&path, Some(&key)).expect("header and trailer are intact");
+    let mut output = vec![5];
+    let error = reader.read_to_end(&mut output).expect_err("corrupt frame");
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+        Some(Error::Corruption)
+    ));
+    assert_eq!(output, [5]);
 }

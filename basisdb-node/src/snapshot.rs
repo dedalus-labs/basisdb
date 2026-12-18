@@ -77,7 +77,8 @@ pub(crate) fn write_temp(
 ) -> Result<PathBuf, SnapshotError> {
     let dir = create_dir(dir)?;
     let temp = dir.join(TEMP_FILE);
-    let mut writer = BufWriter::new(Writer::create(&temp, key)?);
+    let key = key.map(ClusterKey::snapshot_key).transpose().map_err(io::Error::other)?;
+    let mut writer = BufWriter::new(Writer::create(&temp, key.as_ref())?);
     let meta = postcard::to_stdvec(&image.meta).map_err(SnapshotError::Encode)?;
     let meta_len =
         u32::try_from(meta.len()).map_err(|_| io::Error::other("snapshot meta over 4 GiB"))?;
@@ -234,7 +235,8 @@ pub(crate) fn read_file(
     key: Option<&ClusterKey>,
 ) -> Result<(SnapshotMeta, KvState), SnapshotError> {
     let mut bytes = Vec::new();
-    Reader::open(path, key)?.read_to_end(&mut bytes)?;
+    let key = key.map(ClusterKey::snapshot_key).transpose().map_err(io::Error::other)?;
+    Reader::open(path, key.as_ref())?.read_to_end(&mut bytes)?;
     let decode = |source| SnapshotError::Decode { path: path.to_path_buf(), source };
     let (meta, rest) = split_meta(&bytes, path)?;
     let meta = postcard::from_bytes(meta).map_err(decode)?;
@@ -273,7 +275,8 @@ pub(crate) fn read_meta(
     path: &Path,
     key: Option<&ClusterKey>,
 ) -> Result<SnapshotMeta, SnapshotError> {
-    let mut file = Reader::open(path, key)?;
+    let key = key.map(ClusterKey::snapshot_key).transpose().map_err(io::Error::other)?;
+    let mut file = Reader::open(path, key.as_ref())?;
     let mut len = [0; META_LEN_BYTES];
     file.read_exact(&mut len)?;
     let mut meta = vec![0; u32::from_le_bytes(len) as usize];
@@ -339,6 +342,10 @@ mod tests {
         let copied = dir.path().join("incoming-test");
         fs::copy(&path, &copied)?;
         assert_eq!(read_meta(&copied, Some(&key))?, meta);
+        let scoped = key.for_replica(1, 7);
+        let scoped_path = write_temp(dir.path(), &image, Some(&scoped))?;
+        assert_eq!(read_meta(&scoped_path, Some(&key.for_replica(2, 7)))?, meta);
+        assert!(read_meta(&scoped_path, Some(&key.for_replica(1, 8))).is_err());
         let mut damaged = raw;
         damaged[basisdb_crypto::HEADER_LEN + 100] ^= 1;
         fs::write(&copied, damaged)?;

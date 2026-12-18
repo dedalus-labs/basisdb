@@ -94,7 +94,7 @@ pub async fn force_new_cluster(config: &NodeConfig) -> anyhow::Result<Vec<Recove
         let range_config = config.for_range(range);
         let candidate = most_advanced(
             &PathBuf::from(range_config.storage.data_dir.as_str()),
-            config.encryption.as_ref(),
+            range_config.encryption.as_ref(),
         )?;
         chosen.push((range_config, candidate));
     }

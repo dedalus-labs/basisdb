@@ -65,7 +65,8 @@ impl ObjectStore for EncryptedStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
-        let (cipher, header) = AuthenticatedCipher::create(&self.key).map_err(error)?;
+        let (cipher, header) =
+            AuthenticatedCipher::create(&super::object_key(&self.key, path)?).map_err(error)?;
         let mut encoder = Encoder::new(cipher);
         let mut raw = header.to_vec();
         for bytes in payload {
@@ -108,6 +109,11 @@ impl ObjectStore for EncryptedStore {
                 self.headers.insert(path.clone(), file.clone());
                 file
             };
+        if let Some(expected) = options.extensions.get::<super::SealedRun>()
+            && expected.id != file.identity()
+        {
+            return Err(error(basisdb_crypto::Error::Corruption));
+        }
         meta.size = file.metadata().size;
         let range = options.range.as_ref().map_or_else(
             || Ok(0..file.metadata().size),
@@ -167,6 +173,46 @@ impl ObjectStore for EncryptedStore {
 mod tests {
     use super::*;
     use object_store::{ObjectStoreExt, PutMode, UpdateVersion, memory::InMemory};
+
+    #[tokio::test]
+    async fn manifest_identity_rejects_another_valid_object() {
+        let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = EncryptedStore::new(raw.clone(), ClusterKey::from_bytes(&[2; 32]).unwrap());
+        let path = Path::from("run");
+        let identity = crate::encryption::UploadIdentity::default();
+        let mut options = PutMultipartOptions::default();
+        options.extensions.insert(identity.clone());
+        let mut upload = store.put_multipart_opts(&path, options).await.unwrap();
+        upload.put_part(vec![7; 100].into()).await.unwrap();
+        upload.complete().await.unwrap();
+        let mut read = GetOptions::default();
+        read.extensions.insert(*identity.get().unwrap());
+        assert!(store.get_opts(&path, read.clone()).await.is_ok());
+        store.put(&path, vec![7; 100].into()).await.unwrap();
+        assert!(matches!(
+            store.get_opts(&path, read).await,
+            Err(object_store::Error::Generic { store: "encrypted", .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn encryption_rejects_a_manifest_copied_to_another_position() {
+        let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = EncryptedStore::new(raw.clone(), ClusterKey::from_bytes(&[2; 32]).unwrap());
+        let path = Path::from("ranges/1/replicas/1/manifests/1");
+        store.put(&path, vec![7; 100].into()).await.unwrap();
+        assert_eq!(store.get_range(&path, 0..1).await.unwrap(), vec![7]);
+        for name in [
+            "ranges/1/replicas/1/manifests/2",
+            "ranges/2/replicas/1/manifests/1",
+            "nodes/1.json",
+            "runs/1",
+        ] {
+            let target = Path::from(name);
+            raw.copy(&path, &target).await.unwrap();
+            assert!(store.get(&target).await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn conditional_writes_keep_versions_and_hide_plaintext() {

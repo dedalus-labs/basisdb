@@ -65,9 +65,81 @@ pub fn prepare_directory(dir: &Path, key: Option<&ClusterKey>) -> io::Result<()>
     File::open(dir)?.sync_all()
 }
 
+// Format v1 fixes the algorithm, version and cost. Never let untrusted
+// parameters select the amount of memory allocated before authentication.
+const PROFILE: &[u8; 16] = b"Argon2id19m2t1p1";
+
+impl ClusterKey {
+    /// Open a local encrypted directory, deriving its key once. An existing
+    /// marker must authenticate before the caller receives the key.
+    pub fn from_passphrase(dir: &Path, password: &[u8]) -> io::Result<Self> {
+        let key = Self::derive_passphrase(dir, password)?;
+        prepare_directory(dir, Some(&key))?;
+        Ok(key)
+    }
+
+    fn derive_passphrase(dir: &Path, password: &[u8]) -> io::Result<Self> {
+        use argon2::{Algorithm, Argon2, Params, Version};
+        use std::io::Read;
+        use zeroize::Zeroizing;
+        if password.is_empty() || password.len() > 4096 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid passphrase length"));
+        }
+        let marker = dir.join(MARKER);
+        let mut profile = [0u8; 32];
+        if marker.try_exists()? {
+            let mut header = [0; crate::HEADER_LEN];
+            File::open(marker)?.read_exact(&mut header)?;
+            profile.copy_from_slice(&header[144..176]);
+            if &profile[..16] != PROFILE {
+                return Err(io::Error::other(Error::Corruption));
+            }
+        } else {
+            profile[..16].copy_from_slice(PROFILE);
+            getrandom::fill(&mut profile[16..]).map_err(io::Error::other)?;
+        }
+        let params = Params::new(19 * 1024, 2, 1, Some(32))
+            .map_err(|_| io::Error::other(Error::Corruption))?;
+        let mut key = Self { secret: Zeroizing::new([0; 32]), profile, replica: None };
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(password, &profile[16..], key.secret.as_mut())
+            .map_err(|_| io::Error::other(Error::Corruption))?;
+        Ok(key)
+    }
+
+    /// Read the exact passphrase bytes from a bounded, external secret file.
+    /// Verify any existing marker without creating files during config validation.
+    /// On first boot the node persists the salt when it prepares the directory.
+    pub fn from_passphrase_file(dir: &Path, path: &Path) -> io::Result<Self> {
+        use std::io::Read;
+        let mut password = zeroize::Zeroizing::new(Vec::new());
+        File::open(path)?.take(4097).read_to_end(&mut password)?;
+        let key = Self::derive_passphrase(dir, &password)?;
+        let marker = dir.join(MARKER);
+        if marker.try_exists()? && !Reader::open(&marker, Some(&key))?.is_empty() {
+            return Err(io::Error::other(Error::Corruption));
+        }
+        Ok(key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrase_reopens_only_with_authenticated_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |password: &[u8]| ClusterKey::from_passphrase(dir.path(), password);
+        let first = open(b"correct").unwrap();
+        assert_eq!(first.id(), open(b"correct").unwrap().id());
+        assert!(open(b"wrong").is_err());
+        let marker = dir.path().join(MARKER);
+        let mut bytes = fs_err::read(&marker).unwrap();
+        bytes[144] ^= 1;
+        fs_err::write(marker, bytes).unwrap();
+        assert!(open(b"correct").is_err());
+    }
 
     #[test]
     fn directories_fail_closed_without_the_original_key() {

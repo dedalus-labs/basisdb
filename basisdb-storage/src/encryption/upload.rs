@@ -9,6 +9,7 @@ use object_store::path::Path;
 use object_store::{
     MultipartUpload, ObjectStore, PutMultipartOptions, PutPayload, PutResult, Result, UploadPart,
 };
+use sha2::{Digest, Sha256};
 
 use super::error;
 
@@ -19,6 +20,9 @@ pub struct EncryptedUpload {
     encoder: Option<Encoder>,
     pending: Vec<u8>,
     started: bool,
+    identity: Option<super::UploadIdentity>,
+    id: [u8; 16],
+    digest: Sha256,
 }
 
 impl EncryptedUpload {
@@ -29,10 +33,15 @@ impl EncryptedUpload {
         path: &Path,
         options: PutMultipartOptions,
     ) -> Result<Self> {
-        let (cipher, header) = AuthenticatedCipher::create(key).map_err(error)?;
+        let (cipher, header) =
+            AuthenticatedCipher::create(&super::object_key(key, path)?).map_err(error)?;
+        let identity = options.extensions.get::<super::UploadIdentity>().cloned();
         let inner = store.put_multipart_opts(path, options).await?;
         Ok(Self {
             inner,
+            id: cipher.id(),
+            identity,
+            digest: Sha256::new(),
             encoder: Some(Encoder::new(cipher)),
             pending: header.to_vec(),
             started: false,
@@ -66,6 +75,7 @@ impl MultipartUpload for EncryptedUpload {
             return Box::pin(async { Ok(()) });
         }
         let previous = std::mem::replace(&mut self.pending, encoded);
+        self.digest.update(&previous);
         self.inner.put_part(previous.into())
     }
 
@@ -73,8 +83,16 @@ impl MultipartUpload for EncryptedUpload {
         let encoder =
             self.encoder.take().ok_or_else(|| error(basisdb_crypto::Error::Corruption))?;
         self.pending.extend(encoder.finish().map_err(error)?);
+        self.digest.update(&self.pending);
         self.inner.put_part(std::mem::take(&mut self.pending).into()).await?;
-        self.inner.complete().await
+        let result = self.inner.complete().await?;
+        if let Some(identity) = self.identity.take() {
+            let digest = std::mem::take(&mut self.digest).finalize().into();
+            identity
+                .set(super::SealedRun { id: self.id, digest })
+                .map_err(|_| error(basisdb_crypto::Error::Corruption))?;
+        }
+        Ok(result)
     }
 
     async fn abort(&mut self) -> Result<()> {

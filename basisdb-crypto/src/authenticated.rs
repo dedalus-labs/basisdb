@@ -13,13 +13,15 @@ use crate::{ClusterKey, Error, HEADER_LEN};
 /// Authentication bytes appended to every encrypted unit.
 pub const TAG_LEN: usize = 16;
 const MAGIC: &[u8; 8] = b"BDBCRYPT";
-const SUITE: &[u8; 8] = b"AESGCM\0\0";
+const SUITE: &[u8; 8] = b"AESGCM\0\x01";
 
 /// A fresh file key with authenticated identity and domain-separated unit nonces.
 #[derive(Clone)]
 pub struct AuthenticatedCipher {
     key: Zeroizing<[u8; 32]>,
     id: [u8; 16],
+    key_id: [u8; 32],
+    pub(crate) link: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for AuthenticatedCipher {
@@ -31,10 +33,22 @@ impl std::fmt::Debug for AuthenticatedCipher {
 impl AuthenticatedCipher {
     /// Generate a file key and authenticate every byte of its sector-sized header.
     pub fn create(cluster: &ClusterKey) -> Result<(Self, [u8; HEADER_LEN]), Error> {
+        Self::create_bound(cluster, None)
+    }
+
+    pub(crate) fn create_bound(
+        cluster: &ClusterKey,
+        link: Option<[u8; 32]>,
+    ) -> Result<(Self, [u8; HEADER_LEN]), Error> {
         let mut header = [0; HEADER_LEN];
+        if let Some(data) = link {
+            header[176] = 1;
+            header[177..209].copy_from_slice(&data);
+        }
         header[..8].copy_from_slice(MAGIC);
         header[8..16].copy_from_slice(SUITE);
         header[16..48].copy_from_slice(&cluster.id());
+        header[144..176].copy_from_slice(&cluster.profile);
         getrandom::fill(&mut header[48..96]).map_err(Error::Random)?;
         let mut key = Zeroizing::new([0; 32]);
         getrandom::fill(key.as_mut()).map_err(Error::Random)?;
@@ -46,16 +60,29 @@ impl AuthenticatedCipher {
             .map_err(|_| Error::Corruption)?;
         header[96..144].copy_from_slice(&wrapped);
         let id = header[80..96].try_into().map_err(|_| Error::Corruption)?;
-        Ok((Self { key, id }, header))
+        Ok((Self { key, id, key_id: cluster.id(), link }, header))
     }
 
     /// Reject unauthenticated headers, including the previous CTR representation.
     pub fn open(cluster: &ClusterKey, header: &[u8]) -> Result<Self, Error> {
+        Self::open_bound(cluster, header, false)
+    }
+
+    pub(crate) fn open_bound(
+        cluster: &ClusterKey,
+        header: &[u8],
+        log: bool,
+    ) -> Result<Self, Error> {
         let mut aad: [u8; HEADER_LEN] = header.try_into().map_err(|_| Error::Corruption)?;
         if &aad[..8] != MAGIC || &aad[8..16] != SUITE {
             return Err(Error::Corruption);
         }
-        if aad[16..48] != cluster.id() {
+        if aad[176] != u8::from(log) {
+            return Err(Error::Corruption);
+        }
+        let link =
+            if log { Some(aad[177..209].try_into().map_err(|_| Error::Corruption)?) } else { None };
+        if aad[16..48] != cluster.id() || aad[144..176] != cluster.profile {
             return Err(Error::WrongKey);
         }
         let mut wrapped = Zeroizing::new(aad[96..144].to_vec());
@@ -66,7 +93,7 @@ impl AuthenticatedCipher {
             .map_err(|_| Error::Corruption)?;
         let key = Zeroizing::new(wrapped.as_slice().try_into().map_err(|_| Error::Corruption)?);
         let id = aad[80..96].try_into().map_err(|_| Error::Corruption)?;
-        Ok(Self { key, id })
+        Ok(Self { key, id, key_id: cluster.id(), link })
     }
 
     /// Identity authenticated by the wrapped key and every encrypted unit.
@@ -112,14 +139,19 @@ impl AuthenticatedCipher {
         let mut nonce = [0; 12];
         nonce[..4].copy_from_slice(&domain.to_be_bytes());
         nonce[4..].copy_from_slice(&sequence.to_be_bytes());
-        let mut context = self.id.to_vec();
+        let mut context = SUITE.to_vec();
+        context.extend(self.key_id);
+        context.extend(self.id);
+        if let Some(link) = self.link {
+            context.extend(link);
+        }
         context.extend_from_slice(aad);
         (nonce, context)
     }
 
     fn wrap_key(cluster: &ClusterKey, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
         let mut key = Zeroizing::new([0; 32]);
-        Hkdf::<Sha256>::new(Some(salt), cluster.0.as_ref())
+        Hkdf::<Sha256>::new(Some(salt), cluster.secret.as_ref())
             .expand(b"basisdb file wrapping\0", key.as_mut())
             .map_err(|_| Error::Corruption)?;
         Ok(key)

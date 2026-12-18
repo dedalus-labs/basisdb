@@ -52,6 +52,7 @@ pub struct FileRef {
     pub location: String,
     pub bytes: u64,
     pub sha256: [u8; 32],
+    pub(crate) sealed: Option<crate::encryption::SealedRun>,
     pub level: u8,
     /// Every key the file holds a version or range tombstone of.
     pub keys: Span,
@@ -74,13 +75,14 @@ impl Manifest {
         }
     }
 
-    /// The digest of the body, then the body with a reserved zero byte.
+    /// The digest precedes the body. Version 1 adds sealed run identities.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut body = vec![0];
+        let encrypted = self.runs.iter().any(|file| file.sealed.is_some());
+        let mut body = vec![u8::from(encrypted)];
         for number in [self.sequence, self.applied, self.watermark, self.runs.len() as u64] {
             put_varint(&mut body, number);
         }
-        self.runs.iter().for_each(|file| file.encode(&mut body));
+        self.runs.iter().for_each(|file| file.encode(&mut body, encrypted));
         put_bytes(&mut body, &self.checkpoint);
         let mut out = Sha256::digest(&body).to_vec();
         out.extend_from_slice(&body);
@@ -96,12 +98,15 @@ impl Manifest {
             return Err(Corruption::FileDigest);
         }
         let mut reader = Reader::new(body);
-        if let found @ 1..=u8::MAX = reader.byte("reserved byte")? {
+        let found = reader.byte("format version")?;
+        if found > 1 {
             return Err(Corruption::Tag { what: "manifest", found });
         }
         let (sequence, applied, watermark) = (reader.varint()?, reader.varint()?, reader.varint()?);
         let count = reader.length()?;
-        let runs = (0..count).map(|_| FileRef::decode(&mut reader)).collect::<Result<_, _>>()?;
+        let runs = (0..count)
+            .map(|_| FileRef::decode(&mut reader, found == 1))
+            .collect::<Result<_, _>>()?;
         let checkpoint = Arc::from(reader.bytes("manifest checkpoint")?);
         if !reader.is_empty() {
             return Err(Corruption::ManifestTrailingBytes);
@@ -111,7 +116,18 @@ impl Manifest {
 }
 
 impl FileRef {
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn object_digest(&self) -> &[u8; 32] {
+        self.sealed.as_ref().map_or(&self.sha256, |s| &s.digest)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>, encrypted: bool) {
+        if encrypted {
+            out.push(u8::from(self.sealed.is_some()));
+            if let Some(sealed) = self.sealed {
+                out.extend(sealed.id);
+                out.extend(sealed.digest);
+            }
+        }
         put_bytes(out, self.location.as_bytes());
         put_varint(out, self.bytes);
         out.extend_from_slice(&self.sha256);
@@ -131,7 +147,22 @@ impl FileRef {
         }
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<FileRef, Corruption> {
+    fn decode(reader: &mut Reader<'_>, encrypted: bool) -> Result<FileRef, Corruption> {
+        let sealed = if encrypted {
+            match reader.byte("encrypted run")? {
+                0 => None,
+                1 => {
+                    let mut id = [0; 16];
+                    let mut digest = [0; 32];
+                    id.copy_from_slice(reader.take(16, "run identity")?);
+                    digest.copy_from_slice(reader.take(32, "sealed digest")?);
+                    Some(crate::encryption::SealedRun { id, digest })
+                }
+                found => return Err(Corruption::Tag { what: "encrypted run", found }),
+            }
+        } else {
+            None
+        };
         let location = String::from_utf8(reader.bytes("file location")?.to_vec())
             .map_err(|_| Corruption::Utf8)?;
         let bytes = reader.varint()?;
@@ -148,7 +179,7 @@ impl FileRef {
         let log_span = (reader.varint()?, reader.varint()?);
         let entries = reader.varint()?;
         let keys = Span { start, end };
-        Ok(FileRef { location, bytes, sha256, level, keys, timestamps, log_span, entries })
+        Ok(FileRef { location, bytes, sha256, sealed, level, keys, timestamps, log_span, entries })
     }
 }
 
@@ -224,10 +255,10 @@ mod tests {
     fn reject_reserved_tag_and_trailing_bytes_with_valid_digest() {
         let mut tagged = Manifest::empty().encode();
         let mut trailing = tagged.clone();
-        tagged[DIGEST] = 1;
+        tagged[DIGEST] = 2;
         trailing.push(0);
         for (mut invalid, reason) in [
-            (tagged, Corruption::Tag { what: "manifest", found: 1 }),
+            (tagged, Corruption::Tag { what: "manifest", found: 2 }),
             (trailing, Corruption::ManifestTrailingBytes),
         ] {
             let (digest, body) = invalid.split_at_mut(DIGEST);

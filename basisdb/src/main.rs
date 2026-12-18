@@ -86,6 +86,9 @@ enum Command {
         /// An s3:// prefix for rollback durability, as on Dedalus Machines; stable when absent.
         #[arg(long)]
         incarnation_store: Option<String>,
+        /// Encrypt new storage with a generated cluster key.
+        #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+        encryption: String,
         /// Directory to write into, which must not exist yet.
         #[arg(long)]
         out: PathBuf,
@@ -152,10 +155,12 @@ async fn main() -> Result<()> {
             client_port,
             raft_port,
             incarnation_store,
+            encryption,
             out,
         } => {
             let cluster = config::NewCluster {
                 name: cluster,
+                encrypt: encryption == "on",
                 hosts,
                 listen,
                 data_dir,

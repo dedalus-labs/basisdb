@@ -41,7 +41,9 @@ peers = [
 [auth]
 mode = "none"
 
-# Encrypt new data and run-store directories with a shared raw 32-byte cluster key.
+# bdb init enables encryption and generates a shared raw 32-byte cluster key.
+# This hand-written example leaves it disabled. For a new standalone stable store,
+# passphrase_file can replace key_file and must point to a separate secret file.
 # Keep this secret outside database volumes. Relative paths use this config's directory.
 # Existing plaintext directories require migration before enabling encryption.
 # [encryption]

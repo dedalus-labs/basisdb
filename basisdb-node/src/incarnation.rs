@@ -189,7 +189,7 @@ pub struct IncarnationStore {
     store: Arc<dyn ObjectStore>,
     prefix: ObjectPath,
     cluster: String,
-    key: Option<basisdb_crypto::ClusterKey>,
+    key: Option<Arc<basisdb_crypto::ClusterKey>>,
 }
 
 /// Why the counter could not decide or record a boot.
@@ -254,12 +254,12 @@ impl IncarnationStore {
     }
 
     pub(crate) fn with_key(mut self, key: Option<&basisdb_crypto::ClusterKey>) -> Self {
-        self.key = key.cloned();
+        self.key = key.cloned().map(Arc::new);
         self
     }
 
     fn objects(&self) -> Arc<dyn ObjectStore> {
-        if let Some(key) = &self.key {
+        if let Some(key) = self.key.as_deref() {
             Arc::new(basisdb_storage::encryption::EncryptedStore::new(
                 self.store.clone(),
                 key.clone(),

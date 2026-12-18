@@ -28,6 +28,16 @@ impl Layout {
         trailer: &[u8],
     ) -> Result<Self, Error> {
         physical.checked_sub(HEADER_LEN as u64 + TRAILER).ok_or(Error::Corruption)?;
+        // An empty file stores its final frame tag in the trailer. The
+        // explicit zero length is associated data for that empty frame.
+        if physical == HEADER_LEN as u64 + TRAILER {
+            if trailer.len() != 8 + TAG_LEN || trailer[..8] != [0; 8] {
+                return Err(Error::Corruption);
+            }
+            let mut tag = trailer[8..].to_vec();
+            cipher.unseal(1, 0, &[1, 0, 0, 0, 0, 0, 0, 0, 0], &mut tag)?;
+            return Ok(Self { len: 0 });
+        }
         let mut bytes = trailer.to_vec();
         cipher.unseal(2, 0, &[], &mut bytes)?;
         let len = u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| Error::Corruption)?);
@@ -78,7 +88,8 @@ impl Layout {
         let mut decoded = Vec::with_capacity(raw.len());
         for (sequence, chunk) in (range.start / FRAME..).zip(raw.chunks(4096 + TAG_LEN)) {
             let mut bytes = chunk.to_vec();
-            cipher.unseal(1, sequence, &[], &mut bytes)?;
+            let last = sequence + 1 == self.len.div_ceil(FRAME);
+            cipher.unseal(1, sequence, &[u8::from(last)], &mut bytes)?;
             decoded.extend_from_slice(&bytes);
         }
         let start = (range.start % FRAME) as usize;
@@ -102,17 +113,17 @@ impl Encoder {
         Self { cipher, pending: Vec::new(), len: 0, sequence: 0 }
     }
 
-    /// Consume plaintext, returning every complete encrypted frame.
+    /// Retain the last frame until its final flag is known.
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<u8>, Error> {
         self.len = self.len.checked_add(bytes.len() as u64).ok_or(Error::Offset)?;
         let mut out = Vec::new();
         while !bytes.is_empty() {
+            if self.pending.len() == 4096 {
+                self.flush(&mut out, false)?;
+            }
             let n = bytes.len().min(4096 - self.pending.len());
             self.pending.extend_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
-            if self.pending.len() == 4096 {
-                self.flush(&mut out)?;
-            }
         }
         Ok(out)
     }
@@ -120,17 +131,22 @@ impl Encoder {
     /// Seal the last frame and append the encrypted length trailer.
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
-        if !self.pending.is_empty() {
-            self.flush(&mut out)?;
+        if self.len == 0 {
+            let mut tag = Vec::new();
+            self.cipher.seal(1, 0, &[1, 0, 0, 0, 0, 0, 0, 0, 0], &mut tag)?;
+            out.extend([0; 8]);
+            out.extend(tag);
+            return Ok(out);
         }
+        self.flush(&mut out, true)?;
         let mut trailer = Vec::from(self.len.to_le_bytes());
         self.cipher.seal(2, 0, &[], &mut trailer)?;
         out.extend(trailer);
         Ok(out)
     }
 
-    fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
-        self.cipher.seal(1, self.sequence, &[], &mut self.pending)?;
+    fn flush(&mut self, out: &mut Vec<u8>, last: bool) -> Result<(), Error> {
+        self.cipher.seal(1, self.sequence, &[u8::from(last)], &mut self.pending)?;
         self.sequence = self.sequence.checked_add(1).ok_or(Error::Offset)?;
         out.append(&mut self.pending);
         Ok(())
@@ -232,7 +248,8 @@ mod tests {
         let (cipher, _) = AuthenticatedCipher::create(&key).unwrap();
         let mut encoder = Encoder::new(cipher.clone());
         let mut raw = encoder.push(&[7; 8192]).unwrap();
-        let trailer = encoder.finish().unwrap();
+        raw.extend(encoder.finish().unwrap());
+        let trailer = raw.split_off(raw.len() - usize::try_from(TRAILER).unwrap());
         let physical = HEADER_LEN as u64 + raw.len() as u64 + TRAILER;
         let layout = Layout::open(&cipher, physical, &trailer).unwrap();
         let stride = usize::try_from(STRIDE).unwrap();

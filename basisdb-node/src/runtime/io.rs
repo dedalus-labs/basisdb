@@ -252,6 +252,7 @@ fn write_records(
 
 /// The nice value of the applier and image writer. Under load they run behind the Ready loop
 /// and the WAL writer, so a busy node still ticks and heartbeats inside an election timeout.
+#[cfg(target_os = "linux")]
 const BACKGROUND_NICE: i32 = 5;
 
 /// Lower the calling thread's priority. Linux keeps a nice value per thread, so `None` names

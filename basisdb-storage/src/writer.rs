@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use fastbloom::BloomFilter;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{ObjectStore, PutMultipartOptions, WriteMultipart};
 use sha2::{Digest, Sha256};
 
 use crate::Revision;
@@ -66,6 +66,7 @@ pub(crate) fn hash_prefix(prefix: &[u8]) -> u64 {
 pub(crate) struct RunWriter {
     location: String,
     upload: WriteMultipart,
+    identity: crate::encryption::UploadIdentity,
     digest: Sha256,
     offset: u64,
     block: BlockBuilder,
@@ -86,12 +87,19 @@ impl RunWriter {
         expected_keys: u64,
         block_bytes: usize,
     ) -> Result<RunWriter, Error> {
-        let upload = store.put_multipart(path).await.map_err(|error| Error::store(path, error))?;
+        let identity = crate::encryption::UploadIdentity::default();
+        let mut options = PutMultipartOptions::default();
+        options.extensions.insert(identity.clone());
+        let upload = store
+            .put_multipart_opts(path, options)
+            .await
+            .map_err(|error| Error::store(path, error))?;
         let bits = usize::try_from(expected_keys.saturating_mul(FILTER_BITS_PER_KEY).max(64))
             .unwrap_or(usize::MAX);
         Ok(RunWriter {
             location: path.to_string(),
             upload: WriteMultipart::new(upload),
+            identity,
             digest: Sha256::new(),
             offset: 0,
             block: BlockBuilder::default(),
@@ -183,6 +191,7 @@ impl RunWriter {
             location: path.to_owned(),
             bytes,
             sha256,
+            sealed: self.identity.get().copied(),
             level,
             keys,
             timestamps,

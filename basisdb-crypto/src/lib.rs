@@ -65,7 +65,11 @@ pub enum Error {
 
 /// A cluster's key-encryption key, never persisted alongside database files.
 #[derive(Clone)]
-pub struct ClusterKey(Zeroizing<[u8; 32]>);
+pub struct ClusterKey {
+    secret: Zeroizing<[u8; 32]>,
+    profile: [u8; 32],
+    replica: Option<(u32, u64)>,
+}
 
 impl std::fmt::Debug for ClusterKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,23 +78,87 @@ impl std::fmt::Debug for ClusterKey {
 }
 
 impl ClusterKey {
+    /// Create a fresh owner-only key without replacing an existing secret.
+    pub fn generate(path: &Path) -> std::io::Result<()> {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(bytes.as_mut()).map_err(std::io::Error::other)?;
+        let mut file =
+            fs_err::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?;
+        file.write_all(bytes.as_ref())?;
+        file.sync_all()?;
+        fs_err::File::open(
+            path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+        )?
+        .sync_all()
+    }
+
+    /// Bind a replica’s WAL to its stable slot and range. Snapshots
+    /// use the range alone so they can move between replicas.
+    #[must_use]
+    pub fn for_replica(&self, slot: u32, range: u64) -> Self {
+        let mut key = self.clone();
+        key.replica = Some((slot, range));
+        key
+    }
+
+    /// Derive a wrapping key for this replica's log only.
+    pub fn into_wal_key(self) -> Result<Self, Error> {
+        let Some((slot, range)) = self.replica else { return Ok(self) };
+        let mut info = b"basisdb replica WAL".to_vec();
+        info.extend(slot.to_be_bytes());
+        info.extend(range.to_be_bytes());
+        self.scoped(&info)
+    }
+
+    /// Replicas transfer snapshots within a range without re-encrypting them.
+    pub fn snapshot_key(&self) -> Result<Self, Error> {
+        let mut info = b"basisdb snapshot\0".to_vec();
+        if let Some((_, range)) = self.replica {
+            info.extend(range.to_be_bytes());
+        }
+        self.scoped(&info)
+    }
+
+    /// Bind non-movable objects to their stable logical names. Runs are
+    /// movable and are identified separately by the encrypted manifest.
+    pub fn object_key(&self, name: &str) -> Result<Self, Error> {
+        let mut info = b"basisdb named object\0".to_vec();
+        info.extend(name.as_bytes());
+        self.scoped(&info)
+    }
+
+    fn scoped(&self, info: &[u8]) -> Result<Self, Error> {
+        let mut key = self.clone();
+        hkdf::Hkdf::<Sha256>::new(None, self.secret.as_ref())
+            .expand(info, key.secret.as_mut())
+            .map_err(|_| Error::Offset)?;
+        key.replica = None;
+        Ok(key)
+    }
+
     /// Load a raw 32-byte key from the configured mounted secret.
     pub fn load(path: &Path) -> Result<Self, Error> {
-        let bytes = Zeroizing::new(fs_err::read(path).map_err(Error::KeySource)?);
+        use std::io::Read;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(33));
+        fs_err::File::open(path)
+            .and_then(|file| file.take(33).read_to_end(&mut bytes))
+            .map_err(Error::KeySource)?;
         Self::from_bytes(&bytes)
     }
 
     /// Copy externally supplied key material into zeroizing storage.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let key = bytes.try_into().map_err(|_| Error::KeyLength)?;
-        Ok(Self(Zeroizing::new(key)))
+        Ok(Self { secret: Zeroizing::new(key), profile: [0; 32], replica: None })
     }
 
     /// Identify the required key without storing its secret material.
     pub fn id(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"basisdb encryption key\0");
-        hash.update(self.0.as_ref());
+        hash.update(self.secret.as_ref());
         hash.finalize().into()
     }
 }

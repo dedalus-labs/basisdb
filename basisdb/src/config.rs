@@ -44,9 +44,17 @@ struct ConfigFile {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct EncryptionSection {
-    key_file: std::path::PathBuf,
+#[serde(untagged, deny_unknown_fields)]
+enum EncryptionSection {
+    Key { key_file: std::path::PathBuf },
+    Passphrase { passphrase_file: std::path::PathBuf },
+    Mode(EncryptionMode),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum EncryptionMode {
+    Off,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -268,19 +276,13 @@ pub(crate) fn load_node_config(path: &Path) -> Result<NodeConfig> {
         .with_context(|| format!("parsing `{}`", path.display()))
 }
 
+#[cfg(test)]
 fn parse_node_config(contents: &str) -> Result<NodeConfig> {
     parse_node_config_at(contents, Path::new("."))
 }
 
 fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
     let config: ConfigFile = toml::from_str(contents).into_diagnostic()?;
-    let encryption = config
-        .encryption
-        .as_ref()
-        .map(|section| {
-            basisdb_node::ClusterKey::load(&base.join(&section.key_file)).into_diagnostic()
-        })
-        .transpose()?;
     let tls = config
         .tls
         .as_ref()
@@ -336,6 +338,44 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
     if !retention.is_empty() && config.storage.run_store_dir.is_none() {
         return Err(miette::miette!("prefix retention requires storage.run_store_dir"));
     }
+    let secret = |name: &Path| -> Result<std::path::PathBuf> {
+        let path = fs::canonicalize(base.join(name)).into_diagnostic()?;
+        let data = Path::new(&config.storage.data_dir);
+        for dir in [Some(data), config.storage.run_store_dir.as_deref()].into_iter().flatten() {
+            match fs::canonicalize(dir) {
+                Ok(root) if path.starts_with(&root) => {
+                    return Err(miette::miette!(
+                        "encryption secrets must be outside database directories"
+                    ));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).into_diagnostic();
+                }
+                _ => {}
+            }
+        }
+        Ok(path)
+    };
+    let encryption = match config.encryption {
+        None | Some(EncryptionSection::Mode(EncryptionMode::Off)) => None,
+        Some(EncryptionSection::Key { key_file }) => {
+            Some(basisdb_node::ClusterKey::load(&secret(&key_file)?).into_diagnostic()?)
+        }
+        Some(EncryptionSection::Passphrase { passphrase_file }) => {
+            if config.cluster.peers.len() != 1 || rollback {
+                return Err(miette::miette!(
+                    "passphrase encryption requires a standalone stable node"
+                ));
+            }
+            Some(
+                basisdb_node::ClusterKey::from_passphrase_file(
+                    Path::new(&config.storage.data_dir),
+                    &secret(&passphrase_file)?,
+                )
+                .into_diagnostic()?,
+            )
+        }
+    };
     Ok(NodeConfig {
         tls,
         encryption,
@@ -508,6 +548,22 @@ mod tests {
         assert!(parse_node_config_at(&text, dir.path()).is_err());
         fs_err::remove_file(dir.path().join("cluster.key")).unwrap();
         assert!(parse_node_config_at(&text, dir.path()).is_err());
+    }
+
+    #[test]
+    fn encryption_rejects_conflicting_or_co_located_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("cluster.key");
+        fs_err::write(&secret, [3; 32]).unwrap();
+        let config = include_str!("../../basisdb.example.toml");
+        let key = "[encryption]\nkey_file = \"cluster.key\"";
+        let conflict = format!("{config}\n{key}\npassphrase_file = \"password\"");
+        assert!(parse_node_config_at(&conflict, dir.path()).is_err());
+        let inside = config.replace("./basisdb-data", &dir.path().to_string_lossy());
+        assert!(parse_node_config_at(&format!("{inside}\n{key}"), dir.path()).is_err());
+        let external = tempfile::tempdir().unwrap();
+        fs_err::os::unix::fs::symlink(&secret, external.path().join("cluster.key")).unwrap();
+        assert!(parse_node_config_at(&format!("{inside}\n{key}"), external.path()).is_err());
     }
 
     #[test]

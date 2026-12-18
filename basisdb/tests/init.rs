@@ -180,3 +180,132 @@ fn post((host, port): (&str, u16), path: &str, token: &str, body: &str) -> Resul
         _ => Err(format!("{path} on {host} failed: {response}").into()),
     }
 }
+
+#[test]
+fn init_generates_one_private_external_key_unless_explicitly_disabled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("cluster");
+    let written = init(&out, 19090, 19091)?;
+    assert!(written.status.success(), "{}", String::from_utf8_lossy(&written.stderr));
+    let key = out.join("cluster.key");
+    assert_eq!(fs_err::metadata(&key)?.permissions().mode() & 0o777, 0o600);
+    let original = fs_err::read(&key)?;
+    assert_eq!(original.len(), 32);
+    for id in 1..=HOSTS.len() {
+        let config: toml::Table =
+            toml::from_str(&fs_err::read_to_string(out.join(format!("node-{id}.toml")))?)?;
+        assert_eq!(config["encryption"]["key_file"].as_str(), Some("cluster.key"));
+    }
+    assert!(!init(&out, 19090, 19091)?.status.success());
+    assert_eq!(fs_err::read(&key)?, original);
+    let off = dir.path().join("plaintext");
+    let result = bdb()
+        .args([
+            "init",
+            "--cluster",
+            "plaintext",
+            "--host",
+            "127.0.0.1",
+            "--data-dir",
+            "data",
+            "--encryption",
+            "off",
+            "--out",
+        ])
+        .arg(&off)
+        .output()?;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(!off.join("cluster.key").exists());
+    let config: toml::Table = toml::from_str(&fs_err::read_to_string(off.join("node-1.toml"))?)?;
+    assert_eq!(config["encryption"].as_str(), Some("off"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypted_single_node_reopens_after_kill_and_refuses_wrong_secret() -> Result<()> {
+    let host = "127.0.0.1";
+    for passphrase in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("cluster");
+        let data = dir.path().join("data");
+        let port = free_port()?;
+        let result = bdb()
+            .args([
+                "init",
+                "--cluster",
+                "local",
+                "--host",
+                host,
+                "--client-port",
+                &port.to_string(),
+                "--raft-port",
+                &free_port()?.to_string(),
+                "--data-dir",
+            ])
+            .arg(&data)
+            .arg("--out")
+            .arg(&out)
+            .output()?;
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let config = out.join("node-1.toml");
+        let secret = if passphrase {
+            let text = fs_err::read_to_string(&config)?
+                .replace("key_file = \"cluster.key\"", "passphrase_file = \"password\"");
+            fs_err::write(&config, text)?;
+            fs_err::remove_file(out.join("cluster.key"))?;
+            fs_err::write(out.join("password"), b"local test passphrase")?;
+            out.join("password")
+        } else {
+            out.join("cluster.key")
+        };
+        let tokens: toml::Table =
+            toml::from_str(&fs_err::read_to_string(out.join("tokens.toml"))?)?;
+        let token = tokens["client_token"].as_str().ok_or("missing token")?;
+        assert!(bdb().args(["check-config", "--config"]).arg(&config).status()?.success());
+        assert!(!data.exists(), "checking a config must not initialize storage");
+        let start = || bdb().args(["start", "--config"]).arg(&config).stdout(Stdio::null()).spawn();
+        for first in [true, false] {
+            let mut nodes = Nodes(vec![start()?]);
+            let mut leader = false;
+            for _ in 0..WAITS {
+                if let Some(status) = nodes.0[0].try_wait()? {
+                    return Err(format!("node exited early with {status}").into());
+                }
+                if ready(host, port).unwrap_or(false)
+                    && post((host, port), "basisdb.kv.v1.KvService/Status", token, "{}")
+                        .is_ok_and(|s| s.contains(r#""mode":"leader""#))
+                {
+                    leader = true;
+                    break;
+                }
+                sleep(WAIT).await;
+            }
+            assert!(leader);
+            if first {
+                let put = r#"{"success":[{"requestPut":{"key":"aW5pdA==","value":"b2s="}}]}"#;
+                let reply = post((host, port), "basisdb.kv.v1.KvService/Txn", token, put)?;
+                assert!(reply.contains(r#""succeeded":true"#), "{reply}");
+            }
+            let read = post(
+                (host, port),
+                "basisdb.kv.v1.KvService/Range",
+                token,
+                r#"{"key":"aW5pdA=="}"#,
+            )?;
+            assert!(read.contains(r#""value":"b2s=""#), "{read}");
+        }
+        assert!(fs_err::read(data.join(".basisdb-encryption"))?.starts_with(b"BDBCRYPT"));
+        let mut bytes = fs_err::read(&secret)?;
+        bytes[0] ^= 1;
+        fs_err::write(&secret, bytes)?;
+        let mut wrong = Nodes(vec![start()?]);
+        for _ in 0..WAITS {
+            if wrong.0[0].try_wait()?.is_some() {
+                break;
+            }
+            sleep(WAIT).await;
+        }
+        assert!(wrong.0[0].try_wait()?.is_some_and(|status| !status.success()));
+    }
+    Ok(())
+}
