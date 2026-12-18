@@ -502,11 +502,13 @@ def exercise(case: hegel.TestCase) -> None:
 
 
 def wait_for_cluster() -> None:
-    print("Waiting for every replica to answer and a serving leader", flush=True)
+    print("Waiting for the initial voters and a serving leader", flush=True)
     while True:
         try:
-            for url in replicas():
-                rpc(url, "Status", {})
+            # The joining node has no directory until a workload adds it.
+            for node, url in enumerate(replicas(), start=1):
+                if node != JOINING_NODE:
+                    rpc(url, "Status", {})
             read(leader(key=REGISTERS), "readiness-check")
             return
         except Unavailable:
