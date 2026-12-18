@@ -269,7 +269,7 @@ cannot bind these descriptions. Avoid mixed-version use of such indexes.
 
 A bounded list of constants can yield several probes. Preserve the column
 pairings in row-valued IN. Stop extending a prefix before its Cartesian
-product would exceed the statement budget. Never truncate the row set.
+product would exceed 1,000 probes. Never truncate the row set.
 The residual predicate runs on every candidate with SQL NULL semantics.
 
 A nonunique entry stores its missing primary-key components in the suffix.
