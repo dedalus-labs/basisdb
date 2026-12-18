@@ -143,6 +143,12 @@ impl PeerTransport {
         }
     }
 
+    /// Keep a late test replica unreachable, including from queued appends.
+    #[cfg(test)]
+    pub(crate) fn withhold_route(&self, slot: Slot) {
+        write_peers(&self.peers).remove(&slot);
+    }
+
     /// Route messages for `slot` to `addr` over fresh streams, replacing any earlier
     /// ones, so a member that rejoins at the same address is never sent down a
     /// connection to the process it replaced.

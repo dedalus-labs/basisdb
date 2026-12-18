@@ -460,7 +460,35 @@ async fn wait_for_cluster_leader(runtimes: &[Arc<RaftRuntime>], nodes: &[usize])
         .ok_or_else(|| anyhow::anyhow!("Raft cluster did not elect exactly one leader"))
 }
 
-/// Wait until `check` holds, checking again whenever any of `runtimes` publishes a status.
+/// The applier can finish installing a snapshot after Raft has already
+/// published its index. Leave the runtime parked so no further status arrives.
+#[tokio::test]
+async fn observe_snapshot_install_without_another_raft_update() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_ranges, runtime, state) = Ranges::open_first(&test_config(dir.path())).await?;
+    let nodes = [&*runtime];
+    let wait = until(&nodes, || async { Ok(state.read().await.snapshots_installed > 0) });
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    state.write().await.snapshots_installed = 1;
+    tokio::time::timeout(Duration::from_secs(2), wait).await??;
+    Ok(())
+}
+
+/// Wake promptly on Raft progress, but also recheck state that can change
+/// independently. In particular, Raft can publish a snapshot's index before
+/// the applier installs it. The caller's outer deadline still bounds the wait.
+async fn wait_for_progress(
+    statuses: &mut [tokio::sync::watch::Receiver<crate::runtime::Status>],
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
+    tokio::select! {
+        (result, _, _) = futures_util::future::select_all(changes) => result,
+        () = tokio::time::sleep(Duration::from_millis(50)) => Ok(()),
+    }
+}
+
+/// Wait until `check` holds or the deadline expires.
 pub(super) async fn until<Fut>(
     runtimes: &[&RaftRuntime],
     mut check: impl FnMut() -> Fut,
@@ -477,14 +505,13 @@ where
             if check().await? {
                 return Ok::<(), anyhow::Error>(());
             }
-            let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
-            futures_util::future::select_all(changes).await.0?;
+            wait_for_progress(&mut statuses).await?;
         }
     };
     tokio::time::timeout(WAIT_LIMIT, held).await?
 }
 
-/// Evaluate `check` after every turn any of `nodes` publishes, until it yields a value.
+/// Recheck after status changes and during quiet periods until a value is available.
 async fn until_status<T>(
     runtimes: &[Arc<RaftRuntime>],
     nodes: &[usize],
@@ -498,8 +525,7 @@ async fn until_status<T>(
         if let Some(value) = check() {
             return Some(value);
         }
-        let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
-        if futures_util::future::select_all(changes).await.0.is_err() {
+        if wait_for_progress(&mut statuses).await.is_err() {
             return None;
         }
     }
