@@ -311,3 +311,30 @@ pub(crate) fn run_corpus(seed: u64, rows: usize) -> Vec<String> {
         event.to_string()
     }).collect()
 }
+
+#[test]
+fn dictionary_groups_cross_batches_and_segments_with_ties_and_overflow() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut lines:Vec<_>=(0..(SEGMENT_LINES+12_000)).map(|i|{
+        let id=(i*37)%2048;
+        let ts=match i {
+            0=>i64::MIN,
+            71_680=>i64::MAX,
+            _=>i64::try_from(i/16).expect("small timestamp"),
+        };
+        format!(r#"{{"kind":"commit","commit":{{"operation":"create","collection":"app.bsky.feed.post"}},"did":"user{id}","time_us":{ts}}}"#)
+    }).collect();
+    for variant in ["dense", "nullable", "mixed"] {
+        if variant == "nullable" {
+            lines[2] = lines[2].replace(r#""user74""#, "null");
+        }
+        if variant == "mixed" {
+            lines[3] = lines[3].replace(r#""time_us":0"#, r#""time_us":"7""#);
+        }
+        write_table(&lines, dir.path());
+        for plan in jsonbench_plans().iter().skip(3) {
+            let result = exec::execute_table(plan, dir.path()).expect("reads dictionary groups");
+            assert_eq!(result, expected(plan, &lines), "{variant}");
+        }
+    }
+}

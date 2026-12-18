@@ -20,6 +20,7 @@ mod bind;
 mod group;
 mod project;
 mod runs;
+mod spans;
 mod table;
 mod topk;
 
@@ -101,6 +102,9 @@ pub fn execute_table(plan: &Plan, dir: &FsPath) -> Result<Table, ExecError> {
         return project::execute(plan, &store::read_table(dir, paths.as_deref())?);
     }
     let hasher = fixed_hasher();
+    if let Some(result) = spans::execute(plan, dir)? {
+        return Ok(result);
+    }
     if let Some(bound) = topk::Bound::of(plan)
         && let Some(partitioned) = topk::aggregate(plan, dir, &bound, &hasher)?
     {
