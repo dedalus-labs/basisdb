@@ -17,6 +17,8 @@ use crate::mutation::Mutation;
 use crate::store::{Event, Page, Record, Version};
 use crate::value::Value;
 
+mod union;
+
 /// The keys an operation or compare covers.
 pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
@@ -302,6 +304,7 @@ struct Deletes<'a>(Vec<Range<Cut<'a>>>);
 impl<'a> Deletes<'a> {
     fn new(ops: &'a [Op]) -> Self {
         use Cut::{First, Key, Last};
+        use union::{Merge, merge};
 
         // Half-open spans let us merge touching boundaries without losing a
         // gap when both deletes exclude the same key.
@@ -327,11 +330,14 @@ impl<'a> Deletes<'a> {
         // dedup_by drops its first argument, so extend the second in place.
         spans.sort_unstable_by_key(|span| span.start);
         spans.dedup_by(|next, kept| {
-            if next.start > kept.end {
-                return false;
+            match merge(next.start.cmp(&kept.end), next.end.cmp(&kept.end)) {
+                Merge::Separate => false,
+                Merge::Contained => true,
+                Merge::Extend => {
+                    kept.end = next.end;
+                    true
+                }
             }
-            kept.end = kept.end.max(next.end);
-            true
         });
         Self(spans)
     }

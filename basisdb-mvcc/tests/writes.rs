@@ -170,6 +170,40 @@ fn large_branch_conflict_detection_is_exact(tc: TestCase) {
     }
 }
 
+/// Exercise the Rust adapter around the verified merge decision. The
+/// standard range predicate is independent of cut ordering and binary search.
+#[test]
+fn delete_index_matches_raw_bounds() {
+    let keys: &[&[u8]] = &[b"", b"\0", b"a", b"a\0", b"a\0\0", b"b", b"\xff", b"\xff\0"];
+    let mut bounds = vec![Bound::Unbounded];
+    for key in keys {
+        bounds.extend([Bound::Included(key.to_vec()), Bound::Excluded(key.to_vec())]);
+    }
+    let spans: Vec<_> = bounds
+        .iter()
+        .flat_map(|start| bounds.iter().map(move |end| (start.clone(), end.clone())))
+        .collect();
+    for a in &spans {
+        for b in &spans {
+            let mut ops = [
+                Op::DeleteRange { keys: a.clone() },
+                Op::DeleteRange { keys: b.clone() },
+                Op::Put { key: Vec::new(), value: Value::Null },
+            ];
+            for key in keys {
+                let key = key.to_vec();
+                ops[2] = Op::Put { key: key.clone(), value: Value::Null };
+                let expected = if a.contains(&key) || b.contains(&key) {
+                    Err(Conflict::DuplicateKey { key })
+                } else {
+                    Ok(())
+                };
+                assert_eq!(basisdb_mvcc::txn::check_writes(&ops), expected, "{ops:?}");
+            }
+        }
+    }
+}
+
 /// Only the conflict index may merge deletes. Each operation reports the
 /// rows still visible when its turn arrives, even in reverse key order.
 #[test]
