@@ -161,3 +161,7 @@ impl RaftRuntime {
         self.shared.failed.load(Ordering::Acquire)
     }
 }
+
+// Each admission takes one permit. A topology writer reserves the full set,
+// so new attempts get a retryable refusal as soon as a drain starts.
+const ADMISSION_PERMITS: u32 = 65_536;

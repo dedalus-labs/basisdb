@@ -80,29 +80,30 @@ def split_sentinels(layout: list[tuple[int, bytes, bytes]]) -> bool:
     return any(KEYS[0] < end <= KEYS[-1] for _, _, end in layout if end)
 
 
-def mutate(key: bytes, delete: bool) -> None:
-    if delete:
+def mutate(key: bytes, value: bytes | None) -> None:
+    if value is None:
         op = {"requestDeleteRange": {"key": b64(key)}}
     else:
-        op = {"requestPut": {"key": b64(key), "value": b64(VALUE)}}
+        op = {"requestPut": {"key": b64(key), "value": b64(value)}}
     run(0, lambda url: txn(url, {"success": [op]}), key)
 
 
-def exercise(seconds: int) -> bool:
-    deadline = time.monotonic() + seconds
+def exercise(deadline: float, cycle: int) -> bool:
+    # An old copy of a sentinel must not satisfy a later cycle.
+    value = str(cycle).encode() + VALUE
     wait_for_layout(deadline, lambda layout: not split_sentinels(layout))
     for key in KEYS:
-        eventually(deadline, lambda key=key: mutate(key, delete=False))
+        eventually(deadline, lambda key=key: mutate(key, value))
     wait_for_layout(deadline, split_sentinels)
     properties.reachable("A range splits under the workload")
     for key in KEYS[1:-1]:
-        eventually(deadline, lambda key=key: mutate(key, delete=True))
+        eventually(deadline, lambda key=key: mutate(key, None))
     wait_for_layout(deadline, lambda layout: not split_sentinels(layout))
     properties.reachable("A range merges under the workload")
     intact = True
     for key in (KEYS[0], KEYS[-1]):
         response = eventually(deadline, lambda key=key: run(0, lambda url: range_at(url, key, b""), key))
-        found = [record["value"] for record in response.get("kvs", [])] == [b64(VALUE)]
+        found = [record["value"] for record in response.get("kvs", [])] == [b64(value)]
         intact &= found
         properties.always(
             found,
@@ -112,17 +113,24 @@ def exercise(seconds: int) -> bool:
     return intact
 
 
-def main(seconds: int) -> None:
+def main(seconds: int, cycles: int) -> None:
     intact = False
     try:
-        intact = exercise(seconds)
+        deadline = time.monotonic() + seconds
+        for cycle in range(cycles):
+            if not exercise(deadline, cycle):
+                raise AssertionError("range handoff lost an acknowledged value")
+            print(f"completed split/merge cycle {cycle + 1}", file=sys.stderr, flush=True)
+        intact = True
     finally:
         properties.always(intact, "A merge either completes or leaves both ranges serving")
-    if not intact:
-        raise AssertionError("range handoff lost an acknowledged value")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("seconds", type=int, nargs="?", default=60)
-    main(parser.parse_args().seconds)
+    parser.add_argument("--cycles", type=int, default=2)
+    args = parser.parse_args()
+    if args.cycles < 1:
+        parser.error("--cycles must be positive")
+    main(args.seconds, args.cycles)

@@ -67,19 +67,27 @@ impl RaftRuntime {
 
     /// Propose a command and wait for the result of the entry that applied it.
     pub(crate) async fn propose(&self, command: KvCommand) -> Result<KvApplyResult, ConnectError> {
-        if self.config.merge_split_bytes.is_some() && command.changes_data() {
+        // Reserve admission before reading the fence so a cut cannot race a stale check.
+        let _admission = if self.config.merge_split_bytes.is_some() && command.changes_data() {
+            let permit = self
+                .topology_gate
+                .try_acquire()
+                .map_err(|_| ConnectError::unavailable("range is draining writes"))?;
             let state = self.state.read().await;
             if state.topology.blocks_changes() || state.topology.preparing.is_some() {
-                return Err(ConnectError::unavailable("range is draining writes for a merge"));
+                return Err(ConnectError::unavailable("range is draining writes"));
             }
-        }
+            Some(permit)
+        } else {
+            None
+        };
         let _fence = if matches!(
             command,
             KvCommand::FenceMerge { .. } | KvCommand::PrepareMerge(_) | KvCommand::SplitRange(_)
         ) {
             let guard = self
                 .topology_gate
-                .acquire()
+                .acquire_many(super::ADMISSION_PERMITS)
                 .await
                 .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
             self.topology_barrier().await?;
@@ -130,7 +138,7 @@ impl RaftRuntime {
     ) -> Result<LogIndex, ConnectError> {
         let _topology = self
             .topology_gate
-            .acquire()
+            .acquire_many(super::ADMISSION_PERMITS)
             .await
             .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
         if self.config.merge_split_bytes.is_some() {

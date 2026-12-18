@@ -124,7 +124,9 @@ mod tests {
     #[allow(clippy::expect_used)]
     fn merge_ownership_is_exhaustive_at_each_crash_boundary(tc: TestCase) {
         let boundary = tc.draw(gs::integers::<u8>().min_value(1));
-        let crash_before = tc.draw(gs::integers::<u8>().max_value(4));
+        // Each bit selects a crash boundary independently for each leader.
+        let source_crashes = tc.draw(gs::integers::<u8>());
+        let destination_crashes = tc.draw(gs::integers::<u8>());
         let abort = tc.draw(gs::booleans());
         let split = Split {
             previous: Descriptor {
@@ -140,12 +142,14 @@ mod tests {
         let id = MergeId { right: pair.right.id, fence_index: 2 };
         let mut source = Topology::default();
         let mut destination = Topology::default();
-        for phase in 0..=4 {
-            if phase == crash_before {
+        for phase in 0..=5 {
+            if source_crashes & (1 << phase) != 0 {
                 source = postcard::from_bytes(
                     &postcard::to_stdvec(&source).expect("encode source state"),
                 )
                 .expect("decode source state");
+            }
+            if destination_crashes & (1 << phase) != 0 {
                 destination = postcard::from_bytes(
                     &postcard::to_stdvec(&destination).expect("encode destination state"),
                 )
@@ -163,9 +167,24 @@ mod tests {
                         .decisions
                         .insert(id, MergeDecision::Committed { index: 3, pair: pair.clone() });
                 }
+                3 => {
+                    // A delayed competing decision must not replace the first.
+                    let late = if abort {
+                        MergeDecision::Committed { index: 4, pair: pair.clone() }
+                    } else {
+                        MergeDecision::Aborted
+                    };
+                    destination.decisions.entry(id).or_insert(late);
+                }
                 4 if abort => source.fence = None,
                 4 => source.retired = Some(id),
                 _ => {}
+            }
+            let merged =
+                matches!(destination.decisions.get(&id), Some(MergeDecision::Committed { .. }));
+            assert_eq!(merged, destination.owner.is_some());
+            if source.retired.is_some() {
+                assert!(merged);
             }
             let left = destination.owner.as_ref().unwrap_or(&pair.left);
             for key in 0..=u8::MAX {
@@ -174,7 +193,9 @@ mod tests {
                     key.as_slice() >= descriptor.span.start.as_slice()
                         && descriptor.span.end.as_deref().is_none_or(|end| key.as_slice() < end)
                 };
-                let right_owns = destination.owner.is_none() && owns(&pair.right);
+                let right_owns = source.retired.is_none()
+                    && !(source.fence.is_some() && merged)
+                    && owns(&pair.right);
                 assert_eq!(u8::from(owns(left)) + u8::from(right_owns), 1);
             }
         }

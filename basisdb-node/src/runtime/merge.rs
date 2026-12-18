@@ -116,8 +116,7 @@ impl Applier {
             let left = self
                 .executor
                 .block_on(crate::merge::measure(&state.read_store(), &pair.left, threshold / 2))
-                .map_err(RuntimeError::ApplyStorage)?
-                .0;
+                .map_err(RuntimeError::ApplyStorage)?;
             if (u128::from(left) + u128::from(merge.fence.live_bytes)) * 2 >= u128::from(threshold)
             {
                 return reject(&mut state);
