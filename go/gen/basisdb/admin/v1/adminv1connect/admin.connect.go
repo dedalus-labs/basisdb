@@ -52,6 +52,8 @@ const (
 	AdminServiceRejoinProcedure = "/basisdb.admin.v1.AdminService/Rejoin"
 	// AdminServiceDigestProcedure is the fully-qualified name of the AdminService's Digest RPC.
 	AdminServiceDigestProcedure = "/basisdb.admin.v1.AdminService/Digest"
+	// AdminServiceSplitRangeProcedure is the fully-qualified name of the AdminService's SplitRange RPC.
+	AdminServiceSplitRangeProcedure = "/basisdb.admin.v1.AdminService/SplitRange"
 	// AdminServiceBumpRangeGenerationProcedure is the fully-qualified name of the AdminService's
 	// BumpRangeGeneration RPC.
 	AdminServiceBumpRangeGenerationProcedure = "/basisdb.admin.v1.AdminService/BumpRangeGeneration"
@@ -83,6 +85,9 @@ type AdminServiceClient interface {
 	// Digest hashes the keys a read at a revision sees on this node, so
 	// replicas can be compared without sending their data.
 	Digest(context.Context, *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error)
+	// Schedule a split on the metadata leader. The reply confirms a durable
+	// intent. Status reports the new owners after both groups are ready.
+	SplitRange(context.Context, *connect.Request[v1.SplitRangeRequest]) (*connect.Response[v1.SplitRangeResponse], error)
 	// Invalidate cached routes for an existing data range. The descriptor's
 	// bounds and replica placement stay fixed.
 	BumpRangeGeneration(context.Context, *connect.Request[v1.BumpRangeGenerationRequest]) (*connect.Response[v1.BumpRangeGenerationResponse], error)
@@ -138,6 +143,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("Digest")),
 			connect.WithClientOptions(opts...),
 		),
+		splitRange: connect.NewClient[v1.SplitRangeRequest, v1.SplitRangeResponse](
+			httpClient,
+			baseURL+AdminServiceSplitRangeProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SplitRange")),
+			connect.WithClientOptions(opts...),
+		),
 		bumpRangeGeneration: connect.NewClient[v1.BumpRangeGenerationRequest, v1.BumpRangeGenerationResponse](
 			httpClient,
 			baseURL+AdminServiceBumpRangeGenerationProcedure,
@@ -161,6 +172,7 @@ type adminServiceClient struct {
 	transferLeadership  *connect.Client[v1.TransferLeadershipRequest, v1.TransferLeadershipResponse]
 	rejoin              *connect.Client[v1.RejoinRequest, v1.RejoinResponse]
 	digest              *connect.Client[v1.DigestRequest, v1.DigestResponse]
+	splitRange          *connect.Client[v1.SplitRangeRequest, v1.SplitRangeResponse]
 	bumpRangeGeneration *connect.Client[v1.BumpRangeGenerationRequest, v1.BumpRangeGenerationResponse]
 	fenceRangeWrites    *connect.Client[v1.FenceRangeWritesRequest, v1.FenceRangeWritesResponse]
 }
@@ -193,6 +205,11 @@ func (c *adminServiceClient) Rejoin(ctx context.Context, req *connect.Request[v1
 // Digest calls basisdb.admin.v1.AdminService.Digest.
 func (c *adminServiceClient) Digest(ctx context.Context, req *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error) {
 	return c.digest.CallUnary(ctx, req)
+}
+
+// SplitRange calls basisdb.admin.v1.AdminService.SplitRange.
+func (c *adminServiceClient) SplitRange(ctx context.Context, req *connect.Request[v1.SplitRangeRequest]) (*connect.Response[v1.SplitRangeResponse], error) {
+	return c.splitRange.CallUnary(ctx, req)
 }
 
 // BumpRangeGeneration calls basisdb.admin.v1.AdminService.BumpRangeGeneration.
@@ -228,6 +245,9 @@ type AdminServiceHandler interface {
 	// Digest hashes the keys a read at a revision sees on this node, so
 	// replicas can be compared without sending their data.
 	Digest(context.Context, *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error)
+	// Schedule a split on the metadata leader. The reply confirms a durable
+	// intent. Status reports the new owners after both groups are ready.
+	SplitRange(context.Context, *connect.Request[v1.SplitRangeRequest]) (*connect.Response[v1.SplitRangeResponse], error)
 	// Invalidate cached routes for an existing data range. The descriptor's
 	// bounds and replica placement stay fixed.
 	BumpRangeGeneration(context.Context, *connect.Request[v1.BumpRangeGenerationRequest]) (*connect.Response[v1.BumpRangeGenerationResponse], error)
@@ -279,6 +299,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("Digest")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSplitRangeHandler := connect.NewUnaryHandler(
+		AdminServiceSplitRangeProcedure,
+		svc.SplitRange,
+		connect.WithSchema(adminServiceMethods.ByName("SplitRange")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceBumpRangeGenerationHandler := connect.NewUnaryHandler(
 		AdminServiceBumpRangeGenerationProcedure,
 		svc.BumpRangeGeneration,
@@ -305,6 +331,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceRejoinHandler.ServeHTTP(w, r)
 		case AdminServiceDigestProcedure:
 			adminServiceDigestHandler.ServeHTTP(w, r)
+		case AdminServiceSplitRangeProcedure:
+			adminServiceSplitRangeHandler.ServeHTTP(w, r)
 		case AdminServiceBumpRangeGenerationProcedure:
 			adminServiceBumpRangeGenerationHandler.ServeHTTP(w, r)
 		case AdminServiceFenceRangeWritesProcedure:
@@ -340,6 +368,10 @@ func (UnimplementedAdminServiceHandler) Rejoin(context.Context, *connect.Request
 
 func (UnimplementedAdminServiceHandler) Digest(context.Context, *connect.Request[v1.DigestRequest]) (*connect.Response[v1.DigestResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("basisdb.admin.v1.AdminService.Digest is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SplitRange(context.Context, *connect.Request[v1.SplitRangeRequest]) (*connect.Response[v1.SplitRangeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("basisdb.admin.v1.AdminService.SplitRange is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) BumpRangeGeneration(context.Context, *connect.Request[v1.BumpRangeGenerationRequest]) (*connect.Response[v1.BumpRangeGenerationResponse], error) {

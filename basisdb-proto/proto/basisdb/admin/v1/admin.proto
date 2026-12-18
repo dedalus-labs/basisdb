@@ -37,6 +37,10 @@ service AdminService {
   // replicas can be compared without sending their data.
   rpc Digest(DigestRequest) returns (DigestResponse);
 
+  // Schedule a split on the metadata leader. The reply confirms a durable
+  // intent. Status reports the new owners after both groups are ready.
+  rpc SplitRange(SplitRangeRequest) returns (SplitRangeResponse);
+
   // Invalidate cached routes for an existing data range. The descriptor's
   // bounds and replica placement stay fixed.
   rpc BumpRangeGeneration(BumpRangeGenerationRequest) returns (BumpRangeGenerationResponse);
@@ -157,4 +161,15 @@ message FenceRangeWritesRequest {
 message FenceRangeWritesResponse {
   // The first committed fence index for this generation.
   uint64 index = 1;
+}
+
+message SplitRangeRequest {
+  uint64 range_id = 1;
+  uint64 expected_generation = 2;
+  // A store key strictly inside the current span. It starts the right child.
+  bytes split_key = 3;
+}
+
+message SplitRangeResponse {
+  uint64 child_range_id = 1;
 }

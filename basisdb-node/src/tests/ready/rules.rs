@@ -209,3 +209,47 @@ pub(super) fn check_recovery(
     );
     Ok(())
 }
+
+/// A split must partition all acknowledged keys even when the threshold
+/// is crossed in the first page and the median is beyond the first 1024.
+#[tokio::test]
+async fn split_partitions_every_acknowledged_key_at_the_live_median() -> Result<()> {
+    use std::ops::Bound::Included;
+
+    use basisdb_mvcc::{Events, Op, Txn, Value};
+
+    use crate::command::KvState;
+    use crate::directory::Descriptor;
+    use crate::range::{RangeId, Span};
+    use crate::topology::Split;
+
+    let state = KvState::new();
+    let keys: Vec<_> = (0_u32..2051).map(|n| n.to_be_bytes().to_vec()).collect();
+    for (index, chunk) in keys.chunks(100).enumerate() {
+        let success = chunk
+            .iter()
+            .map(|key| Op::Put { key: key.clone(), value: Value::Bytes(key.clone()) })
+            .collect();
+        state.store.apply(
+            u64::try_from(index + 1)?,
+            Txn { success, ..Txn::default() },
+            Events::Skip,
+        )?;
+    }
+    let previous = Descriptor {
+        id: RangeId(1),
+        generation: 1,
+        span: Span { start: keys[1].clone(), end: Some(keys[2050].clone()) },
+    };
+    let store = state.read_store();
+    let (bytes, middle) = crate::merge::measure_for_split(&store, &previous, 1).await?;
+    assert_eq!(bytes, 2049 * 8);
+    assert_eq!(middle.as_ref(), Some(&keys[1025]));
+    let split = Split { previous, child: RangeId(2), at: middle.expect("median") };
+    let (left, right) = split.children().expect("valid split");
+    for key in &keys[1..2050] {
+        let point = (Included(key.clone()), Included(key.clone()));
+        assert_ne!(left.span.covers(&point), right.span.covers(&point));
+    }
+    Ok(())
+}

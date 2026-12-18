@@ -297,6 +297,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         durability: Durability::Stable,
         join: false,
         split_keys: Vec::new(),
+        online_merges: false,
         merge_split_bytes: None,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,

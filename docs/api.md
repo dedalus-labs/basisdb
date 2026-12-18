@@ -147,8 +147,18 @@ online_merges = true
 split_bytes = 536870912
 ```
 
-A range splits after exceeding the configured size in live keys and values.
-Two adjacent ranges with the same membership and watermark may merge when
+The `[ranges]` section enables automatic splits independently of
+`online_merges`, which defaults to false. The default `split_bytes` is 512 MiB.
+When live keys and values exceed this size, the median live key starts the
+right child. A single key cannot split. The children share immutable runs.
+
+To choose a boundary, send `AdminService.SplitRange` to the metadata leader
+with `range_id`, `expected_generation` from `Status`, and a `split_key` strictly
+inside the span. The response names the reserved `child_range_id` once the
+intent is durable. Wait for `Status` to publish the new spans before routing
+to the child. A different boundary for the same pending split is rejected.
+
+With `online_merges = true`, two adjacent ranges with the same membership and watermark may merge when
 their combined live size is less than half the threshold. A merge retains the
 left range. The directory publishes the widened span in a single metadata
 transaction. During handoff a current read or mutation can receive a
