@@ -225,6 +225,7 @@ impl Cluster {
                 join: id == 3,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
                 time: options.time,
+                online_merges: options.topology,
                 merge_split_bytes: options.topology.then_some(512 * 1024 * 1024),
                 snapshot_entries,
                 snapshot_catch_up_entries: 0,

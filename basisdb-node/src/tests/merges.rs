@@ -30,6 +30,7 @@ async fn merge_fences_writes_moves_history_and_reopens_with_one_owner() -> Resul
     config.durability = crate::incarnation::Durability::Stable;
     config.run_store_dir = Some(root.path().join("runs"));
     config.split_keys = vec![b"m".to_vec()];
+    config.online_merges = true;
     config.merge_split_bytes = Some(512 * 1024 * 1024);
 
     let ranges = Arc::new(Ranges::open(&config).await?);
@@ -261,6 +262,7 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
     config.time = time;
     config.durability = crate::incarnation::Durability::Stable;
     config.run_store_dir = Some(root.path().join("runs"));
+    config.online_merges = true;
     config.merge_split_bytes = Some(512 * 1024 * 1024);
     let ranges = Arc::new(Ranges::open(&config).await?);
     let driver = tokio::spawn({
@@ -298,7 +300,14 @@ async fn split_and_merge(time: crate::TimeConfig) -> Result<()> {
     };
     let mut retry = None;
     let descriptor = ranges.descriptor(ranges.first()).context("initial range")?;
-    crate::meta::schedule_split(&ranges, descriptor, b"m".to_vec()).await?;
+    let child_id = crate::meta::schedule_split(&ranges, descriptor.clone(), b"m".to_vec()).await?;
+    assert_eq!(child_id, RangeId(2));
+    assert_eq!(
+        crate::meta::schedule_split(&ranges, descriptor.clone(), b"m".to_vec()).await?,
+        child_id
+    );
+    let conflict = crate::meta::schedule_split(&ranges, descriptor, b"n".to_vec()).await;
+    assert_eq!(conflict.expect_err("conflicting split").code, ErrorCode::Aborted);
     let split_worker = tokio::spawn({
         let ranges = ranges.clone();
         async move { crate::merge::run(&ranges, 1).await }
@@ -466,4 +475,67 @@ async fn merge_recovers_after_the_right_leader_disappears_at_the_fence() -> Resu
         let _ = task.await;
     }
     verified
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_splits_keep_every_acknowledged_value_readable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut config = test_config(&root.path().join("node"));
+    config.durability = crate::incarnation::Durability::Stable;
+    config.run_store_dir = Some(root.path().join("runs"));
+    config.online_merges = false;
+    // Each record has eight live bytes. Two rounds leave four groups of 16.
+    let threshold = 128;
+    config.merge_split_bytes = Some(threshold);
+    let ranges = Arc::new(Ranges::open(&config).await?);
+    let driver = tokio::spawn({
+        let ranges = ranges.clone();
+        async move {
+            futures_util::future::try_join_all(ranges.all().map(|r| r.runtime.clone().run())).await
+        }
+    });
+    let catalog = tokio::spawn({
+        let ranges = ranges.clone();
+        async move { crate::meta::run(&ranges).await }
+    });
+    wait_for_generation(&ranges, 1).await?;
+    wait_for_runtime_leader(&ranges.first().runtime).await?;
+    let api = KvApi::new(ranges.clone());
+    let keys: Vec<_> = (1_u32..=64).map(u32::to_be_bytes).collect();
+    let success = keys.iter().rev().map(|key| put(key, key)).collect();
+    assert!(api.txn_apply(TxnRequest { success, ..Default::default() }).await?.succeeded);
+    let worker = tokio::spawn({
+        let ranges = ranges.clone();
+        async move { crate::merge::run(&ranges, threshold).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ranges.descriptors().len() < 4 || ranges.live().count() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("waiting for automatic splits")?;
+    for group in ranges.live() {
+        wait_for_runtime_leader(&group.runtime).await?;
+    }
+    let spans = ranges.descriptors();
+    assert_eq!(spans.len(), 4);
+    for (descriptor, key) in spans.iter().skip(1).zip(keys.iter().step_by(16).skip(1)) {
+        assert_eq!(descriptor.span.start, *key);
+    }
+    for key in &keys {
+        let reply = api.range_at(range(key, b"", 0)).await?;
+        assert_eq!(reply.kvs.len(), 1);
+        assert_eq!(reply.kvs[0].value, *key);
+    }
+    worker.abort();
+    catalog.abort();
+    let _ = worker.await;
+    let _ = catalog.await;
+    for group in ranges.all() {
+        group.runtime.stop();
+    }
+    driver.await??;
+    ranges.shutdown(&config).await?;
+    Ok(())
 }

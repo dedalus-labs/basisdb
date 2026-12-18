@@ -100,9 +100,8 @@ impl RaftRuntime {
         {
             Some(
                 self.topology_gate
-                    .acquire()
-                    .await
-                    .map_err(|_| ConnectError::unavailable("range topology is closed"))?,
+                    .try_acquire()
+                    .map_err(|_| ConnectError::unavailable("range is draining transactions"))?,
             )
         } else {
             None
@@ -113,7 +112,7 @@ impl RaftRuntime {
         ) {
             let guard = self
                 .topology_gate
-                .acquire()
+                .acquire_many(super::ADMISSION_PERMITS)
                 .await
                 .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
             self.topology_barrier().await?;
@@ -255,7 +254,7 @@ impl RaftRuntime {
         }
         let _topology = self
             .topology_gate
-            .acquire()
+            .acquire_many(super::ADMISSION_PERMITS)
             .await
             .map_err(|_| ConnectError::unavailable("range topology is closed"))?;
         if self.config.merge_split_bytes.is_some() {

@@ -90,7 +90,7 @@ pub(crate) async fn schedule_split(
     ranges: &Ranges,
     previous: Descriptor,
     at: Vec<u8>,
-) -> Result<(), ConnectError> {
+) -> Result<RangeId, ConnectError> {
     let meta =
         ranges.meta().ok_or_else(|| ConnectError::unavailable("metadata range is absent"))?;
     let store = meta.state.read().await.read_store();
@@ -105,7 +105,10 @@ pub(crate) async fn schedule_split(
                 ConnectError::internal(format!("decoding split intent: {error}"))
             })?;
             if existing.previous == previous {
-                return Ok(());
+                if existing.at != at {
+                    return Err(ConnectError::aborted("another split is pending"));
+                }
+                return Ok(existing.child);
             }
             Target::Mod(entry.mod_revision)
         }
@@ -160,7 +163,8 @@ pub(crate) async fn schedule_split(
             ],
         ),
     )
-    .await
+    .await?;
+    Ok(split.child)
 }
 
 async fn apply_meta(meta: &crate::range::Range, command: KvCommand) -> Result<(), ConnectError> {
