@@ -1,0 +1,26 @@
+[package]
+name = "basisdb-crypto"
+version = { workspace = true }
+publish = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+aes = { version = "0.8.4", features = ["zeroize"] }
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
+hkdf = "0.13.0"
+fs-err = { version = "3", default-features = false }
+getrandom = "0.4.3"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }

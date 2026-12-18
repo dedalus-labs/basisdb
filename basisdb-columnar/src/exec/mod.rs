@@ -12,12 +12,14 @@
 //! so a group costs no heap allocation. Its keys then resolve dictionary keys
 //! to strings and sort into `PARTITIONS` partitions by the top bits of their
 //! hash, `ClickHouse`'s two-level aggregation, so the partitions merge in
-//! parallel and no merge runs on one thread. A plan that projects rows
-//! instead runs in `project`.
+//! parallel and no merge runs on one thread. On a sorted segment, a filter
+//! and group keys that read only sort key columns are evaluated once per run
+//! instead, in `runs`. A plan that projects rows instead runs in `project`.
 
 mod bind;
 mod group;
 mod project;
+mod runs;
 mod table;
 mod topk;
 
@@ -199,6 +201,9 @@ struct SegmentPlan<'a> {
     /// Each group expression's dictionary, for turning keys into strings.
     dictionaries: Vec<Option<&'a StringArray>>,
     aggs: Vec<BoundAgg<'a>>,
+    /// The runs that pass the filter, when the segment is sorted and the
+    /// filter has one value per run.
+    runs: Option<runs::Runs>,
 }
 
 enum BoundAgg<'a> {
@@ -235,6 +240,7 @@ impl<'a> SegmentPlan<'a> {
                     }
                 })
                 .collect(),
+            runs: runs::Runs::bind(plan, segment),
         }
     }
 
@@ -291,7 +297,22 @@ impl<'a> SegmentPlan<'a> {
         rows: &Range<usize>,
         hasher: &RandomState,
     ) -> Result<(GroupTable, Vec<Acc>), ArrowError> {
-        let selected = selected(self.filter.as_ref(), rows)?;
+        match &self.runs {
+            Some(runs) if runs.grouped() => self.run_by_runs(runs, rows, hasher),
+            Some(runs) => match runs.hour() {
+                Some(hour) => self.count_by_hour(runs, hour, rows),
+                None => self.run_by_rows(rows, hasher, runs.selected(rows)),
+            },
+            None => self.run_by_rows(rows, hasher, selected(self.filter.as_ref(), rows)?),
+        }
+    }
+
+    fn run_by_rows(
+        &self,
+        rows: &Range<usize>,
+        hasher: &RandomState,
+        selected: impl IntoIterator<Item = usize>,
+    ) -> Result<(GroupTable, Vec<Acc>), ArrowError> {
         let keys: Vec<Reader<'a>> =
             self.group_by.iter().map(|bound| Reader::new(bound, rows)).collect::<Result<_, _>>()?;
         let inputs: Vec<Input<'a>> =

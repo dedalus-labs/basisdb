@@ -9,7 +9,7 @@
 
 use crate::plan::Scalar;
 
-const MICROS_PER_HOUR: i64 = 3_600_000_000;
+pub(crate) const MICROS_PER_HOUR: i64 = 3_600_000_000;
 const HOURS_PER_DAY: i64 = 24;
 
 /// `i64::MAX as f64` rounds up to 2^63, which is out of range.

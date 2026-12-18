@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arrow_array::RecordBatch;
 use arrow_schema::ArrowError;
 use arrow_select::concat::concat_batches;
+pub use basisdb_crypto::{ClusterKey, FileIdentity, FileKind};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use crate::plan::Path;
 use crate::segment::{
     Column, InvalidLines, SEGMENT_ROWS, ScalarType, Segment, ShredError, parse_column_name,
 };
+use crate::sort::Order;
 
 const CATALOG: &str = "catalog.json";
 
@@ -84,13 +86,46 @@ pub enum StoreError {
 
 /// Writes one segment file and returns its size in bytes.
 pub fn write_segment(segment: &Segment, file: &FsPath) -> Result<u64, StoreError> {
-    crate::ipc::write_segment(segment, file)
+    crate::ipc::write_segment(segment, file, None).map(|(bytes, _)| bytes)
+}
+
+/// Writes an encrypted segment. Retain the returned identity with the
+/// file reference for subsequent keyed reads.
+pub fn write_segment_with_key(
+    segment: &Segment,
+    file: &FsPath,
+    key: &ClusterKey,
+) -> Result<(u64, FileIdentity), StoreError> {
+    let (bytes, identity) = crate::ipc::write_segment(segment, file, Some(key))?;
+    let identity =
+        identity.ok_or_else(|| std::io::Error::other(basisdb_crypto::Error::WrongIdentity))?;
+    Ok((bytes, identity))
 }
 
 /// Reads one segment file whole. With `paths`, reads only the columns at
 /// those paths, of every type, and leaves the other columns' bytes unread.
+/// The segment keeps its sort key and runs either way.
 pub fn read_segment(file: &FsPath, paths: Option<&[Path]>) -> Result<Segment, StoreError> {
-    let file = SegmentFile::open(file, paths)?;
+    read_segment_inner(file, paths, None)
+}
+
+/// Reads the encrypted segment named by `expected`, including its sort key
+/// and runs. Supply the identity from the trusted file reference.
+pub fn read_segment_with_key(
+    file: &FsPath,
+    paths: Option<&[Path]>,
+    key: &ClusterKey,
+    expected: FileIdentity,
+) -> Result<Segment, StoreError> {
+    read_segment_inner(file, paths, Some((key, expected)))
+}
+
+fn read_segment_inner(
+    file: &FsPath,
+    paths: Option<&[Path]>,
+    encryption: Option<(&ClusterKey, FileIdentity)>,
+) -> Result<Segment, StoreError> {
+    let file = SegmentFile::open_with_key(file, paths, encryption)?;
     let batches: Vec<RecordBatch> = (0..file.reader.batches())
         .map(|index| file.reader.read(index))
         .collect::<Result<_, _>>()?;
@@ -98,7 +133,7 @@ pub fn read_segment(file: &FsPath, paths: Option<&[Path]>) -> Result<Segment, St
         [batch] => batch.clone(),
         _ => concat_batches(&batches[0].schema(), &batches)?,
     };
-    Ok(file.segment(&batch))
+    file.segment(&batch, file.order.clone())
 }
 
 /// One segment file's projected columns, read a record batch at a time.
@@ -106,39 +141,71 @@ pub(crate) struct SegmentFile {
     reader: BatchReader,
     /// Each projected column's path and type, in batch column order.
     keys: Vec<(Path, ScalarType)>,
+    order: Order,
 }
 
 impl SegmentFile {
     pub(crate) fn open(file: &FsPath, paths: Option<&[Path]>) -> Result<Self, StoreError> {
+        Self::open_with_key(file, paths, None)
+    }
+
+    fn open_with_key(
+        file: &FsPath,
+        paths: Option<&[Path]>,
+        encryption: Option<(&ClusterKey, FileIdentity)>,
+    ) -> Result<Self, StoreError> {
         let mut keys = Vec::new();
         let mut bad_name = None;
-        let reader = BatchReader::open(file, |field| {
-            let Some((path, ty)) = parse_column_name(field.name()) else {
-                bad_name.get_or_insert_with(|| field.name().clone());
-                return false;
-            };
-            let wanted = paths.is_none_or(|paths| paths.contains(&path));
-            if wanted {
-                keys.push((path, ty));
-            }
-            wanted
-        })?;
+        let reader = BatchReader::open(
+            file,
+            |field| {
+                let Some((path, ty)) = parse_column_name(field.name()) else {
+                    bad_name.get_or_insert_with(|| field.name().clone());
+                    return false;
+                };
+                let wanted = paths.is_none_or(|paths| paths.contains(&path));
+                if wanted {
+                    keys.push((path, ty));
+                }
+                wanted
+            },
+            encryption,
+        )?;
         if let Some(name) = bad_name {
             return Err(StoreError::ColumnName { file: file.to_owned(), name });
         }
-        Ok(Self { reader, keys })
+        let (names, ends) = reader.order();
+        let key = names
+            .iter()
+            .map(|name| {
+                parse_column_name(name).ok_or_else(|| StoreError::ColumnName {
+                    file: file.to_owned(),
+                    name: name.clone(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let order =
+            Order::new(key, ends.to_vec(), reader.rows()).ok_or_else(|| StoreError::Ipc {
+                file: file.to_owned(),
+                reason: "a sort key and its runs disagree".into(),
+            })?;
+        Ok(Self { reader, keys, order })
     }
 
     pub(crate) fn batches(&self) -> usize {
         self.reader.batches()
     }
 
-    /// Reads and decodes batch `index` as a segment.
+    /// Reads and decodes batch `index` as a segment, with the runs that
+    /// overlap it.
     pub(crate) fn read(&self, index: usize) -> Result<Segment, StoreError> {
-        Ok(self.segment(&self.reader.read(index)?))
+        let batch = self.reader.read(index)?;
+        let start = index * BATCH_ROWS;
+        let order = self.order.slice(&(start..start + batch.num_rows()));
+        self.segment(&batch, order)
     }
 
-    fn segment(&self, batch: &RecordBatch) -> Segment {
+    fn segment(&self, batch: &RecordBatch, order: Order) -> Result<Segment, StoreError> {
         let columns = self
             .keys
             .iter()
@@ -149,7 +216,7 @@ impl SegmentFile {
                 array: Arc::clone(array),
             })
             .collect();
-        Segment::from_columns(batch.num_rows(), columns)
+        Ok(Segment::with_order(batch.num_rows(), columns, order)?)
     }
 }
 

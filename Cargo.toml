@@ -1,5 +1,5 @@
 [workspace]
-members = ["basisdb", "basisdb-columnar", "basisdb-core", "basisdb-mvcc", "basisdb-node", "basisdb-proto", "basisdb-sql", "basisdb-sqltest", "basisdb-storage", "basisdb-wal"]
+members = ["basisdb", "basisdb-columnar", "basisdb-core", "basisdb-crypto", "basisdb-mvcc", "basisdb-node", "basisdb-proto", "basisdb-sql", "basisdb-sqltest", "basisdb-storage", "basisdb-wal"]
 exclude = ["spec/verus"]
 resolver = "2"
 
@@ -50,6 +50,7 @@ prometheus-client = "0.26"
 # Internal crates
 basisdb-columnar = { path = "basisdb-columnar" }
 basisdb-core = { path = "basisdb-core" }
+basisdb-crypto = { path = "basisdb-crypto" }
 basisdb-mvcc = { path = "basisdb-mvcc" }
 basisdb-storage = { path = "basisdb-storage" }
 basisdb-wal = { path = "basisdb-wal" }

@@ -4,9 +4,13 @@
 //===----------------------------------------------------------------------===//
 
 //! Projected segment reads with independent integer and zstd IPC buffers.
+//!
+//! A sorted segment stores its key columns as runs and writes a `Sorted`
+//! record after the footer, naming the key and locating the run table. A
+//! file without one, as every file was before segments sorted, reads as
+//! unsorted.
 
 use std::io::{BufWriter, Cursor, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,9 +24,12 @@ use arrow_ipc::CompressionType;
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
 use arrow_schema::{DataType, Field, Schema};
+use basisdb_crypto::{ClusterKey, FileIdentity, FileKind, Reader, Writer};
 use serde::{Deserialize, Serialize};
 
 use crate::packing::{self, Encoding};
+use crate::runs::{self, Run};
+use crate::segment::column_name;
 use crate::segment::{SEGMENT_ROWS, Segment};
 use crate::store::{BATCH_ROWS, StoreError};
 
@@ -39,6 +46,16 @@ enum Kind {
     Int(Encoding),
     Dictionary(Encoding, Extent),
     Ipc(DataType),
+    /// A sort column, each batch a postcard list of `runs::Run`.
+    Runs(RunType),
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum RunType {
+    /// String keys into the dictionary at this extent.
+    Dictionary(Extent),
+    Bool,
+    Int,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,11 +68,12 @@ struct Column {
 impl Column {
     fn field(&self) -> Field {
         let ty = match &self.kind {
-            Kind::Int(_) => DataType::Int64,
-            Kind::Dictionary(..) => {
+            Kind::Int(_) | Kind::Runs(RunType::Int) => DataType::Int64,
+            Kind::Dictionary(..) | Kind::Runs(RunType::Dictionary(_)) => {
                 DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
             }
             Kind::Ipc(ty) => ty.clone(),
+            Kind::Runs(RunType::Bool) => DataType::Boolean,
         };
         Field::new(&self.name, ty, true)
     }
@@ -67,8 +85,18 @@ struct Footer {
     columns: Vec<Column>,
 }
 
+/// Follows the footer in the footer's bytes when the rows are sorted.
+#[derive(Serialize, Deserialize)]
+struct Sorted {
+    /// The key's column names, most significant first. Each is stored as
+    /// `Kind::Runs`.
+    key: Vec<String>,
+    /// The segment's run ends, a postcard list of `u32`.
+    ends: Extent,
+}
+
 struct Output {
-    writer: BufWriter<fs_err::File>,
+    writer: BufWriter<Writer>,
     offset: u64,
 }
 
@@ -81,13 +109,41 @@ impl Output {
     }
 }
 
-pub(crate) fn write_segment(segment: &Segment, path: &Path) -> Result<u64, StoreError> {
-    let mut out = Output { writer: BufWriter::new(fs_err::File::create(path)?), offset: 0 };
+pub(crate) fn write_segment(
+    segment: &Segment,
+    path: &Path,
+    key: Option<&ClusterKey>,
+) -> Result<(u64, Option<FileIdentity>), StoreError> {
+    let writer = Writer::create(path, key.map(|key| (key, FileKind::ColumnarSegment)))?;
+    let identity = writer.identity();
+    let mut out = Output { writer: BufWriter::new(writer), offset: 0 };
     out.append(MAGIC)?;
     let mut columns = Vec::new();
+    let order = segment.order();
+    // Removing an earlier key invalidates the ordering of every later key.
+    let sort_key: Vec<_> = order
+        .key()
+        .iter()
+        .take_while(|(key, ty)| segment.column(key, *ty).is_some())
+        .map(|(key, ty)| column_name(key, *ty))
+        .collect();
     for column in segment.columns() {
         let array = &column.array;
+        let name = column.name();
+        let sort_column = sort_key.contains(&name);
         let (kind, values, width) = match array.data_type() {
+            ty if sort_column => {
+                let run_type = match ty {
+                    DataType::Dictionary(..) => {
+                        let values = array.as_dictionary::<Int32Type>().values();
+                        RunType::Dictionary(out.append(&encode_ipc(values)?)?)
+                    }
+                    DataType::Boolean => RunType::Bool,
+                    DataType::Int64 => RunType::Int,
+                    _ => return Err(corrupt(path, "a sort column has a type runs cannot hold")),
+                };
+                (Kind::Runs(run_type), Vec::new(), 0)
+            }
             DataType::Int64 => {
                 let values: Vec<_> = array
                     .as_primitive::<Int64Type>()
@@ -141,18 +197,37 @@ pub(crate) fn write_segment(segment: &Segment, path: &Path) -> Result<u64, Store
                     bytes
                 }
                 Kind::Ipc(_) => encode_ipc(&slice)?,
+                Kind::Runs(_) => {
+                    let runs = runs::encode(&slice).ok_or_else(|| {
+                        corrupt(path, "a sort column has a type runs cannot hold")
+                    })?;
+                    postcard::to_stdvec(&runs).map_err(|error| corrupt(path, error.to_string()))?
+                }
             };
             batches.push(out.append(&bytes)?);
         }
-        columns.push(Column { name: column.name(), kind, batches });
+        columns.push(Column { name, kind, batches });
     }
-    let footer = postcard::to_stdvec(&Footer { rows: segment.rows(), columns })
+    let sorted = if sort_key.is_empty() {
+        None
+    } else {
+        let ends =
+            postcard::to_stdvec(order.ends()).map_err(|error| corrupt(path, error.to_string()))?;
+        Some(Sorted { key: sort_key, ends: out.append(&ends)? })
+    };
+    let mut footer = postcard::to_stdvec(&Footer { rows: segment.rows(), columns })
         .map_err(|error| corrupt(path, error.to_string()))?;
+    if let Some(sorted) = sorted {
+        footer.extend(
+            postcard::to_stdvec(&sorted).map_err(|error| corrupt(path, error.to_string()))?,
+        );
+    }
     out.append(&footer)?;
     out.append(&(footer.len() as u64).to_le_bytes())?;
     out.append(MAGIC)?;
-    out.writer.flush()?;
-    Ok(out.offset)
+    let file = out.writer.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
+    let bytes = if identity.is_some() { file.metadata()?.len() } else { out.offset };
+    Ok((bytes, identity))
 }
 
 fn choose(values: &[u64], array: &ArrayRef, width: usize) -> Encoding {
@@ -205,20 +280,27 @@ struct Projected {
 
 pub(crate) struct BatchReader {
     path: PathBuf,
-    file: fs_err::File,
+    file: Reader,
     footer: Footer,
     end: u64,
     projection: Vec<Projected>,
     schema: Arc<Schema>,
+    /// The sort key's column names and the run ends, empty when unsorted.
+    key: Vec<String>,
+    ends: Vec<u32>,
 }
 
 impl BatchReader {
     pub(crate) fn open(
         path: &Path,
         mut choose: impl FnMut(&Field) -> bool,
+        encryption: Option<(&ClusterKey, FileIdentity)>,
     ) -> Result<Self, StoreError> {
-        let file = fs_err::File::open(path)?;
-        let length = file.metadata()?.len();
+        if encryption.is_some_and(|(_, expected)| expected.kind != FileKind::ColumnarSegment) {
+            return Err(std::io::Error::other(basisdb_crypto::Error::WrongIdentity).into());
+        }
+        let file = Reader::open(path, encryption)?;
+        let length = file.len();
         let tail_at =
             length.checked_sub(16).ok_or_else(|| corrupt(path, "a segment is truncated"))?;
         let tail = read(&file, Extent { offset: tail_at, length: 16 }, length, path)?;
@@ -243,11 +325,38 @@ impl BatchReader {
             tail_at,
             path,
         )?;
-        let footer: Footer = postcard::from_bytes(&footer_bytes)
+        let (footer, rest): (Footer, _) = postcard::take_from_bytes(&footer_bytes)
             .map_err(|error| corrupt(path, error.to_string()))?;
         if footer.rows > SEGMENT_ROWS {
             return Err(corrupt(path, "a segment exceeds its row limit"));
         }
+        let (key, ends) = if rest.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let (sorted, rest): (Sorted, _) = postcard::take_from_bytes(rest)
+                .map_err(|error| corrupt(path, error.to_string()))?;
+            if !rest.is_empty() {
+                return Err(corrupt(path, "a footer has trailing bytes"));
+            }
+            let stored = |name: &String| {
+                footer
+                    .columns
+                    .iter()
+                    .any(|column| column.name == *name && matches!(column.kind, Kind::Runs(_)))
+            };
+            if sorted.key.is_empty() || !sorted.key.iter().all(stored) {
+                return Err(corrupt(path, "a sort key names a column not stored as runs"));
+            }
+            let ends: Vec<u32> = read_list(&file, sorted.ends, end, path, footer.rows, 5)?;
+            let rising = ends.windows(2).all(|pair| pair[0] < pair[1]);
+            if !rising
+                || ends.first() == Some(&0)
+                || ends.last().map(|&end| end as usize) != Some(footer.rows)
+            {
+                return Err(corrupt(path, "a run table does not rise to the row count"));
+            }
+            (sorted.key, ends)
+        };
         let batches = footer.rows.div_ceil(BATCH_ROWS).max(1);
         let mut projection = Vec::new();
         let mut fields = Vec::new();
@@ -258,7 +367,7 @@ impl BatchReader {
             let field = column.field();
             if choose(&field) {
                 let dictionary = match column.kind {
-                    Kind::Dictionary(_, extent) => {
+                    Kind::Dictionary(_, extent) | Kind::Runs(RunType::Dictionary(extent)) => {
                         let array = decode_ipc(read(&file, extent, end, path)?, path)?;
                         if array.data_type() != &DataType::Utf8 {
                             return Err(corrupt(path, "a dictionary does not hold strings"));
@@ -278,7 +387,19 @@ impl BatchReader {
             end,
             projection,
             schema: Arc::new(Schema::new(fields)),
+            key,
+            ends,
         })
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.footer.rows
+    }
+
+    /// The sort key's column names, most significant first, and the run
+    /// ends; both empty when the rows are unsorted.
+    pub(crate) fn order(&self) -> (&[String], &[u32]) {
+        (&self.key, &self.ends)
     }
 
     pub(crate) fn batches(&self) -> usize {
@@ -289,14 +410,49 @@ impl BatchReader {
         if index >= self.batches() {
             return Err(corrupt(&self.path, "a batch index is out of range"));
         }
-        let rows = BATCH_ROWS.min(self.footer.rows - index * BATCH_ROWS);
+        let start = index * BATCH_ROWS;
+        let rows = BATCH_ROWS.min(self.footer.rows - start);
+        let continues_run =
+            index > 0 && self.ends.binary_search_by_key(&start, |&end| end as usize).is_err();
         let mut arrays: Vec<ArrayRef> = Vec::new();
         for projected in &self.projection {
             let column = &self.footer.columns[projected.column];
-            let bytes = read(&self.file, column.batches[index], self.end, &self.path)?;
+            let extent = column.batches[index];
             let array: ArrayRef = match column.kind {
-                Kind::Ipc(_) => decode_ipc(bytes, &self.path)?,
+                Kind::Ipc(_) => {
+                    decode_ipc(read(&self.file, extent, self.end, &self.path)?, &self.path)?
+                }
+                Kind::Runs(_) => {
+                    // A run encodes a u32 end, an option tag, and at most one i64.
+                    let runs: Vec<Run> =
+                        read_list(&self.file, extent, self.end, &self.path, rows, 16)?;
+                    if continues_run {
+                        let previous: Vec<Run> = read_list(
+                            &self.file,
+                            column.batches[index - 1],
+                            self.end,
+                            &self.path,
+                            BATCH_ROWS,
+                            16,
+                        )?;
+                        if !matches!(
+                            (previous.last(), runs.first()),
+                            (Some(&(end, left)), Some(&(_, right)))
+                                if end as usize == BATCH_ROWS && left == right
+                        ) {
+                            return Err(corrupt(
+                                &self.path,
+                                "a key column changes across batches inside a run",
+                            ));
+                        }
+                    }
+                    let ty = column.field().data_type().clone();
+                    let dictionary = projected.dictionary.as_ref();
+                    runs::decode(&runs, rows, &ty, dictionary, &self.ends, start)
+                        .map_err(|reason| corrupt(&self.path, reason))?
+                }
                 Kind::Int(encoding) | Kind::Dictionary(encoding, _) => {
+                    let bytes = read(&self.file, extent, self.end, &self.path)?;
                     let (values, nulls) = decode_integers(
                         &bytes,
                         rows,
@@ -366,12 +522,39 @@ fn decode_integers(
     Ok((values, nulls))
 }
 
-fn read(file: &fs_err::File, extent: Extent, end: u64, path: &Path) -> Result<Vec<u8>, StoreError> {
+/// Bounds a postcard list before allocating its extent or decoding its elements.
+fn read_list<T: serde::de::DeserializeOwned>(
+    file: &Reader,
+    extent: Extent,
+    end: u64,
+    path: &Path,
+    rows: usize,
+    entry_bytes: usize,
+) -> Result<Vec<T>, StoreError> {
+    // Five bytes cover the length prefix for any supported segment row count.
+    if extent.length > 5 + rows * entry_bytes {
+        return Err(corrupt(path, "a run buffer exceeds its row bound"));
+    }
+    let bytes = read(file, extent, end, path)?;
+    let (count, _): (usize, _) =
+        postcard::take_from_bytes(&bytes).map_err(|error| corrupt(path, error.to_string()))?;
+    if count > rows {
+        return Err(corrupt(path, "a run list exceeds its row count"));
+    }
+    let (entries, rest) =
+        postcard::take_from_bytes(&bytes).map_err(|error| corrupt(path, error.to_string()))?;
+    if !rest.is_empty() {
+        return Err(corrupt(path, "a run list has trailing bytes"));
+    }
+    Ok(entries)
+}
+
+fn read(file: &Reader, extent: Extent, end: u64, path: &Path) -> Result<Vec<u8>, StoreError> {
     if extent.offset.checked_add(extent.length as u64).is_none_or(|last| last > end) {
         return Err(corrupt(path, "a buffer lies outside its segment"));
     }
     let mut bytes = vec![0; extent.length];
-    file.file().read_exact_at(&mut bytes, extent.offset)?;
+    file.read_exact_at(&mut bytes, extent.offset)?;
     Ok(bytes)
 }
 
@@ -380,72 +563,4 @@ fn corrupt(path: &Path, reason: impl Into<String>) -> StoreError {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, reason = "a failed operation fails the test")]
-    use super::*;
-    use crate::segment::{Column as SegmentColumn, ScalarType};
-    use crate::store::read_segment;
-
-    #[test]
-    fn round_trips_empty_null_constant_and_extreme_columns() {
-        for values in [
-            vec![],
-            vec![None; 129],
-            vec![Some(i64::MIN); 129],
-            vec![Some(i64::MIN), None, Some(i64::MAX), Some(-1), Some(0)],
-        ] {
-            let array: ArrayRef = Arc::new(Int64Array::from(values));
-            let segment = Segment::from_columns(
-                array.len(),
-                vec![SegmentColumn {
-                    path: vec!["n".into()],
-                    ty: ScalarType::Int,
-                    array: Arc::clone(&array),
-                }],
-            );
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("segment.bdb");
-            write_segment(&segment, &path).unwrap();
-            let read = read_segment(&path, None).unwrap();
-            assert_eq!(read.columns()[0].array.to_data(), array.to_data());
-        }
-        for rows in [0, 13, BATCH_ROWS + 1] {
-            let segment = Segment::from_columns(rows, vec![]);
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("segment.bdb");
-            write_segment(&segment, &path).unwrap();
-            assert_eq!(read_segment(&path, None).unwrap().rows(), rows);
-        }
-    }
-
-    #[test]
-    fn projection_does_not_decode_unselected_buffers() {
-        let lines = [r#"{"a":1,"b":2}"#, r#"{"a":3,"b":4}"#];
-        let segment =
-            Segment::build(&lines, 1, crate::segment::InvalidLines::Reject).unwrap().segment;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("segment.bdb");
-        write_segment(&segment, &path).unwrap();
-        let reader = BatchReader::open(&path, |_| true).unwrap();
-        let extent = reader.footer.columns[1].batches[0];
-        let file = fs_err::OpenOptions::new().write(true).open(&path).unwrap();
-        file.file().write_all_at(&[255], extent.offset).unwrap();
-        let projected = read_segment(&path, Some(&[vec!["a".into()]])).unwrap();
-        assert_eq!(projected.columns().len(), 1);
-        assert!(read_segment(&path, None).is_err());
-    }
-
-    #[test]
-    fn rejects_truncated_footer_and_invalid_integer_width() {
-        assert!(packing::decode(&[0; 9], 128, 8, Encoding::Packed).is_err());
-        let mut bad = vec![0; 10];
-        bad[8] = 33;
-        assert!(packing::decode(&bad, 128, 8, Encoding::Packed).is_err());
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("segment.bdb");
-        for bytes in [vec![], MAGIC.to_vec(), vec![0; 20]] {
-            fs_err::write(&path, bytes).unwrap();
-            assert!(BatchReader::open(&path, |_| true).is_err());
-        }
-    }
-}
+mod tests;

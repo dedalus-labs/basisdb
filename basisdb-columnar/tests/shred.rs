@@ -3,13 +3,15 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Shredding and storage lose nothing: for sampled rows, the leaves read back
-//! from segment files equal the leaves of the original document.
+//! Shredding and storage lose nothing: the rows of each segment, built and
+//! read back from its file, hold the leaves of its documents.
 //!
 //! A leaf is a path and a typed scalar, or the JSON text of an array. JSON
 //! nulls and empty objects have no leaves, so they are the only things the
-//! columns may drop. The corpus spans several segments so row offsets and
-//! per-segment dictionaries are exercised.
+//! columns may drop. A sealed segment sorts its rows, so each row's leaves
+//! are compared as a multiset over the segment's documents. The corpus spans
+//! several segments so row offsets and per-segment dictionaries are
+//! exercised.
 
 #![allow(clippy::expect_used, reason = "a failed expectation is a failed test")]
 
@@ -27,7 +29,6 @@ use basisdb_columnar::segment::{InvalidLines, ScalarType, Segment};
 use basisdb_columnar::store::{read_segment, write_segment};
 
 const SEGMENTS: usize = 3;
-const SAMPLED_ROWS: usize = 10_000;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Leaf {
@@ -101,13 +102,21 @@ fn segment_leaves(segment: &Segment, row: usize) -> Leaves {
     leaves
 }
 
+/// Each row's leaves, in a fixed order.
+fn rows_of(segment: &Segment) -> Vec<Leaves> {
+    let mut rows: Vec<Leaves> =
+        (0..segment.rows()).map(|row| segment_leaves(segment, row)).collect();
+    rows.sort();
+    rows
+}
+
 #[test]
 fn round_trips_every_leaf() {
     let lines = common::corpus();
     let dir = tempfile::tempdir().expect("a temporary directory");
     let chunk = lines.len().div_ceil(SEGMENTS);
-    let stride = (lines.len() / SAMPLED_ROWS).max(1);
     let mut checked = 0;
+    let mut sorted = 0;
     let mut dictionaries = 0;
     for (index, chunk_lines) in lines.chunks(chunk).enumerate() {
         let first_line = index * chunk + 1;
@@ -122,17 +131,23 @@ fn round_trips_every_leaf() {
             .iter()
             .filter(|column| matches!(column.array.data_type(), DataType::Dictionary(_, _)))
             .count();
-        for row in
-            (0..chunk_lines.len()).filter(|row| (first_line - 1 + row).is_multiple_of(stride))
-        {
-            let document: Value = serde_json::from_str(&chunk_lines[row]).expect("JSON");
-            let mut expected = Leaves::new();
-            document_leaves(&document, &mut Vec::new(), &mut expected);
-            assert_eq!(segment_leaves(&built.segment, row), expected, "line {}", first_line + row);
-            assert_eq!(segment_leaves(&read, row), expected, "line {} from disk", first_line + row);
-            checked += 1;
-        }
+        let mut expected: Vec<Leaves> = chunk_lines
+            .iter()
+            .map(|line| {
+                let document: Value = serde_json::from_str(line).expect("JSON");
+                let mut leaves = Leaves::new();
+                document_leaves(&document, &mut Vec::new(), &mut leaves);
+                leaves
+            })
+            .collect();
+        expected.sort();
+        assert!(rows_of(&built.segment) == expected, "segment {index}");
+        assert!(rows_of(&read) == expected, "segment {index} from disk");
+        assert_eq!(read.order(), built.segment.order(), "segment {index} keeps its runs");
+        sorted += usize::from(!built.segment.order().key().is_empty());
+        checked += chunk_lines.len();
     }
-    assert!(checked >= SAMPLED_ROWS, "checked {checked} rows");
+    assert_eq!(checked, lines.len());
+    assert_eq!(sorted, SEGMENTS, "every segment sorts itself");
     assert!(dictionaries > 0, "low-cardinality strings become dictionaries");
 }
