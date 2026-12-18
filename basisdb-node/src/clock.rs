@@ -5,7 +5,7 @@
 
 //! Assigning revisions and waiting for bounded time.
 
-use std::fs::{File, OpenOptions};
+use fs_err::{File, OpenOptions};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -54,7 +54,7 @@ pub enum TimeConfig {
     LogIndex,
     /// Process-wide monotonic time for one stable replica.
     Local,
-    /// A clock daemon publishes time bounds through ClockBound shared memory.
+    /// A clock daemon publishes time bounds through `ClockBound` shared memory.
     SharedMemory {
         /// Widest acceptable interval, in microseconds.
         max_uncertainty_us: u64,
@@ -119,7 +119,7 @@ impl Clock {
                     return Err(ClockError::LocalNeedsStandalone);
                 }
                 let data = std::path::Path::new(config.storage.data_dir.as_str());
-                std::fs::create_dir_all(data).map_err(ClockError::DataLock)?;
+                fs_err::create_dir_all(data).map_err(ClockError::DataLock)?;
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -268,7 +268,7 @@ impl Clock {
             Self::Bounded { name, source, earliest: observed } => {
                 let reading = source
                     .now_interval()
-                    .map_err(|source| ClockError::Provider { provider: *name, source })?;
+                    .map_err(|source| ClockError::Provider { provider: name, source })?;
                 let earliest = u64::try_from(reading.earliest.0).map_err(|_| ClockError::Bounds)?;
                 let latest = u64::try_from(reading.latest.0).map_err(|_| ClockError::Bounds)?;
                 if earliest > latest || latest > MAX_TIME {

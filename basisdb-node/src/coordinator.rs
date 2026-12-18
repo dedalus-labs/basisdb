@@ -103,7 +103,6 @@ impl KvApi {
                 Decision::Abort if Instant::now() < deadline => {
                     minimum = attempt.revision + 1;
                     replace = Some(attempt.id);
-                    continue;
                 }
                 Decision::Abort => return self.complete(session, &attempt, Receipt::Aborted).await,
                 Decision::Refuse(message) => {

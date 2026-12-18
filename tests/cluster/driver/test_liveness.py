@@ -45,7 +45,7 @@ class DigestRecovery(unittest.TestCase):
     def test_retry_a_compacted_revision(self) -> None:
         group = Members(4, [1, 2, 3], [], 10)
         with (
-            patch("liveness.run", side_effect=[SimpleNamespace(applied=20), SimpleNamespace(applied=21)]),
+            patch("liveness.run", side_effect=[SimpleNamespace(snapshot=20), SimpleNamespace(snapshot=21)]),
             patch("liveness.agree", side_effect=[{}, {1: "hash", 2: "hash", 3: "hash"}]) as agree,
             patch("liveness.until", side_effect=lambda _, done: done() or done()),
             patch("liveness.check_agreement") as check,
@@ -61,7 +61,7 @@ class DigestRecovery(unittest.TestCase):
     def test_a_removed_node_cannot_replace_a_missing_member(self) -> None:
         group = Members(4, [1, 2, 3], [], 10)
         with (
-            patch("liveness.run", return_value=SimpleNamespace(applied=21)),
+            patch("liveness.run", return_value=SimpleNamespace(snapshot=21)),
             patch("liveness.agree", return_value={1: "hash", 2: "hash", 4: "hash"}),
             patch("liveness.until", side_effect=lambda _, done: done()),
             patch("liveness.check_agreement") as check,
