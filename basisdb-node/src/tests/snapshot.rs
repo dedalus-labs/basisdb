@@ -118,6 +118,12 @@ impl LateCluster {
         Group::new(&self.runtimes, &[0, 1])
     }
 
+    /// Every node, once the late one runs: having caught up, it can win an election
+    /// whenever a slow host delays the leader's heartbeats.
+    fn everyone(&self) -> Group {
+        Group::new(&self.runtimes, &[0, 1, LATE])
+    }
+
     fn launch(&mut self) -> Result<()> {
         let (listener, app) =
             self.late.take().ok_or_else(|| anyhow!("the late node launched twice"))?;
@@ -199,6 +205,7 @@ async fn invariant_lagging_follower_catches_up_from_the_log() -> Result<()> {
     put_all(&group, client_id, 1..=200).await?;
 
     cluster.launch()?;
+    let group = cluster.everyone();
     let mut last = 0;
     for sequence in 201..=1000 {
         last = put_all(&group, client_id, [sequence]).await?;
