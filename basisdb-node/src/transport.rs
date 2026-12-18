@@ -55,8 +55,7 @@ const QUEUED_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 /// Room in an `Envelope` for its signature and protobuf framing.
 const ENVELOPE_OVERHEAD_BYTES: usize = 1024;
 /// One command must fit its envelope even at the largest timestamp.
-/// The native batch is followed by two empty report vectors and wrapped
-/// with a command tag, zero client and sequence numbers and a timestamp.
+/// Reserve space for the command tag and wall-clock timestamp.
 pub(crate) const MAX_COMMAND_BYTES: usize = basisdb_mvcc::txn::MAX_BATCH_BYTES + 32;
 /// Commands are base64 in the JSON payload. Reserve space for Raft fields.
 const MAX_RAFT_MESSAGE_BYTES: usize = MAX_COMMAND_BYTES.div_ceil(3) * 4 + 64 * 1024;

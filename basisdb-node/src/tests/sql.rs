@@ -114,19 +114,22 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         ],
         failure: Vec::new(),
     };
-    let admitted = TxnCommand::write(WriteBatch::try_from(txn.clone())?);
-    assert_eq!(admitted.success.len(), 0);
-    assert_eq!(admitted.failure.len(), 0);
-    assert_eq!(txn, admitted.txn);
-
-    // Even at the largest timestamp, a full native batch leaves enough
-    // room for the command tag, client metadata and empty reports.
+    let writes = WriteBatch::try_from(txn.clone())?.into_writes();
+    let size = postcard::experimental::serialized_size(&writes)?;
     let entry = crate::command::KvEntry {
         at_ms: u64::MAX,
-        command: crate::command::KvCommand::Txn { client_id: 0, sequence: 0, txn: admitted },
+        command: crate::command::KvCommand::Write(writes),
     };
-    let overhead = postcard::to_stdvec(&entry)?.len() - postcard::to_stdvec(&txn)?.len();
+    let encoded = postcard::to_stdvec(&entry)?;
+    let overhead = encoded.len() - size;
     assert!(basisdb_sql::kv::MAX_BATCH_BYTES + overhead <= crate::transport::MAX_COMMAND_BYTES);
+    let decoded: crate::command::KvEntry = postcard::from_bytes(&encoded)?;
+    let crate::command::KvCommand::Write(writes) = decoded.command else {
+        bail!("lost write batch");
+    };
+    let admitted = TxnCommand::write(writes);
+    assert!(admitted.success.is_empty() && admitted.failure.is_empty());
+    assert_eq!(txn, admitted.txn);
     let unbounded = Txn {
         compares: vec![Compare {
             keys: (Bound::Included(b"sql/".to_vec()), Bound::Unbounded),

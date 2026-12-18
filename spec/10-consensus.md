@@ -106,13 +106,16 @@ Each peer queues at most 32 MiB of command payloads. Votes and other
 control messages use a separate stream. Large messages are encoded and
 verified off the async workers, in stream order.
 
-Upgrade every replica before issuing larger writes. Earlier receivers
-reject envelopes over 2 MiB even when they recognize the command. There
-is no automatic negotiation of that limit. A group must retain readers
-capable of replaying its largest retained entry.
+SQL writes use the new `Write` command. Its tag follows the existing tags,
+so a new replica can replay earlier `Txn` entries. The reverse is unsafe.
+Older replicas can skip an unknown command while advancing their applied
+index. Earlier receivers also reject envelopes over 2 MiB.
 
-An old node never skips an unknown command. Skipping would make replicas apply
-different state.
+Stop SQL writes before upgrading and upgrade every replica before resuming
+them, regardless of write size. Never downgrade a replica that can receive
+or replay a `Write` entry. The cluster does not negotiate command versions.
+An unreadable committed command now stops the replica before it advances
+the applied index.
 
 Upgrade gates verify:
 

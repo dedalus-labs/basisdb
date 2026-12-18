@@ -15,7 +15,6 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use crate::command::{KvApplyResult, KvCommand};
 use crate::read_store::ReadStore;
 use crate::service::{KvApi, admit_puts};
-use crate::txn::TxnCommand;
 
 impl Kv for KvApi {
     async fn snapshot(&self) -> Result<Pinned, KvError> {
@@ -37,8 +36,7 @@ impl Kv for KvApi {
     async fn commit(&self, batch: WriteBatch) -> Result<bool, KvError> {
         let range = self.ranges.for_span(&keys::all()).map_err(|e| internal(&e))?;
         admit_puts(range, batch.put_bytes()).await.map_err(|e| commit_error(&e))?;
-        let txn = TxnCommand::write(batch);
-        let command = KvCommand::Txn { client_id: 0, sequence: 0, txn };
+        let command = KvCommand::Write(batch.into_writes());
         match range.runtime.propose(command).await.map_err(|e| commit_error(&e))? {
             KvApplyResult::Txn(response) => Ok(response.succeeded),
             _ => Err(KvError::Internal("SQL transaction result mismatch".into())),

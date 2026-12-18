@@ -488,8 +488,12 @@ diverge.
   delete counts as one operation regardless of span.
 - A [native SQL batch](16-sql.md#transactions) fits in one log entry.
   Its encoded limit is 8 MiB, including up to 65,536 comparisons and
-  65,536 edits. Both paths share the 1,280-byte stored key limit and the
-  64 KiB typed value budget, including field names and 8 bytes per node.
+  65,536 edits. A point write stores its key once alongside its expected
+  revision and new value or deletion. Independent reads, additional checks
+  on the same key and range predicates remain explicit. Admission measures
+  the same representation the log stores. Both paths share the 1,280-byte
+  stored key limit and the 64 KiB typed value budget, including field names
+  and 8 bytes per node.
 - The live watch feed budgets 8 MiB of event payloads per range. When a
   revision does not fit, the feed records its span and revision so readers
   can retrieve the same events from history. Each watch response still

@@ -86,6 +86,9 @@ pub(crate) enum KvCommand {
         end: Option<Vec<u8>>,
         retain_ms: u64,
     },
+    /// One conditional batch with no per-operation reports. Append new
+    /// variants at the end to preserve the tags of older WAL entries.
+    Write(basisdb_mvcc::txn::WriteSet),
 }
 
 pub(crate) enum KvApplyResult {
@@ -211,6 +214,10 @@ impl KvState {
             }
             KvCommand::Txn { client_id, sequence, txn } => {
                 self.apply_txn(index, client_id, sequence, txn, writer).await
+            }
+            KvCommand::Write(writes) => {
+                let txn = TxnCommand::write(writes);
+                self.apply_txn(index, 0, 0, txn, writer).await
             }
             KvCommand::Compact { below } => self.apply_compact(below, writer),
             KvCommand::ExpirePrefix { prefix, start, end, retain_ms } => {

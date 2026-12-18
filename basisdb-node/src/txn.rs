@@ -57,7 +57,7 @@ pub(crate) struct TxnCommand {
 impl TxnCommand {
     /// SQL reads only the commit decision. Empty report vectors suppress
     /// per-operation response construction without changing the applied ops.
-    pub(crate) fn write(batch: basisdb_sql::kv::WriteBatch) -> Self {
+    pub(crate) fn write(batch: basisdb_mvcc::txn::WriteSet) -> Self {
         Self { txn: batch.into_txn(), success: Vec::new(), failure: Vec::new() }
     }
 
