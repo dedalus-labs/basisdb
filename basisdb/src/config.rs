@@ -31,6 +31,8 @@ struct ConfigFile {
     cluster: ClusterSection,
     #[serde(default, skip_serializing_if = "TimeConfig::is_legacy")]
     time: TimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranges: Option<RangesSection>,
     #[serde(default)]
     consensus: ConsensusSection,
     #[serde(default)]
@@ -41,6 +43,19 @@ struct ConfigFile {
     testing: TestingSection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls: Option<TlsSection>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RangesSection {
+    #[serde(default = "default_split_bytes")]
+    split_bytes: u64,
+    #[serde(default)]
+    online_merges: bool,
+}
+
+fn default_split_bytes() -> u64 {
+    512 * 1024 * 1024
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -343,6 +358,11 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         join: config.cluster.join,
         split_keys: config.cluster.split_keys.into_iter().map(String::into_bytes).collect(),
         time: config.time,
+        merge_split_bytes: config
+            .ranges
+            .as_ref()
+            .filter(|ranges| ranges.online_merges)
+            .map(|ranges| ranges.split_bytes),
         snapshot_entries: config.storage.snapshot_entries,
         snapshot_catch_up_entries: config.storage.snapshot_catch_up_entries,
         auth,

@@ -107,9 +107,18 @@ pub(crate) fn fragment_keys(span: Span) -> KeyRange {
 }
 
 impl KvApi {
+    #[cfg(test)]
     pub(crate) async fn range_at(
         &self,
         request: RangeRequest,
+    ) -> Result<RangeResponse, ConnectError> {
+        self.range_routed(request, None).await
+    }
+
+    pub(crate) async fn range_routed(
+        &self,
+        request: RangeRequest,
+        hint: Option<crate::directory::RouteHint>,
     ) -> Result<RangeResponse, ConnectError> {
         let keys = key_range(&request.key, &request.range_end)?;
         if let Some(clock) = self.ranges.first().runtime.clock.as_ref() {
@@ -131,10 +140,12 @@ impl KvApi {
             ));
         }
         let range = self.ranges.for_span(&keys)?;
+        self.ranges.check_route(&range, hint)?;
         if request.revision == 0 {
             range.runtime.read_index().await?;
         }
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
         let at = state.readable(request.revision)?;
         let store = state.read_store();
         let pin = store.pin(at).map_err(storage_error)?;
@@ -152,23 +163,32 @@ impl KvApi {
         limit: usize,
         count_only: bool,
     ) -> Result<(Page, usize), ConnectError> {
-        let fragments = self.ranges.fragments(keys).map(|(range, span)| async move {
-            let keys = fragment_keys(span);
-            self.ranges.close_snapshot(range, revision).await?;
-            range.runtime.wait_resolved(revision, std::slice::from_ref(&keys)).await?;
-            let state = range.state.read().await;
-            let at = state.readable(revision)?;
-            let store = state.read_store();
-            let pin = store.pin(at).map_err(storage_error)?;
-            drop(state);
-            let page = if count_only {
-                Page::default()
-            } else {
-                pin.scan(&keys, limit).await.map_err(storage_error)?
-            };
-            let count = pin.count(&keys).await.map_err(storage_error)?;
-            Ok::<_, ConnectError>((page, count))
-        });
+        let fragments =
+            self.ranges.fragments(keys)?.into_iter().map(|(range, span, owner)| async move {
+                let keys = fragment_keys(span);
+                self.ranges.close_snapshot(&range, revision).await?;
+                range.runtime.wait_resolved(revision, std::slice::from_ref(&keys)).await?;
+                let state = range.state.read().await;
+                if state.topology.blocks_changes()
+                    || state.topology.owner.as_ref().is_some_and(|current| current != &owner)
+                {
+                    return Err(ConnectError::unavailable(
+                        "range ownership changed during snapshot",
+                    ));
+                }
+
+                let at = state.readable(revision)?;
+                let store = state.read_store();
+                let pin = store.pin(at).map_err(storage_error)?;
+                drop(state);
+                let page = if count_only {
+                    Page::default()
+                } else {
+                    pin.scan(&keys, limit).await.map_err(storage_error)?
+                };
+                let count = pin.count(&keys).await.map_err(storage_error)?;
+                Ok::<_, ConnectError>((page, count))
+            });
         let mut page = Page::default();
         let mut count = 0_usize;
         for (fragment, size) in futures_util::future::try_join_all(fragments).await? {
@@ -211,11 +231,14 @@ impl KvState {
     }
 
     /// The store revision that serves a read at `revision`, zero meaning the latest.
-    pub(crate) fn readable(&self, revision: Version) -> Result<Version, ConnectError> {
-        let through = if self.closed == 0 { self.applied } else { self.closed };
-        if revision > through {
+    pub(crate) fn readable(&self, revision: LogIndex) -> Result<LogIndex, ConnectError> {
+        let closed = self.topology.fence.as_ref().map_or_else(
+            || self.closed.max(self.applied).max(self.topology.revision),
+            |fence| fence.closed,
+        );
+        if revision > closed {
             return Err(ConnectError::out_of_range(format!(
-                "revision {revision} is ahead of applied {through}"
+                "revision {revision} is ahead of applied {closed}"
             )));
         }
         let latest = self.read_store().applied();

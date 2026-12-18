@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use basisdb_mvcc::admission::Attempt;
 use basisdb_proto::generated::basisdb::kv::v1::{
     Compare, TxnRequest, TxnResponse, WatchRequest, compare, transaction_status_response::State,
@@ -33,7 +33,7 @@ async fn transaction_range_and_watch_share_one_revision() -> Result<()> {
     config.split_keys = vec![b"m".to_vec()];
     config.time = crate::TimeConfig::Local;
     config.snapshot_entries = 4;
-    let ranges = Arc::new(Ranges::open(&config).await?);
+    let (ranges, _, _) = Ranges::open_first(&config).await?;
     let api = Arc::new(KvApi::new(ranges.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -63,7 +63,7 @@ async fn transaction_range_and_watch_share_one_revision() -> Result<()> {
     assert_eq!((200, body), post_json(addr, "Txn", &request)?);
 
     let earlier = api.range_at(range(b"a", b"\0", write.revision - 1)).await?;
-    assert!(earlier.kvs.is_empty());
+    assert_eq!(earlier.kvs.len(), 0);
     let now = api.range_at(range(b"a", b"\0", 0)).await?;
     assert_eq!(2, now.kvs.len());
     assert!(now.kvs.iter().all(|key| key.mod_revision == write.revision));
@@ -91,7 +91,7 @@ async fn transaction_range_and_watch_share_one_revision() -> Result<()> {
     drop(api);
     drop(ranges);
 
-    let ranges = Arc::new(Ranges::open(&config).await?);
+    let (ranges, _, _) = Ranges::open_first(&config).await?;
     let api = KvApi::new(ranges.clone());
     let mut drivers = Vec::new();
     for range in ranges.iter() {
@@ -177,7 +177,7 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
     let mut config = test_config(dir.path());
     config.split_keys = vec![b"m".to_vec()];
     config.time = crate::TimeConfig::Local;
-    let ranges = Arc::new(Ranges::open(&config).await?);
+    let (ranges, _, _) = Ranges::open_first(&config).await?;
     let api = KvApi::new(ranges.clone());
     let recovery = tokio::spawn({
         let api = api.clone();
@@ -213,7 +213,7 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
                 home,
                 RangeCall::Claim {
                     client: session.client_id,
-                    sequence: id as u64,
+                    sequence: u64::try_from(id)?,
                     attempt: attempt.clone(),
                     replace: None,
                 },
@@ -223,7 +223,7 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
         for (&peer, part) in parts.iter().take(delivered) {
             let range = ranges.get(RangeId(peer.range)).unwrap();
             let reply = ranges
-                .call(range, RangeCall::Admit { attempt: attempt.clone(), part: part.clone() })
+                .call(&range, RangeCall::Admit { attempt: attempt.clone(), part: part.clone() })
                 .await?;
             assert!(matches!(
                 reply,
@@ -250,7 +250,7 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
         assert_eq!(status.state.as_known(), Some(expected));
         let late = ranges.get(RangeId(2)).unwrap();
         if delivered < 2 {
-            let part = parts.get(&participant(late.id)).unwrap().clone();
+            let part = parts[&participant(late.id)].clone();
             let answer = late
                 .runtime
                 .propose_at(
@@ -271,5 +271,91 @@ async fn recovery_finishes_all_admitted_and_refuses_partial_admission() -> Resul
     for driver in drivers {
         driver.await??;
     }
+    Ok(())
+}
+
+/// Replace a follower after the initial entries have left the retained log.
+/// Reads at the original timestamp must survive snapshot transfer and promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_during_replica_replacement() -> Result<()> {
+    use crate::incarnation::{MemberId, Slot};
+    use dedalus_raft::ConfigChange;
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_moving(dir.path()).await?;
+    let voters = [0, 1, 2];
+    let group = cluster.group(&voters);
+    let leader = group.leader().await?;
+    let api = &cluster.apis[leader];
+    let txn = |balance: u8| TxnRequest {
+        success: vec![put(b"a", &[balance]), put(b"z", &[100 - balance])],
+        ..Default::default()
+    };
+    let initial = api.txn_apply(txn(50)).await?;
+    for balance in 51..56 {
+        assert!(api.txn_apply(txn(balance)).await?.succeeded);
+    }
+    let new = MemberId::first(Slot(3));
+    let config = &cluster.configs[3];
+    group
+        .propose(KvCommand::SetPeer {
+            slot: new.slot(),
+            raft_addr: config.raft_addr,
+            client_addr: config.client_addr,
+            member: new,
+        })
+        .await?;
+    let old = (leader + 1) % 3;
+    let removed = cluster.runtimes[old].member().node();
+    let move_replica = async {
+        group
+            .call(|i| group.runtime(i).change_membership(ConfigChange::AddLearner(new.node())))
+            .await
+            .context("adding learner")??;
+        group
+            .call(|i| {
+                let group = &group;
+                async move {
+                    let runtime = group.runtime(i);
+                    runtime.wait_until_caught_up(new.node()).await?;
+                    let result =
+                        runtime.change_membership(ConfigChange::AddVoter(new.node())).await;
+                    if result
+                        .as_ref()
+                        .is_err_and(|err| err.code == connectrpc::ErrorCode::Unavailable)
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    result
+                }
+            })
+            .await
+            .context("promoting learner")??;
+        group
+            .call(|i| group.runtime(i).change_membership(ConfigChange::RemoveVoter(removed)))
+            .await
+            .context("removing old voter")??;
+        anyhow::Ok(())
+    };
+    let transfers = async {
+        for balance in 56..61 {
+            let result = api.txn_apply(txn(balance)).await?;
+            let read = api.range_at(range(b"a", b"zz", result.revision)).await?;
+            assert_eq!(read.kvs.len(), 2);
+            assert_eq!(u16::from(read.kvs[0].value[0]) + u16::from(read.kvs[1].value[0]), 100);
+            assert!(read.kvs.iter().all(|kv| kv.mod_revision == result.revision));
+        }
+        anyhow::Ok(())
+    };
+    tokio::try_join!(move_replica, transfers)?;
+    group
+        .call(|i| group.runtime(i).transfer_leadership(new.node()))
+        .await
+        .context("transferring leadership")??;
+    let remaining: Vec<_> = (0..4).filter(|n| *n != old).collect();
+    assert_eq!(cluster.group(&remaining).leader().await?, 3);
+    let historical = api.range_at(range(b"a", b"zz", initial.revision)).await?;
+    assert_eq!(historical.kvs.len(), 2);
+    assert!(historical.kvs.iter().all(|kv| kv.value == [50]));
+    assert!(api.txn_apply(txn(61)).await?.succeeded);
     Ok(())
 }

@@ -22,7 +22,7 @@ var ErrNoKey = errors.New("basisdb: the transaction names no key")
 // mode this range deduplicates transactions that also touch other ranges.
 func (c *Client) RegisterSession(ctx context.Context, key []byte) (uint64, error) {
 	request := &kvv1.RegisterSessionRequest{Key: key}
-	response, err := call(ctx, c, key, true, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.RegisterSessionResponse], error) {
+	response, err := call(ctx, c, key, true, false, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.RegisterSessionResponse], error) {
 		return kv.RegisterSession(ctx, connect.NewRequest(request))
 	})
 	if err != nil {
@@ -33,28 +33,28 @@ func (c *Client) RegisterSession(ctx context.Context, key []byte) (uint64, error
 
 // Put writes one key of a namespace.
 func (c *Client) Put(ctx context.Context, request *kvv1.PutRequest) (*kvv1.PutResponse, error) {
-	return call(ctx, c, storeKey(request.GetNamespace(), request.GetKey()), true, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.PutResponse], error) {
+	return call(ctx, c, storeKey(request.GetNamespace(), request.GetKey()), true, request.GetClientId() != 0, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.PutResponse], error) {
 		return kv.Put(ctx, connect.NewRequest(request))
 	})
 }
 
 // Get reads one key of a namespace, linearizably.
 func (c *Client) Get(ctx context.Context, request *kvv1.GetRequest) (*kvv1.GetResponse, error) {
-	return call(ctx, c, storeKey(request.GetNamespace(), request.GetKey()), false, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.GetResponse], error) {
+	return call(ctx, c, storeKey(request.GetNamespace(), request.GetKey()), false, false, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.GetResponse], error) {
 		return kv.Get(ctx, connect.NewRequest(request))
 	})
 }
 
 // Delete removes one key of a namespace.
 func (c *Client) Delete(ctx context.Context, request *kvv1.DeleteRequest) (*kvv1.DeleteResponse, error) {
-	return call(ctx, c, storeKey(request.GetNamespace(), request.GetKey()), true, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.DeleteResponse], error) {
+	return call(ctx, c, storeKey(request.GetNamespace(), request.GetKey()), true, request.GetClientId() != 0, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.DeleteResponse], error) {
 		return kv.Delete(ctx, connect.NewRequest(request))
 	})
 }
 
 // Range reads the requested keys at one revision.
 func (c *Client) Range(ctx context.Context, request *kvv1.RangeRequest) (*kvv1.RangeResponse, error) {
-	return call(ctx, c, request.GetKey(), false, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.RangeResponse], error) {
+	return call(ctx, c, request.GetKey(), false, request.GetRevision() != 0, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.RangeResponse], error) {
 		return kv.Range(ctx, connect.NewRequest(request))
 	})
 }
@@ -66,7 +66,7 @@ func (c *Client) Txn(ctx context.Context, request *kvv1.TxnRequest) (*kvv1.TxnRe
 	if key == nil {
 		return nil, ErrNoKey
 	}
-	return call(ctx, c, key, true, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.TxnResponse], error) {
+	return call(ctx, c, key, true, request.GetClientId() != 0, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.TxnResponse], error) {
 		return kv.Txn(ctx, connect.NewRequest(request))
 	})
 }
@@ -74,7 +74,7 @@ func (c *Client) Txn(ctx context.Context, request *kvv1.TxnRequest) (*kvv1.TxnRe
 // TransactionStatus resolves a token returned by OutcomeUnknownError.
 func (c *Client) TransactionStatus(ctx context.Context, token []byte) (*kvv1.TransactionStatusResponse, error) {
 	request := &kvv1.TransactionStatusRequest{Token: token}
-	return call(ctx, c, nil, false, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.TransactionStatusResponse], error) {
+	return call(ctx, c, nil, false, false, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.TransactionStatusResponse], error) {
 		return kv.TransactionStatus(ctx, connect.NewRequest(request))
 	})
 }
@@ -82,11 +82,11 @@ func (c *Client) TransactionStatus(ctx context.Context, token []byte) (*kvv1.Tra
 // Watch streams changes from the inclusive start revision. Resume at the
 // successor of the last complete revision received.
 func (c *Client) Watch(ctx context.Context, request *kvv1.WatchRequest) (*connect.ServerStreamForClient[kvv1.WatchResponse], error) {
-	id, err := c.rangeOf(ctx, request.GetKey())
+	route, err := c.rangeOf(ctx, request.GetKey())
 	if err != nil {
 		return nil, err
 	}
-	return c.at(c.leader(id)).Watch(ctx, connect.NewRequest(request))
+	return c.at(c.leader(route.id)).Watch(ctx, connect.NewRequest(request))
 }
 
 // Compact discards the history of range id below revision. Each range
@@ -97,7 +97,7 @@ func (c *Client) Compact(ctx context.Context, id, revision uint64) (*kvv1.Compac
 	if err != nil {
 		return nil, err
 	}
-	return call(ctx, c, key, true, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.CompactResponse], error) {
+	return call(ctx, c, key, true, true, func(ctx context.Context, kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.CompactResponse], error) {
 		return kv.Compact(ctx, connect.NewRequest(request))
 	})
 }

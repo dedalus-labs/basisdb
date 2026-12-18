@@ -46,6 +46,8 @@ struct Options {
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
     time: crate::TimeConfig,
+    topology: bool,
+    joining: bool,
 }
 
 impl Cluster {
@@ -83,6 +85,23 @@ impl Cluster {
         .await
     }
 
+    pub(super) async fn start_moving(dir: &std::path::Path) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            &[],
+            &["m"],
+            Options {
+                runs: Some(dir.join("runs")),
+                time: crate::TimeConfig::TestBounded,
+                joining: true,
+                ..Options::default()
+            },
+        )
+        .await
+    }
+
     pub(super) async fn start_runs(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
         Self::open(
             dir,
@@ -91,6 +110,18 @@ impl Cluster {
             late,
             &[],
             Options { runs: Some(dir.join("runs")), ..Options::default() },
+        )
+        .await
+    }
+
+    pub(super) async fn start_topology(dir: &std::path::Path) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            &[],
+            &["m"],
+            Options { runs: Some(dir.join("runs")), topology: true, ..Options::default() },
         )
         .await
     }
@@ -139,7 +170,8 @@ impl Cluster {
         options: Options,
     ) -> Result<Self> {
         let mut listeners = Vec::new();
-        for _ in 0..3 {
+        let count = 3 + usize::from(options.joining);
+        for _ in 0..count {
             let raft = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let client = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             listeners.push((raft, client));
@@ -171,8 +203,16 @@ impl Cluster {
                 listen: std::net::Ipv4Addr::LOCALHOST.into(),
                 client_addr: client.local_addr()?,
                 raft_addr: raft.local_addr()?,
-                peers: peers.clone(),
-                client_peers: client_peers.clone(),
+                peers: peers
+                    .iter()
+                    .filter(|(s, _)| id == 3 || s.0 < 3)
+                    .map(|(s, a)| (*s, *a))
+                    .collect(),
+                client_peers: client_peers
+                    .iter()
+                    .filter(|(s, _)| id == 3 || s.0 < 3)
+                    .map(|(s, a)| (*s, *a))
+                    .collect(),
                 raft_key: key.clone(),
                 run_store_dir: options.runs.clone(),
                 retention: options.retention.clone(),
@@ -182,9 +222,10 @@ impl Cluster {
                 },
                 consensus: crate::raft_config(slot),
                 durability: Durability::Stable,
-                join: false,
+                join: id == 3,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
                 time: options.time,
+                merge_split_bytes: options.topology.then_some(512 * 1024 * 1024),
                 snapshot_entries,
                 snapshot_catch_up_entries: 0,
                 auth: crate::ClientAuth::Open,
@@ -192,7 +233,14 @@ impl Cluster {
                 snapshot_chunk_delay: Duration::ZERO,
                 store,
             };
-            let (ranges, runtime, state) = Ranges::open_first(&config).await?;
+            let (ranges, runtime, state) = if options.topology {
+                let ranges = Arc::new(Ranges::open(&config).await?);
+                let runtime = ranges.first().runtime.clone();
+                let state = ranges.first().state.clone();
+                (ranges, runtime, state)
+            } else {
+                Ranges::open_first(&config).await?
+            };
             cluster.apis.push(Arc::new(KvApi::new(ranges)));
             cluster.configs.push(config);
             cluster.states.push(state);
@@ -200,7 +248,7 @@ impl Cluster {
             cluster.tasks.push(Vec::new());
             cluster.held.push(Some((raft, client)));
         }
-        for node in (0..3).filter(|node| !late.contains(node)) {
+        for node in (0..count).filter(|node| !late.contains(node)) {
             cluster.launch(node)?;
         }
         Ok(cluster)
@@ -221,8 +269,11 @@ impl Cluster {
             tokio::spawn(async move { api.recover_cross_transactions().await }).abort_handle(),
         ];
         tasks.extend(
-            ranges.iter().map(|range| tokio::spawn(range.runtime.clone().run()).abort_handle()),
+            ranges.all().map(|range| tokio::spawn(range.runtime.clone().run()).abort_handle()),
         );
+        if self.configs[node].merge_split_bytes.is_some() {
+            tasks.push(tokio::spawn(async move { crate::meta::run(&ranges).await }).abort_handle());
+        }
         self.tasks[node] = tasks;
         Ok(())
     }

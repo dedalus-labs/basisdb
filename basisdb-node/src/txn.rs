@@ -53,6 +53,25 @@ pub(crate) struct TxnCommand {
     pub(crate) failure: Vec<Report>,
 }
 
+impl TxnCommand {
+    /// Every key the transaction compares, reads or writes, as ranges.
+    pub(crate) fn key_ranges(&self) -> Vec<KeyRange> {
+        let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {
+            Op::Put { key, .. }
+            | Op::Atomic { key, .. }
+            | Op::CounterAdd { key, .. }
+            | Op::JsonUpdate { key, .. } => {
+                (Bound::Included(key.clone()), Bound::Included(key.clone()))
+            }
+            Op::PutRef { key, .. } | Op::PutRefPatched { key, .. } => {
+                (Bound::Included(key.encode(0)), Bound::Included(key.encode(u64::MAX)))
+            }
+            Op::DeleteRange { keys } | Op::Range { keys, .. } => keys.clone(),
+        });
+        self.txn.compares.iter().map(|compare| compare.keys.clone()).chain(ops).collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Report {
     pub(crate) prev_kv: bool,
@@ -330,6 +349,14 @@ fn json_update(
 
 impl KvApi {
     pub(crate) async fn txn_apply(&self, request: TxnRequest) -> Result<TxnResponse, ConnectError> {
+        self.txn_routed(request, None).await
+    }
+
+    pub(crate) async fn txn_routed(
+        &self,
+        request: TxnRequest,
+        hint: Option<crate::directory::RouteHint>,
+    ) -> Result<TxnResponse, ConnectError> {
         if request.client_id != 0 || request.sequence != 0 {
             validate_mutation_request(request.client_id, request.sequence)?;
         }
@@ -359,11 +386,12 @@ impl KvApi {
             clock.acknowledge(revision).await.map_err(|error| error.connect_error())?;
             return Ok(TxnResponse { revision, succeeded: true, responses, ..Default::default() });
         }
-        let range = match self.ranges.for_keys(&txn.txn.key_ranges()) {
+        let range = match self.ranges.for_keys(&txn.key_ranges()) {
             Ok(range)
                 if self.ranges.first().runtime.clock.is_some()
                     && request.client_id >> 32 != 0
-                    && request.client_id >> 32 != range.id.0 =>
+                    && (request.client_id >> 32 != range.id.0
+                        || range.runtime.config().merge_split_bytes.is_some()) =>
             {
                 return self.cross_txn(txn, request.client_id, request.sequence).await;
             }
@@ -373,7 +401,9 @@ impl KvApi {
                 return self.cross_txn(txn, request.client_id, request.sequence).await;
             }
         };
-        admit_puts(range, put_bytes).await?;
+        self.ranges.check_route(&range, hint)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
+        admit_puts(&range, put_bytes).await?;
         let command =
             KvCommand::Txn { client_id: request.client_id, sequence: request.sequence, txn };
         match range.runtime.propose(command).await? {

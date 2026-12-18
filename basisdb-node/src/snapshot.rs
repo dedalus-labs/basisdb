@@ -32,8 +32,10 @@ const TEMP_FILE: &str = "current.tmp";
 const INCOMING_FILE: &str = "incoming";
 const VERSION_TAG: u8 = 1;
 const RUNS_TAG: u8 = 2;
-const CLOSED_TAG: u8 = 3;
-const CROSS_RANGE_TAG: u8 = 4;
+const CLOSED_TAG: u8 = 5;
+const CROSS_RANGE_TAG: u8 = 6;
+const FENCE_TAG: u8 = 3;
+const TOPOLOGY_TAG: u8 = 4;
 const END_TAG: u8 = 0;
 const META_LEN_BYTES: usize = 4;
 
@@ -106,22 +108,10 @@ fn encode_state(head: &StoreHead, state: &KvState) -> Result<Vec<u8>, SnapshotEr
     extend_closed(state, encoded).map_err(SnapshotError::Encode)
 }
 
-pub(crate) fn encode_checkpoint(
-    meta: &SnapshotMeta,
+pub(crate) fn extend_closed(
     state: &KvState,
+    mut encoded: Vec<u8>,
 ) -> Result<Vec<u8>, postcard::Error> {
-    extend_closed(state, postcard::to_stdvec(&(meta, state))?)
-}
-
-pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<(SnapshotMeta, KvState), postcard::Error> {
-    let ((meta, mut state), rest) = postcard::take_from_bytes::<(SnapshotMeta, KvState)>(bytes)?;
-    if !read_closed(&mut state, rest)?.is_empty() {
-        return Err(postcard::Error::DeserializeBadEncoding);
-    }
-    Ok((meta, state))
-}
-
-fn extend_closed(state: &KvState, mut encoded: Vec<u8>) -> Result<Vec<u8>, postcard::Error> {
     if state.closed != 0 {
         encoded.push(CROSS_RANGE_TAG);
         return postcard::to_extend(&(state.closed, &state.cross), encoded);
@@ -129,7 +119,10 @@ fn extend_closed(state: &KvState, mut encoded: Vec<u8>) -> Result<Vec<u8>, postc
     Ok(encoded)
 }
 
-fn read_closed<'a>(state: &mut KvState, bytes: &'a [u8]) -> Result<&'a [u8], postcard::Error> {
+pub(crate) fn read_closed<'a>(
+    state: &mut KvState,
+    bytes: &'a [u8],
+) -> Result<&'a [u8], postcard::Error> {
     if let Some((&tag @ (CLOSED_TAG | CROSS_RANGE_TAG), payload)) = bytes.split_first() {
         let (revision, rest) = if tag == CROSS_RANGE_TAG {
             let ((revision, cross), rest) = postcard::take_from_bytes(payload)?;
@@ -171,6 +164,14 @@ fn write_versions(
         encoded.push(VERSION_TAG);
         encoded = postcard::to_extend(&version, encoded).map_err(SnapshotError::Encode)?;
         writer.write_all(&encoded)?;
+    }
+    if let Some(fence) = state.write_fence {
+        writer.write_all(&[FENCE_TAG])?;
+        writer.write_all(&postcard::to_stdvec(&fence).map_err(SnapshotError::Encode)?)?;
+    }
+    if state.topology != crate::topology::Topology::default() {
+        writer.write_all(&[TOPOLOGY_TAG])?;
+        writer.write_all(&postcard::to_stdvec(&state.topology).map_err(SnapshotError::Encode)?)?;
     }
     writer.write_all(&[END_TAG])?;
     Ok(())
@@ -315,6 +316,16 @@ pub(crate) fn read_file(path: &Path) -> Result<(SnapshotMeta, KvState), Snapshot
     loop {
         match rest.split_first() {
             Some((&END_TAG, _)) => break,
+            Some((&FENCE_TAG, tail)) => {
+                let (fence, tail) = postcard::take_from_bytes(tail).map_err(decode)?;
+                state.write_fence = Some(fence);
+                rest = tail;
+            }
+            Some((&TOPOLOGY_TAG, tail)) => {
+                let (topology, tail) = postcard::take_from_bytes(tail).map_err(decode)?;
+                state.topology = topology;
+                rest = tail;
+            }
             Some((&VERSION_TAG, tail)) => {
                 let (version, tail) =
                     postcard::take_from_bytes::<Exported>(tail).map_err(decode)?;

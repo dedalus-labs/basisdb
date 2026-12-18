@@ -6,7 +6,7 @@
 //! The applier, which owns writes to the key-value state, and the image writer, which owns the
 //! snapshot file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -51,7 +51,26 @@ pub(super) struct Applier {
 impl Applier {
     /// Apply what the Ready loop hands over, in order, until it says stop.
     pub(super) fn run(&mut self, applies: &Receiver<Applying>) -> Result<(), RuntimeError> {
-        while let Ok(applying) = applies.recv() {
+        let mut deferred = VecDeque::new();
+        loop {
+            let applying = if self.imaging.load(Ordering::Acquire) {
+                applies.recv().ok()
+            } else {
+                deferred.pop_front().or_else(|| applies.recv().ok())
+            };
+            let Some(applying) = applying else { break };
+            if self.imaging.load(Ordering::Acquire)
+                && match &applying {
+                    Applying::Apply(batch) => {
+                        !deferred.is_empty() || !batch.topology_positions.is_empty()
+                    }
+                    Applying::Install(..) | Applying::Stop => !deferred.is_empty(),
+                    _ => false,
+                }
+            {
+                deferred.push_back(applying);
+                continue;
+            }
             match applying {
                 Applying::Wait(index, term, reply) => {
                     self.waiters.insert(index, (term, reply));
@@ -104,12 +123,41 @@ impl Applier {
 
     /// Apply each entry past `applied` once, in log order, completing its waiter.
     fn apply(&mut self, batch: Batch) -> Result<(), RuntimeError> {
-        let Batch { entries, through, meta, leading } = batch;
+        let Batch { entries, through, meta, leading, mut topology_positions } = batch;
         for (index, term, command) in entries {
             if index <= self.applied {
                 continue;
             }
-            let applied = self.apply_one(index, term, &command, leading)?;
+            let applied = if let Some((before, at)) = topology_positions.remove(&index) {
+                let (stamp, raw) = split_command(&command.0).map_err(RuntimeError::CommandCodec)?;
+                let entry = postcard::from_bytes::<KvEntry>(raw)
+                    .map_err(RuntimeError::RunCheckpointCodec)?;
+                // A checkpoint at index N-1 must never include N's timestamp.
+                // Otherwise replay after a crash would reject N as a duplicate.
+                if let Some(runs) = self.runs.as_mut() {
+                    let state = self.state.blocking_read();
+                    self.executor.block_on(runs.flush_at(&before, &state))?;
+                }
+                if let Some(revision) = stamp {
+                    let mut state = self.state.blocking_write();
+                    let previous = state.closed;
+                    state
+                        .cross
+                        .admitted
+                        .close(revision)
+                        .map_err(|_| RuntimeError::TimestampOrder { revision, previous })?;
+                    state.closed = revision;
+                    self.shared.closed.store(revision, Ordering::Release);
+                }
+                Some(match entry.command {
+                    KvCommand::InstallMerge(merge) => self.install_merge(&at, &merge)?,
+                    KvCommand::RetireMerge { id } => self.install_retirement(&at, id)?,
+                    KvCommand::SplitRange(split) => self.install_split(&at, split)?,
+                    _ => return Err(RuntimeError::MissingRunCheckpoint),
+                })
+            } else {
+                self.apply_one(index, term, &command, leading)?
+            };
             if let Some(result) = applied
                 && let Some((waited, reply)) = self.waiters.remove(&index)
             {
@@ -127,13 +175,27 @@ impl Applier {
     /// Image the state once enough entries applied past the last image and no write is in
     /// flight. A write finishing wakes this again, so the tail is imaged without a new entry.
     fn image(&mut self) -> Result<(), RuntimeError> {
+        let state = self.state.blocking_read();
+        if state.topology.split.is_some() {
+            return Ok(());
+        }
+        let boundary = (state.topology.retired_at != 0)
+            .then_some(state.topology.retired_at)
+            .or_else(|| state.topology.fence.as_ref().map(|fence| fence.id.fence_index));
+        drop(state);
+        let needs_fence_image = boundary.is_some_and(|index| index > self.imaged);
+        if boundary.is_some() && !needs_fence_image {
+            return Ok(());
+        }
         let full = self.runs.as_ref().is_some_and(|runs| {
             runs.engine.memtable_bytes() >= runs::FLUSH_BYTES
                 || (!self.config.retention.is_empty()
                     && runs.engine.reader().watermark() > runs.engine.manifest().watermark)
         });
         if self.applied <= self.imaged
-            || (!full && self.applied - self.imaged < self.config.snapshot_entries)
+            || (!full
+                && !needs_fence_image
+                && self.applied - self.imaged < self.config.snapshot_entries)
             || self.imaging.swap(true, Ordering::AcqRel)
         {
             return Ok(());
@@ -141,8 +203,7 @@ impl Applier {
         self.imaged = self.applied;
         let state = self.state.blocking_read();
         if let Some(runs) = &mut self.runs {
-            let checkpoint = crate::snapshot::encode_checkpoint(&self.meta, &state)
-                .map_err(RuntimeError::RunCheckpointCodec)?;
+            let checkpoint = runs::encode_checkpoint(&self.meta, &state)?;
             let frozen =
                 runs.engine.freeze_checkpoint(runs.engine.reader().applied(), checkpoint)?;
             let (meta, inputs) = (self.meta.clone(), self.inputs.clone());
@@ -402,6 +463,12 @@ async fn apply_entry(
     } else {
         Some(state.apply_at(index, revision, entry, engine.as_deref_mut()).await)
     };
+    if stamp.is_some() && state.cross.admitted.closed() < revision {
+        state.cross.admitted.close(revision).map_err(|_| RuntimeError::TimestampOrder {
+            revision,
+            previous: state.cross.admitted.closed(),
+        })?;
+    }
     if let Some(result) = &result {
         check_storage(result)?;
     }

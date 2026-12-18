@@ -46,6 +46,7 @@ const CATCH_UP_REVISIONS: Version = 4096;
 enum Changed {
     Events(Arc<Vec<Event>>),
     Deletes { revision: Version, span: Arc<Span> },
+    Topology,
 }
 
 /// The applier's feed of writes. Installing a snapshot replaces the state
@@ -77,6 +78,10 @@ impl Changes {
         let _ = self.0.send(Changed::Deletes { revision, span: Arc::new(span) });
     }
 
+    pub(crate) fn topology_changed(&self) {
+        let _ = self.0.send(Changed::Topology);
+    }
+
     /// What the applier collects. A watcher subscribes under the state lock
     /// the applier holds, and one that subscribes later catches up from the
     /// store, so with no receiver now no one reads this entry's events.
@@ -101,9 +106,18 @@ struct Following {
 }
 
 impl KvApi {
+    #[cfg(test)]
     pub(crate) async fn watch_from(
         &self,
         request: WatchRequest,
+    ) -> Result<ServiceStream<WatchResponse>, ConnectError> {
+        self.watch_routed(request, None).await
+    }
+
+    pub(crate) async fn watch_routed(
+        &self,
+        request: WatchRequest,
+        hint: Option<crate::directory::RouteHint>,
     ) -> Result<ServiceStream<WatchResponse>, ConnectError> {
         let keys = key_range(&request.key, &request.range_end)?;
         if let Some(clock) = self.ranges.first().runtime.clock.clone() {
@@ -123,7 +137,12 @@ impl KvApi {
             })));
         }
         let range = self.ranges.for_span(&keys)?;
+        self.ranges.check_route(&range, hint)?;
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
+        if state.topology.blocks_changes() {
+            return Err(ConnectError::unavailable("range is fenced for a merge"));
+        }
         let changes = state.changes.subscribe();
         let last = match request.start_revision {
             0 => state.read_store().applied(),
@@ -165,7 +184,11 @@ impl TimestampWatch {
                 return Ok(response(&events));
             }
             sleep(Duration::from_millis(100)).await;
-            self.catch_up().await?;
+            if let Err(error) = self.catch_up().await
+                && error.code != connectrpc::ErrorCode::Unavailable
+            {
+                return Err(error);
+            }
         }
     }
 
@@ -175,15 +198,24 @@ impl TimestampWatch {
             return Ok(());
         };
         let api = &self.api;
-        let fragments = api.ranges.fragments(&self.keys).map(|(range, span)| async move {
-            api.ranges.close_snapshot(range, through).await?;
-            let keys = fragment_keys(span);
-            range.runtime.wait_resolved(through, std::slice::from_ref(&keys)).await?;
-            let state = range.state.read().await;
-            let store = state.read_store();
-            drop(state);
-            store.events(&keys, start..=through).await.map_err(storage_error)
-        });
+        let fragments =
+            api.ranges.fragments(&self.keys)?.into_iter().map(|(range, span, owner)| async move {
+                api.ranges.close_snapshot(&range, through).await?;
+                let keys = fragment_keys(span);
+                range.runtime.wait_resolved(through, std::slice::from_ref(&keys)).await?;
+                let state = range.state.read().await;
+                if state.topology.blocks_changes()
+                    || state.topology.owner.as_ref().is_some_and(|current| current != &owner)
+                {
+                    return Err(ConnectError::unavailable(
+                        "range ownership changed during snapshot",
+                    ));
+                }
+
+                let store = state.read_store();
+                drop(state);
+                store.events(&keys, start..=through).await.map_err(storage_error)
+            });
         let mut events = futures_util::future::try_join_all(fragments)
             .await?
             .into_iter()
@@ -223,6 +255,9 @@ impl Following {
                     }
                 }
                 Ok(Changed::Deletes { .. }) => {}
+                Ok(Changed::Topology) => {
+                    return Err(ConnectError::unavailable("range topology changed"));
+                }
                 // The receiver resumes at the oldest entry it still holds.
                 Err(RecvError::Lagged(_)) => self.behind = true,
                 Err(RecvError::Closed) => {
@@ -237,6 +272,9 @@ impl Following {
     /// once the page reaches the applied revision.
     async fn catch_up(&mut self) -> Result<(), ConnectError> {
         let state = self.state.read().await;
+        if state.topology.blocks_changes() {
+            return Err(ConnectError::unavailable("range is fenced for a merge"));
+        }
         let store = state.read_store();
         let applied = store.applied();
         let end = applied.min(self.last.saturating_add(CATCH_UP_REVISIONS));

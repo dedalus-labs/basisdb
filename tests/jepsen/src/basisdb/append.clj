@@ -97,9 +97,9 @@
   (setup! [_ _test])
 
   (invoke! [_ test op]
-    (if-let [session (bj/ensure-session! test leader session key-prefix)]
+    (if-let [session-id (bj/ensure-session! test leader session key-prefix)]
       (try+
-        (let [[committed done] (run-txn! test leader session sequence (:value op))]
+        (let [[committed done] (run-txn! test leader session-id sequence (:value op))]
           (if committed
             (assoc op :type :ok :value done)
             (assoc op :type :fail :error :compare-failed)))

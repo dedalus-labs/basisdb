@@ -91,6 +91,7 @@ impl LateCluster {
                 join: false,
                 split_keys: Vec::new(),
                 time: crate::TimeConfig::LogIndex,
+                merge_split_bytes: None,
                 snapshot_entries,
                 snapshot_catch_up_entries,
                 snapshot_chunk_delay: chunk_delay,

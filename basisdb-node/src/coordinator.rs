@@ -42,10 +42,6 @@ impl KvApi {
                 "cross-range transactions require timestamp revisions",
             )
         })?;
-        let parts = cross_range::plan(&self.ranges, &txn)?;
-        if parts.is_empty() {
-            return Err(ConnectError::invalid_argument("transaction has no participating spans"));
-        }
         let encoded = postcard::to_stdvec(&txn)
             .map_err(|_| ConnectError::internal("could not encode transaction"))?;
         let fingerprint = Sha256::digest(encoded).into();
@@ -58,12 +54,25 @@ impl KvApi {
                     "register a new session for cross-range requests",
                 ));
             }
-            Some(Session { client, sequence, home: Participant { range, generation: 1 } })
+            Some(Session {
+                client,
+                sequence,
+                home: Participant {
+                    range,
+                    generation: self.ranges.generation(&*self.ranges.select(range)?),
+                },
+            })
         };
         let deadline = Instant::now() + DEADLINE;
         let mut minimum = 0;
         let mut replace = None;
         loop {
+            let parts = cross_range::plan(&self.ranges, &txn)?;
+            if parts.is_empty() {
+                return Err(ConnectError::invalid_argument(
+                    "transaction has no participating spans",
+                ));
+            }
             let mut id = [0; 16];
             getrandom::fill(&mut id)
                 .map_err(|_| ConnectError::internal("could not allocate a transaction identity"))?;
@@ -93,7 +102,9 @@ impl KvApi {
             }));
             let result = tokio::time::timeout_at(deadline, async {
                 // A lost admission reply does not determine the outcome.
-                admit.await;
+                if attempt.participants.iter().copied().eq(parts.keys().copied()) {
+                    admit.await;
+                }
                 self.resolve_until(&attempt, deadline).await
             })
             .await
@@ -103,7 +114,6 @@ impl KvApi {
                 Decision::Abort if Instant::now() < deadline => {
                     minimum = attempt.revision + 1;
                     replace = Some(attempt.id);
-                    continue;
                 }
                 Decision::Abort => return self.complete(session, &attempt, Receipt::Aborted).await,
                 Decision::Refuse(message) => {
@@ -288,7 +298,7 @@ async fn recoverable(
                 let session = Session {
                     client,
                     sequence: request.sequence,
-                    home: cross_range::participant(range.id),
+                    home: Participant { range: range.id.0, generation: ranges.generation(&range) },
                 };
                 attempts.insert(request.attempt.id, (request.attempt.clone(), Some(session)));
             }
@@ -302,10 +312,28 @@ async fn call(
     participant: Participant,
     request: RangeCall,
 ) -> Result<RangeAnswer, ConnectError> {
-    let range = ranges.get(RangeId(participant.range)).ok_or_else(|| {
-        ConnectError::unavailable(format!("participant range {} is unavailable", participant.range))
-    })?;
-    ranges.call(range, request).await
+    let id = RangeId(participant.range);
+    if let Some(range) = ranges.get(id)
+        && ranges.generation(&range) != 0
+    {
+        return ranges.call(&range, request).await;
+    }
+    let successor = crate::meta::successor(ranges, id).await?;
+    let forwarded = match request {
+        RangeCall::Status(attempt) => RangeCall::HistoricalStatus(id.0, attempt),
+        RangeCall::Claim { .. } | RangeCall::Complete { .. } => request,
+        RangeCall::Certify(_) => return Ok(RangeAnswer::Certified),
+        RangeCall::Decide { attempt, decision: Decision::Abort } => {
+            return Ok(RangeAnswer::Decided(Decided {
+                attempt,
+                decision: Decision::Abort,
+                response: Vec::new(),
+                positions: Vec::new(),
+            }));
+        }
+        _ => return Err(ConnectError::unavailable("participant range has retired")),
+    };
+    ranges.call(&successor, forwarded).await
 }
 
 async fn resolve(
@@ -391,6 +419,7 @@ async fn resolve(
                         .map(|response| Decided {
                             attempt: attempt.clone(),
                             decision: selected.clone(),
+                            positions: Vec::new(),
                             response,
                         })
                         .collect();
@@ -506,10 +535,18 @@ fn combine(
 ) -> Result<TxnResponse, ConnectError> {
     let ops = if succeeded { &txn.txn.success } else { &txn.txn.failure };
     let mut by_index = vec![Vec::new(); ops.len()];
-    for (part, answer) in parts.values().zip(answers) {
+    for (index, answer) in answers.into_iter().enumerate() {
         let response = TxnResponse::decode_from_slice(&answer.response)
             .map_err(|_| ConnectError::internal("invalid participant transaction result"))?;
-        let positions = if succeeded { &part.success } else { &part.failure };
+        let positions = if answer.positions.is_empty() && !response.responses.is_empty() {
+            let part = parts
+                .values()
+                .nth(index)
+                .ok_or_else(|| ConnectError::internal("missing participant mapping"))?;
+            if succeeded { &part.success } else { &part.failure }
+        } else {
+            &answer.positions
+        };
         if positions.len() != response.responses.len() {
             return Err(ConnectError::internal(
                 "participant returned the wrong number of responses",

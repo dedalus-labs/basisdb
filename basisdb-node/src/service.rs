@@ -34,6 +34,7 @@ use tracing::{info, instrument};
 
 use crate::command::{KvApplyResult, KvCommand, storage_error};
 use crate::config::NodeConfig;
+use crate::directory::RouteHint;
 use crate::ingest::MAX_INGESTS_IN_FLIGHT;
 use crate::listener::{Capped, client_connections};
 use crate::range::{Range, Ranges};
@@ -113,6 +114,21 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
     let serving = async {
         tokio::try_join!(
             async {
+                tokio::select! {
+                    result = crate::meta::run(&ranges) => result.context("loading the range directory"),
+                    () = drained(stopping.clone()) => Ok(()),
+                }
+            },
+            async {
+                if let Some(split_bytes) = config.merge_split_bytes {
+                    tokio::select! {
+                        () = crate::merge::run(&ranges, split_bytes) => {}
+                        () = drained(stopping.clone()) => {}
+                    }
+                }
+                Ok(())
+            },
+            async {
                 axum::serve(client_listener, client_app)
                     .with_graceful_shutdown(drained(stopping.clone()))
                     .await
@@ -139,7 +155,7 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
     };
     // Boxed, so the selects below can poll it in place and shutdown can await it to the end.
     let mut driving = Box::pin(async {
-        let runs = ranges.iter().map(|range| range.runtime.clone().run());
+        let runs = ranges.all().map(|range| range.runtime.clone().run());
         futures_util::future::try_join_all(runs).await.context("driving Raft runtime")
     });
     let recovery = api.recover_cross_transactions();
@@ -161,7 +177,7 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
         driven = &mut driving => driven.map(|_| true)?,
     };
     if !driven {
-        for range in ranges.iter() {
+        for range in ranges.all() {
             range.runtime.stop();
         }
         driving.await?;
@@ -213,9 +229,10 @@ impl KvService for KvApi {
         let limit = crate::browse::page_limit(request.limit)?;
         crate::browse::validate_namespace_cursor(request.start_after)?;
         let mut pages = Vec::new();
-        for range in self.ranges.iter() {
+        for range in self.ranges.live() {
             range.runtime.read_index().await?;
             let state = range.state.read().await;
+            self.ranges.check_committed_route(&range, &state)?;
             let store = state.read_store();
             let pin = store.pin(state.current_version()).map_err(storage_error)?;
             drop(state);
@@ -226,15 +243,17 @@ impl KvService for KvApi {
 
     async fn list(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, ListRequest>,
     ) -> ServiceResult<ListResponse> {
         let limit = crate::browse::page_limit(request.limit)?;
         crate::browse::validate_list(request.namespace, request.prefix, request.start_after)?;
         let range =
             self.ranges.for_span(&crate::browse::list_range(request.namespace, request.prefix))?;
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
         range.runtime.read_index().await?;
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
         let store = state.read_store();
         let pin = store.pin(state.current_version()).map_err(storage_error)?;
         drop(state);
@@ -252,11 +271,15 @@ impl KvService for KvApi {
 
     async fn register_session(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, RegisterSessionRequest>,
     ) -> ServiceResult<RegisterSessionResponse> {
-        let range = self.ranges.for_key(request.key);
-        let command = if range.runtime.clock.is_some() {
+        let range = self.ranges.for_key(request.key)?;
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
+        let command = if range.runtime.config().merge_split_bytes.is_some() {
+            KvCommand::RegisterRangedSession { range: range.id, key: request.key.to_vec() }
+        } else if range.runtime.clock.is_some() {
             KvCommand::RegisterScopedSession { range: range.id.0 }
         } else {
             KvCommand::RegisterSession
@@ -269,11 +292,11 @@ impl KvService for KvApi {
 
     async fn head(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, HeadRequest>,
     ) -> ServiceResult<HeadResponse> {
         let name = KvName::new(request.namespace, request.key)?;
-        let record = self.read(&name).await?;
+        let record = self.read(&name, RouteHint::parse(ctx.headers())?).await?;
         Response::ok(HeadResponse {
             namespace: name.namespace,
             key: name.key,
@@ -286,11 +309,11 @@ impl KvService for KvApi {
 
     async fn get(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, GetRequest>,
     ) -> ServiceResult<GetResponse> {
         let name = KvName::new(request.namespace, request.key)?;
-        let record = self.read(&name).await?;
+        let record = self.read(&name, RouteHint::parse(ctx.headers())?).await?;
         Response::ok(GetResponse {
             namespace: name.namespace,
             key: name.key,
@@ -304,7 +327,7 @@ impl KvService for KvApi {
 
     async fn put(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, PutRequest>,
     ) -> ServiceResult<PutResponse> {
         validate_mutation_request(request.client_id, request.sequence)?;
@@ -312,8 +335,10 @@ impl KvService for KvApi {
         validate_value(request.body)?;
         let name = KvName::new(request.namespace, request.key)?;
         let store_key = name.store_key();
-        let range = self.ranges.for_key(&store_key);
-        admit_puts(range, store_key.len() + request.body.len()).await?;
+        let range = self.ranges.for_key(&store_key)?;
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
+        admit_puts(&range, store_key.len() + request.body.len()).await?;
 
         let command = KvCommand::Put {
             client_id: request.client_id,
@@ -332,13 +357,16 @@ impl KvService for KvApi {
 
     async fn delete(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, DeleteRequest>,
     ) -> ServiceResult<DeleteResponse> {
         validate_mutation_request(request.client_id, request.sequence)?;
         validate_etag(request.if_match)?;
-        let range = self.ranges.for_key(&KvName::new(request.namespace, request.key)?.store_key());
+        let range =
+            self.ranges.for_key(&KvName::new(request.namespace, request.key)?.store_key())?;
 
+        self.ranges.check_route(&range, RouteHint::parse(ctx.headers())?)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
         let command = KvCommand::Delete {
             client_id: request.client_id,
             sequence: request.sequence,
@@ -376,26 +404,32 @@ impl KvService for KvApi {
     }
     async fn range(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, RangeRequest>,
     ) -> ServiceResult<RangeResponse> {
-        Response::ok(self.range_at(request.to_owned_message()).await?)
+        Response::ok(
+            self.range_routed(request.to_owned_message(), RouteHint::parse(ctx.headers())?).await?,
+        )
     }
 
     async fn txn(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, TxnRequest>,
     ) -> ServiceResult<TxnResponse> {
-        Response::ok(self.txn_apply(request.to_owned_message()).await?)
+        Response::ok(
+            self.txn_routed(request.to_owned_message(), RouteHint::parse(ctx.headers())?).await?,
+        )
     }
 
     async fn watch(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, WatchRequest>,
     ) -> ServiceResult<ServiceStream<WatchResponse>> {
-        Response::ok(self.watch_from(request.to_owned_message()).await?)
+        Response::ok(
+            self.watch_routed(request.to_owned_message(), RouteHint::parse(ctx.headers())?).await?,
+        )
     }
 
     async fn compact(
@@ -411,17 +445,36 @@ impl KvApi {
     /// Every range this node hosts, in key order.
     pub(crate) async fn range_statuses(&self) -> Result<Vec<RangeStatus>, ConnectError> {
         let mut statuses = Vec::new();
-        for range in self.ranges.iter() {
-            statuses.push(range_status(range).await?);
+        let descriptors = self.ranges.descriptors();
+        if descriptors.is_empty() {
+            // Local child markers may overlap their parents during recovery.
+            // Only a committed directory can describe a complete keyspace.
+            return Err(ConnectError::unavailable("range directory is not ready"));
+        }
+        for descriptor in descriptors {
+            if let Some(range) = self.ranges.get(descriptor.id) {
+                statuses.push(range_status(&range, Some(&descriptor)).await?);
+            } else {
+                statuses.push(RangeStatus {
+                    range_id: descriptor.id.0,
+                    generation: descriptor.generation,
+                    start_key: descriptor.span.start,
+                    end_key: descriptor.span.end.unwrap_or_default(),
+                    mode: "unavailable".into(),
+                    ..Default::default()
+                });
+            }
         }
         Ok(statuses)
     }
 
     /// The newest record of `name`, read linearizably.
-    async fn read(&self, name: &KvName) -> Result<KvRecord, ConnectError> {
-        let range = self.ranges.for_key(&name.store_key());
+    async fn read(&self, name: &KvName, hint: Option<RouteHint>) -> Result<KvRecord, ConnectError> {
+        let range = self.ranges.for_key(&name.store_key())?;
+        self.ranges.check_route(&range, hint)?;
         range.runtime.read_index().await?;
         let state = range.state.read().await;
+        self.ranges.check_committed_route(&range, &state)?;
         let store = state.read_store();
         let pin = store.pin(state.current_version()).map_err(storage_error)?;
         drop(state);
@@ -434,16 +487,21 @@ impl KvApi {
     }
 }
 
-async fn range_status(range: &Range) -> Result<RangeStatus, ConnectError> {
+async fn range_status(
+    range: &Range,
+    descriptor: Option<&crate::directory::Descriptor>,
+) -> Result<RangeStatus, ConnectError> {
     let mode = range.runtime.mode();
     let leader_slot = range.runtime.progress().leader_slot.unwrap_or(0);
     let state = range.state.read().await;
     let store = state.read_store();
     let pin = store.pin(state.current_version()).map_err(storage_error)?;
+    let span = descriptor.map_or(&range.span, |d| &d.span);
     let mut status = RangeStatus {
         range_id: range.id.0,
-        start_key: range.span.start.clone(),
-        end_key: range.span.end.clone().unwrap_or_default(),
+        generation: descriptor.map_or(0, |d| d.generation),
+        start_key: span.start.clone(),
+        end_key: span.end.clone().unwrap_or_default(),
         mode,
         leader_slot,
         store_bytes: store.bytes(),

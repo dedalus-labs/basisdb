@@ -85,6 +85,35 @@ impl MutationRejection {
 }
 
 impl KvState {
+    pub(crate) fn merge_session(&mut self, id: u64, incoming: SessionState) -> bool {
+        use std::collections::btree_map::Entry;
+
+        match self.sessions.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(incoming);
+                if u32::try_from(id).is_ok() {
+                    self.next_client_id = self.next_client_id.max(id + 1);
+                }
+            }
+            // Older groups allocated IDs independently. An equal sequence
+            // in two such sessions does not establish a shared identity.
+            Entry::Occupied(_) if u32::try_from(id).is_ok() => return false,
+            Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                match incoming.sequence.cmp(&current.sequence) {
+                    Ordering::Greater => *current = incoming,
+                    Ordering::Equal if current.request != incoming.request => return false,
+                    Ordering::Equal => {
+                        current.last_active_ms =
+                            current.last_active_ms.max(incoming.last_active_ms);
+                    }
+                    Ordering::Less => {}
+                }
+            }
+        }
+        true
+    }
+
     /// The result recorded for `sequence`, if the session last applied it.
     pub(crate) fn cached(
         &self,

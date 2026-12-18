@@ -204,7 +204,8 @@ pub(super) async fn receive(
     let first = chunks.next().await.ok_or(IncomingError::MissingEnvelope)?;
     let first = first.map_err(IncomingError::Stream)?;
     let range = parse_envelope(first.view().header)?.range;
-    let runtime = &ranges.get(range).ok_or(IncomingError::UnknownRange { range })?.runtime;
+    let hosted = ranges.get(range).ok_or(IncomingError::UnknownRange { range })?;
+    let runtime = &hosted.runtime;
     let dir = snapshot::create_dir(&runtime.config().snapshot_dir()).map_err(internal)?;
     let incoming = runtime.incoming(&dir);
     let signer = runtime.config().raft_key.signer().ok_or(IncomingError::Signer)?;
