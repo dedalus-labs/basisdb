@@ -330,7 +330,10 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         peers,
         client_peers,
         raft_key,
-        run_store_dir: config.storage.run_store_dir,
+        backend: config
+            .storage
+            .run_store_dir
+            .map_or(basisdb_node::Backend::Memory, basisdb_node::Backend::Shared),
         retention,
         storage: StorageOptions {
             name: SharedString::from("default"),

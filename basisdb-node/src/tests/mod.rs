@@ -225,7 +225,7 @@ async fn invariant_restart_recovers_committed_state() -> Result<()> {
 async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut config = test_config(&dir.path().join("node"));
-    config.run_store_dir = Some(dir.path().join("runs"));
+    config.backend = crate::Backend::Disk;
     config.snapshot_entries = 3;
     let (_, runtime, _) = Ranges::open_first(&config).await?;
     let driver = tokio::spawn(runtime.clone().run());
@@ -310,7 +310,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             peers: peers.clone(),
             client_peers: BTreeMap::new(),
             raft_key: key.clone(),
-            run_store_dir: None,
+            backend: crate::Backend::Memory,
             retention: Vec::new(),
             storage: StorageOptions {
                 name: SharedString::literal("test"),
@@ -364,7 +364,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
     Ok(())
 }
 
-fn test_config(path: &std::path::Path) -> NodeConfig {
+pub(crate) fn test_config(path: &std::path::Path) -> NodeConfig {
     let slot = Slot(0);
     let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_090));
     let raft_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_091));
@@ -377,7 +377,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         peers: std::collections::BTreeMap::from([(slot, raft_addr)]),
         client_peers: std::collections::BTreeMap::from([(slot, client_addr)]),
         raft_key: RaftKey::from_hex(&"01".repeat(32)).unwrap(),
-        run_store_dir: None,
+        backend: crate::Backend::Memory,
         retention: Vec::new(),
         storage: StorageOptions {
             name: SharedString::literal("test"),

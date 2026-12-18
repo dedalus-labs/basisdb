@@ -49,8 +49,8 @@ pub struct NodeConfig {
     pub tls: Option<Arc<crate::TlsConfig>>,
     /// Durable storage configuration.
     pub storage: StorageOptions,
-    /// Dedicated filesystem directory shared by all replicas of this cluster.
-    pub run_store_dir: Option<PathBuf>,
+    /// Where the state machine materializes the replicated log.
+    pub backend: crate::Backend,
     /// Expiration policies for time-ordered prefixes.
     pub retention: Vec<RetentionPolicy>,
     /// Raft state-machine configuration; the runtime sets `id` to the member it boots as.
@@ -130,7 +130,7 @@ impl NodeConfig {
         if self.snapshot_entries == 0 {
             return Err(ConfigError::ZeroSnapshotEntries);
         }
-        if !self.retention.is_empty() && self.run_store_dir.is_none() {
+        if !self.retention.is_empty() && self.backend == crate::Backend::Memory {
             return Err(ConfigError::RetentionRequiresRuns);
         }
         let mut prefixes = Vec::new();
