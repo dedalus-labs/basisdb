@@ -45,6 +45,7 @@ struct Options {
     runs: Option<std::path::PathBuf>,
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
+    time: crate::TimeConfig,
 }
 
 impl Cluster {
@@ -64,6 +65,22 @@ impl Cluster {
     /// Three nodes whose keyspace is cut into ranges at `split_keys`.
     pub(super) async fn start_split(dir: &std::path::Path, split_keys: &[&str]) -> Result<Self> {
         Self::open(dir, 8192, StoreConfig::default(), &[], split_keys, Options::default()).await
+    }
+
+    pub(super) async fn start_timestamped(dir: &std::path::Path) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            &[],
+            &["m"],
+            Options {
+                runs: Some(dir.join("runs")),
+                time: crate::TimeConfig::TestBounded,
+                ..Options::default()
+            },
+        )
+        .await
     }
 
     pub(super) async fn start_runs(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
@@ -167,6 +184,7 @@ impl Cluster {
                 durability: Durability::Stable,
                 join: false,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
+                time: options.time,
                 snapshot_entries,
                 snapshot_catch_up_entries: 0,
                 auth: crate::ClientAuth::Open,
@@ -195,10 +213,12 @@ impl Cluster {
         let tls = self.configs[node].tls.as_ref();
         let raft = crate::tls::Secure::new(raft, tls.map(|tls| tls.peer_server.clone()));
         let client = crate::tls::Secure::new(client, tls.map(|tls| tls.client_server.clone()));
+        let api = self.apis[node].clone();
         let mut tasks = vec![
             tokio::spawn(axum::serve(raft, raft_app(ranges.clone())).into_future()).abort_handle(),
             tokio::spawn(axum::serve(client, kv_app(self.apis[node].clone())).into_future())
                 .abort_handle(),
+            tokio::spawn(async move { api.recover_cross_transactions().await }).abort_handle(),
         ];
         tasks.extend(
             ranges.iter().map(|range| tokio::spawn(range.runtime.clone().run()).abort_handle()),

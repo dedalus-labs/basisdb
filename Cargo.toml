@@ -47,6 +47,7 @@ await_holding_invalid_type = "warn"
 
 [workspace.dependencies]
 prometheus-client = "0.26"
+basistime = "=0.1.0-alpha.1"
 # Internal crates
 basisdb-columnar = { path = "basisdb-columnar" }
 basisdb-core = { path = "basisdb-core" }

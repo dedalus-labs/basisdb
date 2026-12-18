@@ -13,8 +13,12 @@ description = "BasisDB replicated database node"
 [lints]
 workspace = true
 
+[features]
+test-bounded-time = []
+
 [dependencies]
 anyhow = { workspace = true }
+basistime = { workspace = true }
 axum = { workspace = true, features = ["http2"] }
 basisdb-columnar = { workspace = true }
 basisdb-core = { workspace = true }

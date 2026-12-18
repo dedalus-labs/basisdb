@@ -57,6 +57,14 @@ pub(crate) enum RuntimeError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
+    Clock(#[from] crate::clock::ClockError),
+    #[error("this range contains timestamped entries and requires timestamp mode")]
+    TimestampMode,
+    #[error("the Raft command could not be decoded")]
+    CommandCodec(#[source] postcard::Error),
+    #[error("entry revision {revision} does not exceed {previous}")]
+    TimestampOrder { revision: basisdb_mvcc::Version, previous: basisdb_mvcc::Version },
+    #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
@@ -95,6 +103,7 @@ pub(crate) struct Shared {
     /// The client API of each slot, so a refusal can name the leader's.
     clients: StdRwLock<BTreeMap<Slot, SocketAddr>>,
     failed: AtomicBool,
+    closed: Arc<AtomicU64>,
     status: watch::Sender<Status>,
     /// Set once every runtime thread has ended, however it ended.
     ended: watch::Sender<bool>,
@@ -104,6 +113,7 @@ pub(crate) struct Shared {
 
 pub(crate) struct RaftRuntime {
     config: NodeConfig,
+    pub(crate) clock: Option<Arc<crate::clock::Clock>>,
     member: MemberId,
     /// The incarnation whose state this boot retired, until this member is a voter.
     stale: Option<u32>,

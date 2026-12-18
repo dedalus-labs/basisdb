@@ -47,6 +47,26 @@ func (e *OutcomeUnknownError) Error() string {
 
 func (e *OutcomeUnknownError) Unwrap() error { return e.Err }
 
+// TransactionToken returns an opaque handle if the server supplied one.
+// Resolve it with Client.TransactionStatus. If the reply never arrived, a
+// client with a session can resend its original transaction and sequence.
+func (e *OutcomeUnknownError) TransactionToken() []byte {
+	var rpcError *connect.Error
+	if !errors.As(e.Err, &rpcError) {
+		return nil
+	}
+	for _, detail := range rpcError.Details() {
+		value, err := detail.Value()
+		if err != nil {
+			continue
+		}
+		if pending, ok := value.(*kvv1.TransactionPending); ok {
+			return bytes.Clone(pending.GetToken())
+		}
+	}
+	return nil
+}
+
 // span is the keys [start, end) one range holds. The last range has no end.
 type span struct {
 	id         uint64

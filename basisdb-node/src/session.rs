@@ -93,6 +93,14 @@ impl KvState {
         request: &MutationRequest,
     ) -> Result<Option<MutationResult>, ConnectError> {
         let session = self.session(client_id)?;
+        if let Some(cross_range) = self.cross.requests.get(&client_id) {
+            if sequence <= cross_range.sequence {
+                return Err(ConnectError::aborted("sequence reserved for a cross-range request"));
+            }
+            if !cross_range.finished {
+                return Err(ConnectError::unavailable("previous session request still in flight"));
+            }
+        }
         match sequence.cmp(&session.sequence) {
             // Figure 6.1, ClientRequest step 3: the response for this sequenceNum is discarded.
             Ordering::Less => Err(ConnectError::aborted("stale client sequence")),
@@ -129,6 +137,15 @@ impl KvState {
         self.sessions
             .get(&client_id)
             .ok_or_else(|| ConnectError::invalid_argument("unknown client session"))
+    }
+
+    pub(crate) fn touch_session(&mut self, client_id: u64) -> Result<u64, ConnectError> {
+        let session = self
+            .sessions
+            .get_mut(&client_id)
+            .ok_or_else(|| ConnectError::invalid_argument("unknown client session"))?;
+        session.last_active_ms = self.clock_ms;
+        Ok(session.sequence)
     }
 
     // Figure 6.1, ClientRequest step 6: save the output with sequenceNum and

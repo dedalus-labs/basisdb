@@ -13,6 +13,7 @@ use dedalus_raft::{
     Command, ConfigChange, ConfigChangeError, LogIndex, Members, NodeId, ProposeError,
     TransferError,
 };
+use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, timeout};
 
@@ -65,6 +66,16 @@ impl RaftRuntime {
 
     /// Propose a command and wait for the result of the entry that applied it.
     pub(crate) async fn propose(&self, command: KvCommand) -> Result<KvApplyResult, ConnectError> {
+        let result = self.propose_at(command, 0).await?;
+        self.wait_on_closed().await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn propose_at(
+        &self,
+        command: KvCommand,
+        minimum: basisdb_mvcc::Version,
+    ) -> Result<KvApplyResult, ConnectError> {
         let started = tokio::time::Instant::now();
         let command = encode(command)?;
         // An entry no message can carry would stall replication at its index for good.
@@ -74,7 +85,13 @@ impl RaftRuntime {
                 command.0.len()
             )));
         }
-        let proposed = |reply| Input::Propose(command, reply);
+        let proposed = |reply| {
+            if minimum == 0 {
+                Input::Propose(command, reply)
+            } else {
+                Input::ProposeAt(command, minimum, reply)
+            }
+        };
         let result = self.call(proposed, PROPOSAL_TIMEOUT, "Raft proposal timed out").await;
         if result.is_ok() {
             self.proposals.observe(started.elapsed().as_secs_f64());
@@ -82,11 +99,80 @@ impl RaftRuntime {
         result
     }
 
+    pub(crate) async fn close_to(
+        &self,
+        revision: basisdb_mvcc::Version,
+    ) -> Result<(), ConnectError> {
+        let clock = self.clock.as_ref().ok_or_else(|| {
+            ConnectError::failed_precondition("the range does not use timestamp revisions")
+        })?;
+        if self.shared.closed.load(Ordering::Acquire) < revision {
+            clock.check_close(revision).map_err(|error| error.connect_error())?;
+            self.propose_at(KvCommand::Close, revision).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn closed(&self) -> basisdb_mvcc::Version {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_closed(
+        &self,
+        revision: basisdb_mvcc::Version,
+    ) -> Result<(), ConnectError> {
+        let reached = async {
+            let mut status = self.status();
+            while self.closed() < revision {
+                status.changed().await.map_err(|_| runtime_error(&RuntimeError::Failed))?;
+            }
+            Ok(())
+        };
+        timeout(PROPOSAL_TIMEOUT, reached)
+            .await
+            .map_err(|_| ConnectError::unavailable("the replica has not closed the snapshot"))?
+    }
+
+    async fn wait_on_closed(&self) -> Result<(), ConnectError> {
+        if let Some(clock) = &self.clock {
+            let closed = self.shared.closed.load(Ordering::Acquire);
+            clock.acknowledge(closed).await.map_err(|error| error.connect_error())?;
+        }
+        Ok(())
+    }
+
     /// Wait until a read on this leader is linearizable (§6.4): a quorum has confirmed
     /// leadership after the read began, and the state machine has applied everything committed
     /// then. The caller runs the query.
     pub(crate) async fn read_index(&self) -> Result<(), ConnectError> {
+        self.read_barrier().await?;
+        if self.clock.is_some() {
+            let revision = self.closed();
+            let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+            self.wait_resolved(revision, &[all]).await?;
+        }
+        self.wait_on_closed().await
+    }
+
+    pub(crate) async fn read_barrier(&self) -> Result<(), ConnectError> {
         self.call(Input::ReadIndex, PROPOSAL_TIMEOUT, "read index timed out").await
+    }
+
+    pub(crate) async fn wait_resolved(
+        &self,
+        revision: basisdb_mvcc::Version,
+        keys: &[basisdb_mvcc::KeyRange],
+    ) -> Result<(), ConnectError> {
+        let reached = async {
+            let mut status = self.status();
+            while !self.state.read().await.resolved(revision, keys) {
+                status.changed().await.map_err(|_| runtime_error(&RuntimeError::Failed))?;
+            }
+            Ok(())
+        };
+        timeout(PROPOSAL_TIMEOUT, reached).await.map_err(|_| {
+            ConnectError::unavailable("an overlapping transaction still awaits resolution")
+        })?
     }
 
     /// Propose one membership change and wait until it commits.
@@ -94,6 +180,11 @@ impl RaftRuntime {
         &self,
         change: ConfigChange,
     ) -> Result<LogIndex, ConnectError> {
+        if self.clock.as_ref().is_some_and(|clock| clock.is_local()) {
+            return Err(ConnectError::failed_precondition(
+                "membership changes require bounded time",
+            ));
+        }
         let configure = |reply| Input::Configure(change, reply);
         self.call(configure, PROPOSAL_TIMEOUT, "membership change timed out").await
     }

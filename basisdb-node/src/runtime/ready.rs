@@ -8,6 +8,8 @@
 //! (`spec/15-range-runtime.md`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -18,7 +20,8 @@ use dedalus_raft::{Command, Configuration, LogIndex, NodeId, RaftNode, SnapshotM
 
 use super::RuntimeError;
 use super::inputs::{Input, Received, Refusal, Reply};
-use crate::command::KvState;
+use crate::clock::Clock;
+use crate::command::{KvState, split_command, stamp};
 use crate::store::{Record, Staged};
 
 /// How often the loop ticks the Raft clock.
@@ -103,7 +106,7 @@ struct Outbox {
 
 #[derive(Default)]
 struct Waiting {
-    proposals: Vec<(Command, Reply<crate::command::KvApplyResult>)>,
+    proposals: Vec<(Command, basisdb_mvcc::Version, Reply<crate::command::KvApplyResult>)>,
     reads: Vec<Reply<()>>,
     rounds: Vec<(dedalus_raft::ReadIndex, Reply<()>)>,
     commits: Vec<(LogIndex, Reply<LogIndex>)>,
@@ -134,6 +137,65 @@ pub(crate) struct Ready<I: Io> {
     lost: Option<LogIndex>,
     waiting: Waiting,
     stopping: bool,
+    revisions: Option<ProposalRevisions>,
+}
+
+struct ProposalRevisions {
+    clock: Arc<Clock>,
+    closed: Arc<AtomicU64>,
+    term: Option<Term>,
+    last: basisdb_mvcc::Version,
+}
+
+/// The last timestamp in the surviving suffix, including uncommitted entries.
+pub(super) fn log_revision(persistent: &Persistent) -> Result<basisdb_mvcc::Version, RuntimeError> {
+    let log = &persistent.log;
+    let last = log.last_index();
+    if last == log.snapshot_index() {
+        return Ok(0);
+    }
+    for entry in log.slice(log.snapshot_index() + 1, last).iter().rev() {
+        if let EntryPayload::Command(command) = &entry.payload
+            && let (Some(revision), _) =
+                split_command(&command.0).map_err(RuntimeError::CommandCodec)?
+        {
+            return Ok(revision);
+        }
+    }
+    Ok(0)
+}
+
+/// Recover a floor for local time without applying uncommitted entries.
+pub(super) fn recovered_floor(
+    persistent: &Persistent,
+    state: &KvState,
+) -> Result<basisdb_mvcc::Version, RuntimeError> {
+    let mut floor = log_revision(persistent)?.max(state.closed);
+    for attempt in state.cross.admitted.pending_attempts() {
+        floor = floor.max(attempt.revision);
+    }
+    let log = &persistent.log;
+    let first = log.snapshot_index().max(state.applied);
+    if first >= log.last_index() {
+        return Ok(floor);
+    }
+    for entry in log.slice(first + 1, log.last_index()) {
+        if let EntryPayload::Command(command) = &entry.payload {
+            let (revision, bytes) =
+                split_command(&command.0).map_err(RuntimeError::CommandCodec)?;
+            if let Some(revision) = revision {
+                let payload = postcard::from_bytes::<crate::command::KvEntry>(bytes)
+                    .map_err(RuntimeError::CommandCodec)?;
+                if let crate::command::KvCommand::Admit { attempt, .. } = payload.command
+                    && attempt.revision.saturating_sub(revision) <= crate::clock::MAX_ADMISSION_LEAD
+                    && attempt.revision <= crate::clock::MAX_REVISION
+                {
+                    floor = floor.max(attempt.revision);
+                }
+            }
+        }
+    }
+    Ok(floor)
 }
 
 /// Why the loop returned.
@@ -163,7 +225,14 @@ impl<I: Io> Ready<I> {
             lost: None,
             waiting: Waiting::default(),
             stopping: false,
+            revisions: None,
         }
+    }
+
+    pub(super) fn with_clock(mut self, clock: Option<Arc<Clock>>, closed: Arc<AtomicU64>) -> Self {
+        self.revisions =
+            clock.map(|clock| ProposalRevisions { clock, closed, term: None, last: 0 });
+        self
     }
 
     /// Turn until `Stop` or a crash. Ticks come from the loop's own deadline.
@@ -207,7 +276,10 @@ impl<I: Io> Ready<I> {
     /// Step one input. Effects join the outboxes, and requests join the waiters.
     pub(crate) fn input(&mut self, input: Input) {
         match input {
-            Input::Propose(command, reply) => self.waiting.proposals.push((command, reply)),
+            Input::Propose(command, reply) => self.waiting.proposals.push((command, 0, reply)),
+            Input::ProposeAt(command, minimum, reply) => {
+                self.waiting.proposals.push((command, minimum, reply));
+            }
             Input::Message(message) => self.step(message),
             Input::Install(received) => self.install(received),
             Input::SnapshotReport(to, outcome) => self.node.report_snapshot(to, outcome),
@@ -323,7 +395,7 @@ impl<I: Io> Ready<I> {
 
     /// Close every gap once: propose, send early, persist, send late, hand, answer, publish.
     pub(crate) fn turn(&mut self) -> Result<(), RuntimeError> {
-        self.propose();
+        self.propose()?;
         self.start_reads();
         let early = Outbox::take(&mut self.early);
         self.send(early);
@@ -334,13 +406,42 @@ impl<I: Io> Ready<I> {
         Ok(())
     }
 
-    fn propose(&mut self) {
+    fn propose(&mut self) -> Result<(), RuntimeError> {
         if self.waiting.proposals.is_empty() {
-            return;
+            return Ok(());
         }
-        let (commands, replies): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.waiting.proposals).into_iter().unzip();
         let was_leader = self.node.is_leader();
+        let term = self.node.term();
+        if let Some(revisions) = self.revisions.as_mut()
+            && was_leader
+            && revisions.term != Some(term)
+        {
+            // Consult the surviving entries only when this term takes over.
+            let last = log_revision(self.node.persistent())?;
+            revisions.last = last.max(revisions.closed.load(Ordering::Acquire));
+            revisions.term = Some(term);
+        }
+        let proposals = std::mem::take(&mut self.waiting.proposals);
+        let (mut commands, mut replies) =
+            (Vec::with_capacity(proposals.len()), Vec::with_capacity(proposals.len()));
+        for (command, minimum, reply) in proposals {
+            let command = if let Some(revisions) = self.revisions.as_mut().filter(|_| was_leader) {
+                match revisions.stamp(command, minimum) {
+                    Ok(command) => command,
+                    Err(error) => {
+                        let _ = reply.send(Err(Refusal::Applied(error)));
+                        continue;
+                    }
+                }
+            } else {
+                command
+            };
+            commands.push(command);
+            replies.push(reply);
+        }
+        if commands.is_empty() {
+            return Ok(());
+        }
         match self.node.propose_batch(commands) {
             Ok((first, effects)) => {
                 let term = self.node.term();
@@ -354,6 +455,7 @@ impl<I: Io> Ready<I> {
                 }
             }
         }
+        Ok(())
     }
 
     fn send(&mut self, outbox: Outbox) {
@@ -467,6 +569,28 @@ impl<I: Io> Ready<I> {
                 matched.is_some_and(|m| m >= *commit).then_some(()),
             )
         });
+    }
+}
+
+impl ProposalRevisions {
+    fn stamp(
+        &mut self,
+        command: Command,
+        minimum: basisdb_mvcc::Version,
+    ) -> Result<Command, connectrpc::ConnectError> {
+        let revision = self
+            .clock
+            .proposal(self.last, minimum, crate::clock::attempt_slot)
+            .map_err(|error| error.connect_error())?;
+        let stamped = stamp(command, revision)
+            .map_err(|_| connectrpc::ConnectError::internal("failed to encode timestamp"))?;
+        if stamped.0.len() > crate::transport::MAX_COMMAND_BYTES {
+            return Err(connectrpc::ConnectError::invalid_argument(
+                "the timestamped command exceeds the Raft entry size limit",
+            ));
+        }
+        self.last = revision;
+        Ok(stamped)
     }
 }
 

@@ -18,8 +18,8 @@ import (
 // ErrNoKey refuses a transaction that names no key, which no range holds.
 var ErrNoKey = errors.New("basisdb: the transaction names no key")
 
-// RegisterSession allocates a session in the range holding key. Each range
-// keeps its own sessions, so the session serves writes to that range alone.
+// RegisterSession allocates a session in the range holding key. In timestamp
+// mode this range deduplicates transactions that also touch other ranges.
 func (c *Client) RegisterSession(ctx context.Context, key []byte) (uint64, error) {
 	request := &kvv1.RegisterSessionRequest{Key: key}
 	response, err := call(ctx, c, key, true, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.RegisterSessionResponse], error) {
@@ -52,14 +52,15 @@ func (c *Client) Delete(ctx context.Context, request *kvv1.DeleteRequest) (*kvv1
 	})
 }
 
-// Range reads the keys of request, which must lie in one range.
+// Range reads the requested keys at one revision.
 func (c *Client) Range(ctx context.Context, request *kvv1.RangeRequest) (*kvv1.RangeResponse, error) {
 	return call(ctx, c, request.GetKey(), false, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.RangeResponse], error) {
 		return kv.Range(ctx, connect.NewRequest(request))
 	})
 }
 
-// Txn applies a transaction, whose keys must lie in one range.
+// Txn applies a transaction. A timestamped cluster supports transactions
+// that span ranges.
 func (c *Client) Txn(ctx context.Context, request *kvv1.TxnRequest) (*kvv1.TxnResponse, error) {
 	key := txnKey(request)
 	if key == nil {
@@ -70,10 +71,16 @@ func (c *Client) Txn(ctx context.Context, request *kvv1.TxnRequest) (*kvv1.TxnRe
 	})
 }
 
-// Watch streams the changes to the keys of request, which must lie in one
-// range, from its start revision on. The stream ends on a compaction past
-// the watch, a disconnect or the node stopping. Resume from the last
-// revision received.
+// TransactionStatus resolves a token returned by OutcomeUnknownError.
+func (c *Client) TransactionStatus(ctx context.Context, token []byte) (*kvv1.TransactionStatusResponse, error) {
+	request := &kvv1.TransactionStatusRequest{Token: token}
+	return call(ctx, c, nil, false, func(kv kvv1connect.KvServiceClient) (*connect.Response[kvv1.TransactionStatusResponse], error) {
+		return kv.TransactionStatus(ctx, connect.NewRequest(request))
+	})
+}
+
+// Watch streams changes from the inclusive start revision. Resume at the
+// successor of the last complete revision received.
 func (c *Client) Watch(ctx context.Context, request *kvv1.WatchRequest) (*connect.ServerStreamForClient[kvv1.WatchResponse], error) {
 	id, err := c.rangeOf(ctx, request.GetKey())
 	if err != nil {

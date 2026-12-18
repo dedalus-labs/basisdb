@@ -32,6 +32,8 @@ const TEMP_FILE: &str = "current.tmp";
 const INCOMING_FILE: &str = "incoming";
 const VERSION_TAG: u8 = 1;
 const RUNS_TAG: u8 = 2;
+const CLOSED_TAG: u8 = 3;
+const CROSS_RANGE_TAG: u8 = 4;
 const END_TAG: u8 = 0;
 const META_LEN_BYTES: usize = 4;
 
@@ -81,7 +83,10 @@ pub(crate) fn write_temp(dir: &Path, image: &Image) -> Result<PathBuf, SnapshotE
     match &image.contents {
         Contents::Memory { state, pin, through } => {
             let head = StoreHead { watermark: pin.version(), applied: *through };
-            write_versions(&mut writer, &head, state, pin)?;
+            write_versions(&mut writer, &head, state, pin.export(*through))?;
+        }
+        Contents::Timestamped { state, head, versions } => {
+            write_versions(&mut writer, head, state, versions.iter().cloned())?;
         }
         Contents::Runs(digest) => {
             let head = StoreHead { watermark: 0, applied: 0 };
@@ -97,20 +102,71 @@ pub(crate) fn write_temp(dir: &Path, image: &Image) -> Result<PathBuf, SnapshotE
 
 fn encode_state(head: &StoreHead, state: &KvState) -> Result<Vec<u8>, SnapshotError> {
     let encoded = postcard::to_stdvec(head).map_err(SnapshotError::Encode)?;
-    postcard::to_extend(state, encoded).map_err(SnapshotError::Encode)
+    let encoded = postcard::to_extend(state, encoded).map_err(SnapshotError::Encode)?;
+    extend_closed(state, encoded).map_err(SnapshotError::Encode)
+}
+
+pub(crate) fn encode_checkpoint(
+    meta: &SnapshotMeta,
+    state: &KvState,
+) -> Result<Vec<u8>, postcard::Error> {
+    extend_closed(state, postcard::to_stdvec(&(meta, state))?)
+}
+
+pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Result<(SnapshotMeta, KvState), postcard::Error> {
+    let ((meta, mut state), rest) = postcard::take_from_bytes::<(SnapshotMeta, KvState)>(bytes)?;
+    if !read_closed(&mut state, rest)?.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok((meta, state))
+}
+
+fn extend_closed(state: &KvState, mut encoded: Vec<u8>) -> Result<Vec<u8>, postcard::Error> {
+    if state.closed != 0 {
+        encoded.push(CROSS_RANGE_TAG);
+        return postcard::to_extend(&(state.closed, &state.cross), encoded);
+    }
+    Ok(encoded)
+}
+
+fn read_closed<'a>(state: &mut KvState, bytes: &'a [u8]) -> Result<&'a [u8], postcard::Error> {
+    if let Some((&tag @ (CLOSED_TAG | CROSS_RANGE_TAG), payload)) = bytes.split_first() {
+        let (revision, rest) = if tag == CROSS_RANGE_TAG {
+            let ((revision, cross), rest) = postcard::take_from_bytes(payload)?;
+            state.cross = cross;
+            (revision, rest)
+        } else {
+            let (revision, rest) = postcard::take_from_bytes(payload)?;
+            state
+                .cross
+                .admitted
+                .close(revision)
+                .map_err(|_| postcard::Error::DeserializeBadEncoding)?;
+            (revision, rest)
+        };
+        if revision == 0 || revision > crate::clock::MAX_REVISION {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        if state.cross.admitted.closed() != revision {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        state.closed = revision;
+        return Ok(rest);
+    }
+    Ok(bytes)
 }
 
 fn write_versions(
     writer: &mut BufWriter<File>,
     head: &StoreHead,
     state: &KvState,
-    pin: &SharedPin,
+    versions: impl IntoIterator<Item = Exported>,
 ) -> Result<(), SnapshotError> {
     // Encoding into a buffer, not the writer, because writing a value to an
     // io::Write flushes it, a syscall for every version.
     let mut encoded = encode_state(head, state)?;
     writer.write_all(&encoded)?;
-    for version in pin.export(head.applied) {
+    for version in versions {
         encoded.clear();
         encoded.push(VERSION_TAG);
         encoded = postcard::to_extend(&version, encoded).map_err(SnapshotError::Encode)?;
@@ -134,6 +190,7 @@ pub(crate) struct Image {
 
 enum Contents {
     Memory { state: Box<KvState>, pin: SharedPin, through: Version },
+    Timestamped { state: Box<KvState>, head: StoreHead, versions: Vec<Exported> },
     Runs([u8; 32]),
 }
 
@@ -145,6 +202,17 @@ impl Image {
     pub(crate) fn new(meta: SnapshotMeta, state: &KvState) -> Result<Self, VersionError> {
         let contents = match state.snapshot_runs {
             Some(digest) => Contents::Runs(digest),
+            None if state.closed != 0 => {
+                // A later decide may insert below the export revision. Copy
+                // the applied prefix while the applier still holds it.
+                let head = StoreHead {
+                    watermark: state.store.watermark(),
+                    applied: state.store.applied(),
+                };
+                let pin = state.store.pin(head.watermark)?;
+                let versions = pin.export(head.applied).collect();
+                Contents::Timestamped { state: Box::new(state.clone()), head, versions }
+            }
             None => Contents::Memory {
                 state: Box::new(state.clone()),
                 pin: state.store.pin_shared(state.store.watermark())?,
@@ -227,7 +295,11 @@ pub(crate) fn read_file(path: &Path) -> Result<(SnapshotMeta, KvState), Snapshot
     let (meta, rest) = split_meta(&bytes, path)?;
     let meta = postcard::from_bytes(meta).map_err(decode)?;
     let (head, rest) = postcard::take_from_bytes::<StoreHead>(rest).map_err(decode)?;
-    let (mut state, mut rest) = postcard::take_from_bytes::<KvState>(rest).map_err(decode)?;
+    let (mut state, rest) = postcard::take_from_bytes::<KvState>(rest).map_err(decode)?;
+    let mut rest = read_closed(&mut state, rest).map_err(decode)?;
+    if state.closed != 0 && head.applied > state.closed {
+        return Err(decode(postcard::Error::DeserializeBadEncoding));
+    }
     if let Some((&RUNS_TAG, digest)) = rest.split_first() {
         if head.watermark != 0 || head.applied != 0 {
             return Err(SnapshotError::RunReference { path: path.to_path_buf() });

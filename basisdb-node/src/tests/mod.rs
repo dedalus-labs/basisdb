@@ -31,6 +31,7 @@ mod auth;
 mod cluster;
 mod codec;
 mod compaction;
+mod cross_range;
 mod descriptor_cap;
 mod fields;
 mod group;
@@ -320,6 +321,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             durability: Durability::Stable,
             join: false,
             split_keys: Vec::new(),
+            time: crate::TimeConfig::LogIndex,
             snapshot_entries: 8192,
             snapshot_catch_up_entries: 0,
             auth: crate::ClientAuth::Open,
@@ -387,6 +389,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         durability: Durability::Stable,
         join: false,
         split_keys: Vec::new(),
+        time: crate::TimeConfig::LogIndex,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,

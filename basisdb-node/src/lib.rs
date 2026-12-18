@@ -12,8 +12,11 @@
 mod admin;
 mod auth;
 mod browse;
+mod clock;
 mod command;
 mod config;
+mod coordinator;
+mod cross_range;
 mod incarnation;
 mod ingest;
 mod listener;
@@ -40,6 +43,7 @@ mod versioned;
 mod watch;
 
 pub use auth::RaftKey;
+pub use clock::TimeConfig;
 pub use config::{NodeConfig, RetentionPolicy, STALE_PREFIX, StoreConfig, raft_config};
 pub use incarnation::{Durability, IncarnationError, IncarnationStore, MemberId, Rollback, Slot};
 pub use recover::{Recovered, force_new_cluster};

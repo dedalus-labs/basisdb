@@ -101,9 +101,11 @@ impl RunStore {
             }
             return Err(RuntimeError::MissingRunCheckpoint);
         }
-        let (meta, mut state): (SnapshotMeta, KvState) =
-            postcard::from_bytes(payload).map_err(RuntimeError::RunCheckpointCodec)?;
-        if state.applied > meta.index || self.engine.manifest().applied > state.applied {
+        let (meta, mut state) =
+            snapshot::decode_checkpoint(payload).map_err(RuntimeError::RunCheckpointCodec)?;
+        if state.applied > meta.index
+            || self.engine.manifest().applied > state.closed.max(state.applied)
+        {
             return Err(RuntimeError::MissingRunCheckpoint);
         }
         state.runs = Some(self.engine.reader().clone());

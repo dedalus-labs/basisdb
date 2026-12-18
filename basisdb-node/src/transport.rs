@@ -20,13 +20,14 @@ use anyhow::{Context, Result, anyhow};
 use axum::Router as AxumRouter;
 use axum::http::Uri;
 use basisdb_proto::generated::basisdb::raft::v1::{
-    Ack, Envelope, EnvelopeView, RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC, RAFT_SERVICE_STREAM_SPEC,
-    RaftService, RaftServiceClient, RaftServiceExt, SnapshotChunk,
+    Ack, Envelope, EnvelopeView, RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC, RAFT_SERVICE_RANGE_CALL_SPEC,
+    RAFT_SERVICE_STREAM_SPEC, RaftService, RaftServiceClient, RaftServiceExt, RangeCallRequest,
+    RangeCallResponse, SnapshotChunk,
 };
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{
     ConnectError, ErrorCode, InboundStream, Limits, RequestContext, Response,
-    Router as ConnectRouter, ServiceResult,
+    Router as ConnectRouter, ServiceRequest, ServiceResult,
 };
 use dedalus_raft::raft::{Message, Payload};
 use dedalus_raft::{NodeId, SnapshotOutcome};
@@ -40,8 +41,10 @@ use tracing::{debug, warn};
 
 use crate::RaftKey;
 use crate::auth::RaftSigner;
+use crate::cross_range::{Decided, Decision, Part, Receipt, RequestRecord};
 use crate::incarnation::{MemberId, Slot};
 use crate::range::{RangeId, Ranges};
+use basisdb_mvcc::admission::{Attempt, Status as AdmissionStatus, Vote};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a peer may leave an HTTP/2 ping unanswered before its message stream is torn down.
@@ -70,6 +73,51 @@ pub(crate) type Reporter = Box<dyn Fn(SnapshotReport) + Send + Sync>;
 pub(crate) struct RangeMessage {
     pub(crate) range: RangeId,
     pub(crate) message: Message,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) enum RangeCall {
+    Close(basisdb_mvcc::Version),
+    Admit {
+        attempt: Attempt,
+        part: Part,
+    },
+    Status(Attempt),
+    Compare(Attempt),
+    Preflight {
+        attempt: Attempt,
+        succeeded: bool,
+    },
+    Decide {
+        attempt: Attempt,
+        decision: Decision,
+    },
+    Claim {
+        client: u64,
+        sequence: u64,
+        attempt: Attempt,
+        replace: Option<basisdb_mvcc::admission::TransactionId>,
+    },
+    Complete {
+        client: u64,
+        sequence: u64,
+        attempt: basisdb_mvcc::admission::TransactionId,
+        receipt: Option<Receipt>,
+    },
+    Certify(Attempt),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum RangeAnswer {
+    Closed,
+    Admitted(Vote),
+    Status(AdmissionStatus),
+    Decided(Decided),
+    Compared(Result<Vec<(usize, Option<bool>, bool)>, String>),
+    Preflight(Result<Vec<u8>, String>),
+    SessionRequest(RequestRecord),
+    Certified,
+    Compacted,
 }
 
 type RaftClient = RaftServiceClient<SharedHttp2Connection>;
@@ -209,6 +257,74 @@ impl PeerTransport {
     fn address(&self, to: NodeId) -> Option<SocketAddr> {
         read_peers(&self.peers).get(&MemberId::from(to).slot()).map(|peer| peer.addr)
     }
+
+    pub(crate) async fn range_call(
+        &self,
+        to: NodeId,
+        range: RangeId,
+        request: RangeCall,
+    ) -> Result<RangeAnswer, ConnectError> {
+        let addr = self.address(to).ok_or_else(|| ConnectError::unavailable("peer unavailable"))?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| ConnectError::internal("could not generate a peer request nonce"))?;
+        let payload = postcard::to_stdvec(&request)
+            .map_err(|_| ConnectError::internal("could not encode peer request"))?;
+        let signature = range_signer(&self.key, b"request", range, &nonce, &payload)?.finish();
+        let request = RangeCallRequest {
+            range_id: range.0,
+            nonce: nonce.to_vec(),
+            payload,
+            signature,
+            ..Default::default()
+        };
+        let client = client(addr, RAFT_RPC_TIMEOUT, self.tls.clone());
+        let reply = client.range_call(request).await?.into_owned();
+        if !range_signer(&self.key, b"response", range, &nonce, &reply.payload)?
+            .verify(&reply.signature)
+        {
+            return Err(ConnectError::unauthenticated("invalid range reply signature"));
+        }
+        postcard::from_bytes(&reply.payload)
+            .map_err(|_| ConnectError::internal("could not decode peer response"))
+    }
+
+    pub(crate) fn transaction_token(&self, attempt: &Attempt) -> Result<Vec<u8>, ConnectError> {
+        let encoded = postcard::to_stdvec(attempt)
+            .map_err(|_| ConnectError::internal("could not encode transaction status token"))?;
+        let signature =
+            range_signer(&self.key, b"transaction", RangeId(0), &[], &encoded)?.finish();
+        postcard::to_stdvec(&(encoded, signature))
+            .map_err(|_| ConnectError::internal("could not encode transaction status token"))
+    }
+
+    pub(crate) fn open_transaction_token(&self, token: &[u8]) -> Result<Attempt, ConnectError> {
+        let invalid = || ConnectError::invalid_argument("invalid transaction status token");
+        let (encoded, signature): (&[u8], &str) =
+            postcard::from_bytes(token).map_err(|_| invalid())?;
+        if !range_signer(&self.key, b"transaction", RangeId(0), &[], encoded)?.verify(signature) {
+            return Err(invalid());
+        }
+        postcard::from_bytes(encoded).map_err(|_| invalid())
+    }
+}
+
+fn range_signer(
+    key: &RaftKey,
+    direction: &[u8],
+    range: RangeId,
+    nonce: &[u8],
+    payload: &[u8],
+) -> Result<RaftSigner, ConnectError> {
+    let mut signer =
+        key.signer().ok_or_else(|| ConnectError::internal("cannot open peer signer"))?;
+    signer.update(b"basisdb-range-v1\0");
+    signer.update(direction);
+    signer.update(&[0]);
+    signer.update(&range.0.to_be_bytes());
+    signer.update(nonce);
+    signer.update(payload);
+    Ok(signer)
 }
 
 fn read_peers(peers: &RwLock<BTreeMap<Slot, Peer>>) -> RwLockReadGuard<'_, BTreeMap<Slot, Peer>> {
@@ -434,6 +550,7 @@ pub(crate) fn raft_app(ranges: Arc<Ranges>) -> AxumRouter {
     let chunk = Limits::default().with_max_message_size(snapshot::MAX_CHUNK_BYTES);
     let connect = RaftServiceExt::register(Arc::new(RaftServer { ranges }), ConnectRouter::new())
         .with_route_limits(RAFT_SERVICE_STREAM_SPEC.procedure, envelope)
+        .with_route_limits(RAFT_SERVICE_RANGE_CALL_SPEC.procedure, envelope)
         .with_route_limits(RAFT_SERVICE_INSTALL_SNAPSHOT_SPEC.procedure, chunk);
     AxumRouter::new().fallback_service(connect.into_axum_service())
 }
@@ -502,6 +619,33 @@ impl RaftService for RaftServer {
     ) -> ServiceResult<Ack> {
         snapshot::receive(&self.ranges, chunks).await?;
         Response::ok(Ack::default())
+    }
+
+    async fn range_call(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, RangeCallRequest>,
+    ) -> ServiceResult<RangeCallResponse> {
+        let id = RangeId(request.range_id);
+        let transport = self.ranges.transport();
+        if request.nonce.len() != 16
+            || !range_signer(&transport.key, b"request", id, request.nonce, request.payload)?
+                .verify(request.signature)
+        {
+            return Err(ConnectError::unauthenticated("invalid range request signature"));
+        }
+        let range = self
+            .ranges
+            .get(id)
+            .ok_or_else(|| ConnectError::not_found("range is not hosted here"))?;
+        let call = postcard::from_bytes(request.payload)
+            .map_err(|_| ConnectError::invalid_argument("invalid range request"))?;
+        let answer = range.call(call).await?;
+        let payload = postcard::to_stdvec(&answer)
+            .map_err(|_| ConnectError::internal("could not encode peer reply"))?;
+        let signature =
+            range_signer(&transport.key, b"response", id, request.nonce, &payload)?.finish();
+        Response::ok(RangeCallResponse { payload, signature, ..Default::default() })
     }
 }
 

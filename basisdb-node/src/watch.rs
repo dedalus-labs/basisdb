@@ -28,10 +28,11 @@ use connectrpc::{ConnectError, ServiceStream};
 use futures_util::stream;
 use tokio::sync::RwLock;
 use tokio::sync::broadcast::{self, Receiver, error::RecvError};
+use tokio::time::{Duration, sleep};
 
 use crate::command::{KvState, storage_error};
 use crate::service::KvApi;
-use crate::versioned::key_range;
+use crate::versioned::{fragment_keys, key_range};
 
 /// Applied entries a watcher may trail the feed by before it reads the store,
 /// unless `[testing] watch_buffer` sets another.
@@ -105,6 +106,22 @@ impl KvApi {
         request: WatchRequest,
     ) -> Result<ServiceStream<WatchResponse>, ConnectError> {
         let keys = key_range(&request.key, &request.range_end)?;
+        if let Some(clock) = self.ranges.first().runtime.clock.clone() {
+            let last = if request.start_revision == 0 {
+                clock.snapshot().map_err(|error| error.connect_error())?
+            } else {
+                request.start_revision - 1
+            };
+            let mut following =
+                TimestampWatch { api: self.clone(), clock, keys, last, ready: VecDeque::new() };
+            following.catch_up().await?;
+            return Ok(Box::pin(stream::unfold(Some(following), |following| async move {
+                let mut following = following?;
+                let next = following.next().await;
+                let more = next.is_ok().then_some(following);
+                Some((next, more))
+            })));
+        }
         let range = self.ranges.for_span(&keys)?;
         let state = range.state.read().await;
         let changes = state.changes.subscribe();
@@ -130,6 +147,53 @@ impl KvApi {
             Some((next, more))
         });
         Ok(Box::pin(live))
+    }
+}
+
+struct TimestampWatch {
+    api: KvApi,
+    clock: Arc<crate::clock::Clock>,
+    keys: KeyRange,
+    last: Version,
+    ready: VecDeque<Vec<Event>>,
+}
+
+impl TimestampWatch {
+    async fn next(&mut self) -> Result<WatchResponse, ConnectError> {
+        loop {
+            if let Some(events) = self.ready.pop_front() {
+                return Ok(response(&events));
+            }
+            sleep(Duration::from_millis(100)).await;
+            self.catch_up().await?;
+        }
+    }
+
+    async fn catch_up(&mut self) -> Result<(), ConnectError> {
+        let through = self.clock.snapshot().map_err(|error| error.connect_error())?;
+        let Some(start) = self.last.checked_add(1).filter(|start| *start <= through) else {
+            return Ok(());
+        };
+        let api = &self.api;
+        let fragments = api.ranges.fragments(&self.keys).map(|(range, span)| async move {
+            api.ranges.close_snapshot(range, through).await?;
+            let keys = fragment_keys(span);
+            range.runtime.wait_resolved(through, std::slice::from_ref(&keys)).await?;
+            let state = range.state.read().await;
+            let store = state.read_store();
+            drop(state);
+            store.events(&keys, start..=through).await.map_err(storage_error)
+        });
+        let mut events = futures_util::future::try_join_all(fragments)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        events.sort_by(|left, right| (left.revision, &left.key).cmp(&(right.revision, &right.key)));
+        self.clock.acknowledge(through).await.map_err(|error| error.connect_error())?;
+        self.ready.extend(by_revision(events));
+        self.last = through;
+        Ok(())
     }
 }
 

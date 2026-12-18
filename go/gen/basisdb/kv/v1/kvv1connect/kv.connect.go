@@ -60,6 +60,9 @@ const (
 	KvServiceRangeProcedure = "/basisdb.kv.v1.KvService/Range"
 	// KvServiceTxnProcedure is the fully-qualified name of the KvService's Txn RPC.
 	KvServiceTxnProcedure = "/basisdb.kv.v1.KvService/Txn"
+	// KvServiceTransactionStatusProcedure is the fully-qualified name of the KvService's
+	// TransactionStatus RPC.
+	KvServiceTransactionStatusProcedure = "/basisdb.kv.v1.KvService/TransactionStatus"
 	// KvServiceWatchProcedure is the fully-qualified name of the KvService's Watch RPC.
 	KvServiceWatchProcedure = "/basisdb.kv.v1.KvService/Watch"
 	// KvServiceCompactProcedure is the fully-qualified name of the KvService's Compact RPC.
@@ -98,6 +101,7 @@ type KvServiceClient interface {
 	// success ops if all hold and the failure ops otherwise, in one Raft entry.
 	// A transaction carries at most 1,024 ops and 256 KiB of keys and values.
 	Txn(context.Context, *connect.Request[v1.TxnRequest]) (*connect.Response[v1.TxnResponse], error)
+	TransactionStatus(context.Context, *connect.Request[v1.TransactionStatusRequest]) (*connect.Response[v1.TransactionStatusResponse], error)
 	// Watch streams every change to a range from a start revision, in revision
 	// order. A watcher that falls behind the server catches up from the stored
 	// history and misses nothing. It ends with OUT_OF_RANGE, naming the
@@ -181,6 +185,12 @@ func NewKvServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...c
 			connect.WithSchema(kvServiceMethods.ByName("Txn")),
 			connect.WithClientOptions(opts...),
 		),
+		transactionStatus: connect.NewClient[v1.TransactionStatusRequest, v1.TransactionStatusResponse](
+			httpClient,
+			baseURL+KvServiceTransactionStatusProcedure,
+			connect.WithSchema(kvServiceMethods.ByName("TransactionStatus")),
+			connect.WithClientOptions(opts...),
+		),
 		watch: connect.NewClient[v1.WatchRequest, v1.WatchResponse](
 			httpClient,
 			baseURL+KvServiceWatchProcedure,
@@ -198,18 +208,19 @@ func NewKvServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...c
 
 // kvServiceClient implements KvServiceClient.
 type kvServiceClient struct {
-	registerSession *connect.Client[v1.RegisterSessionRequest, v1.RegisterSessionResponse]
-	head            *connect.Client[v1.HeadRequest, v1.HeadResponse]
-	get             *connect.Client[v1.GetRequest, v1.GetResponse]
-	put             *connect.Client[v1.PutRequest, v1.PutResponse]
-	delete          *connect.Client[v1.DeleteRequest, v1.DeleteResponse]
-	status          *connect.Client[v1.StatusRequest, v1.StatusResponse]
-	listNamespaces  *connect.Client[v1.ListNamespacesRequest, v1.ListNamespacesResponse]
-	list            *connect.Client[v1.ListRequest, v1.ListResponse]
-	_range          *connect.Client[v1.RangeRequest, v1.RangeResponse]
-	txn             *connect.Client[v1.TxnRequest, v1.TxnResponse]
-	watch           *connect.Client[v1.WatchRequest, v1.WatchResponse]
-	compact         *connect.Client[v1.CompactRequest, v1.CompactResponse]
+	registerSession   *connect.Client[v1.RegisterSessionRequest, v1.RegisterSessionResponse]
+	head              *connect.Client[v1.HeadRequest, v1.HeadResponse]
+	get               *connect.Client[v1.GetRequest, v1.GetResponse]
+	put               *connect.Client[v1.PutRequest, v1.PutResponse]
+	delete            *connect.Client[v1.DeleteRequest, v1.DeleteResponse]
+	status            *connect.Client[v1.StatusRequest, v1.StatusResponse]
+	listNamespaces    *connect.Client[v1.ListNamespacesRequest, v1.ListNamespacesResponse]
+	list              *connect.Client[v1.ListRequest, v1.ListResponse]
+	_range            *connect.Client[v1.RangeRequest, v1.RangeResponse]
+	txn               *connect.Client[v1.TxnRequest, v1.TxnResponse]
+	transactionStatus *connect.Client[v1.TransactionStatusRequest, v1.TransactionStatusResponse]
+	watch             *connect.Client[v1.WatchRequest, v1.WatchResponse]
+	compact           *connect.Client[v1.CompactRequest, v1.CompactResponse]
 }
 
 // RegisterSession calls basisdb.kv.v1.KvService.RegisterSession.
@@ -262,6 +273,11 @@ func (c *kvServiceClient) Txn(ctx context.Context, req *connect.Request[v1.TxnRe
 	return c.txn.CallUnary(ctx, req)
 }
 
+// TransactionStatus calls basisdb.kv.v1.KvService.TransactionStatus.
+func (c *kvServiceClient) TransactionStatus(ctx context.Context, req *connect.Request[v1.TransactionStatusRequest]) (*connect.Response[v1.TransactionStatusResponse], error) {
+	return c.transactionStatus.CallUnary(ctx, req)
+}
+
 // Watch calls basisdb.kv.v1.KvService.Watch.
 func (c *kvServiceClient) Watch(ctx context.Context, req *connect.Request[v1.WatchRequest]) (*connect.ServerStreamForClient[v1.WatchResponse], error) {
 	return c.watch.CallServerStream(ctx, req)
@@ -304,6 +320,7 @@ type KvServiceHandler interface {
 	// success ops if all hold and the failure ops otherwise, in one Raft entry.
 	// A transaction carries at most 1,024 ops and 256 KiB of keys and values.
 	Txn(context.Context, *connect.Request[v1.TxnRequest]) (*connect.Response[v1.TxnResponse], error)
+	TransactionStatus(context.Context, *connect.Request[v1.TransactionStatusRequest]) (*connect.Response[v1.TransactionStatusResponse], error)
 	// Watch streams every change to a range from a start revision, in revision
 	// order. A watcher that falls behind the server catches up from the stored
 	// history and misses nothing. It ends with OUT_OF_RANGE, naming the
@@ -383,6 +400,12 @@ func NewKvServiceHandler(svc KvServiceHandler, opts ...connect.HandlerOption) (s
 		connect.WithSchema(kvServiceMethods.ByName("Txn")),
 		connect.WithHandlerOptions(opts...),
 	)
+	kvServiceTransactionStatusHandler := connect.NewUnaryHandler(
+		KvServiceTransactionStatusProcedure,
+		svc.TransactionStatus,
+		connect.WithSchema(kvServiceMethods.ByName("TransactionStatus")),
+		connect.WithHandlerOptions(opts...),
+	)
 	kvServiceWatchHandler := connect.NewServerStreamHandler(
 		KvServiceWatchProcedure,
 		svc.Watch,
@@ -417,6 +440,8 @@ func NewKvServiceHandler(svc KvServiceHandler, opts ...connect.HandlerOption) (s
 			kvServiceRangeHandler.ServeHTTP(w, r)
 		case KvServiceTxnProcedure:
 			kvServiceTxnHandler.ServeHTTP(w, r)
+		case KvServiceTransactionStatusProcedure:
+			kvServiceTransactionStatusHandler.ServeHTTP(w, r)
 		case KvServiceWatchProcedure:
 			kvServiceWatchHandler.ServeHTTP(w, r)
 		case KvServiceCompactProcedure:
@@ -468,6 +493,10 @@ func (UnimplementedKvServiceHandler) Range(context.Context, *connect.Request[v1.
 
 func (UnimplementedKvServiceHandler) Txn(context.Context, *connect.Request[v1.TxnRequest]) (*connect.Response[v1.TxnResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("basisdb.kv.v1.KvService.Txn is not implemented"))
+}
+
+func (UnimplementedKvServiceHandler) TransactionStatus(context.Context, *connect.Request[v1.TransactionStatusRequest]) (*connect.Response[v1.TransactionStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("basisdb.kv.v1.KvService.TransactionStatus is not implemented"))
 }
 
 func (UnimplementedKvServiceHandler) Watch(context.Context, *connect.Request[v1.WatchRequest], *connect.ServerStream[v1.WatchResponse]) error {

@@ -558,7 +558,9 @@ $ curl -sS http://127.0.0.1:19090/basisdb.admin.v1.AdminService/Digest \
 ## Versioned KV
 
 `Range`, `Txn`, `Watch` and `Compact` follow etcd's v3 KV API, on the same keys as the v1 calls.
-Every write has a revision: the Raft log index of the entry that applied it. A key keeps its
+Every write has a revision. In log-index mode it is the Raft log index of the entry that applied
+the write. In timestamp mode it is the commit timestamp shared by the transaction's participants.
+A key keeps its
 `createRevision` (the write that created it since its last delete), its `modRevision` (the write that
 last changed it) and its `version` (writes since creation). A v1 key is the store key `namespace`,
 a NUL byte, then `key`, and its v1 `generation` is its `modRevision`.
@@ -575,8 +577,8 @@ records.
 
 ### Txn
 
-Evaluates every compare against the latest state, then applies the `success` ops if all hold and
-the `failure` ops otherwise, in one Raft entry. A compare names a `target` (`TARGET_VERSION`,
+Evaluates every compare at one revision, then applies the `success` ops if all hold and
+the `failure` ops otherwise. A compare names a `target` (`TARGET_VERSION`,
 `TARGET_CREATE`, `TARGET_MOD` or `TARGET_VALUE`), a `result` (`RESULT_EQUAL` by default,
 `RESULT_NOT_EQUAL`, `RESULT_GREATER` or `RESULT_LESS`) and the value to compare in `version`,
 `createRevision`, `modRevision` or `value`. A key that does not exist compares as version, create
@@ -612,6 +614,55 @@ $ curl -sS http://127.0.0.1:19090/basisdb.kv.v1.KvService/Txn \
 at the transaction's revision, so its `revision` must be 0, and its `count` is the number of keys it
 returned. With a `clientId` from `RegisterSession` and a `sequence`, a retried transaction returns
 its first result instead of applying twice, as `Put` does.
+
+#### Transactions across ranges
+
+Timestamp mode enables `Txn`, `Range` and `Watch` across the ranges configured
+by `cluster.split_keys`. A cross-range transaction uses one commit revision
+and one branch. A compare that evaluates to false selects the failure
+branch everywhere. A refused compare or branch preflight leaves every range
+untouched.
+A commit can be acknowledged while participants are still applying the
+branch. Reads at or after its revision wait for any overlapping writes to
+finish.
+
+For one replica with stable storage, set `[time]` and `mode = "local"`. For a
+cluster, configure a bounded provider on every replica before activating time
+revisions. The supported modes are `shared-memory` for ClockBound and `ntp`
+for chronyd. Both take `max_uncertainty_us`. The `ntp` mode also takes
+`address`, such as `127.0.0.1:323`. Upgrade all replicas before enabling
+timestamped entries. The default `log-index` mode retains range-local
+revisions and its cross-range refusal.
+
+For example, add a split key to the existing `[cluster]` table and add this
+time configuration to a standalone node.
+
+```toml
+[cluster]
+split_keys = ["m"]
+
+[time]
+mode = "local"
+```
+
+A `Txn` that writes both `a` and `z` now assigns both keys the same mod
+revision. Cross-range branches can inspect up to 65,536 keys per participant
+and return up to 1 MiB of encoded participant results.
+
+Register a fresh session after enabling time revisions. The registering range
+deduplicates that session's cross-range requests. A connection loss can be
+retried with the same request, `clientId` and `sequence`. If an `unavailable`
+error has a `TransactionPending` detail, pass its opaque `token` to
+`TransactionStatus`. The response reports pending, committed, aborted,
+refused or compacted. A committed response includes the branch and shared
+revision. A compacted response means the retained history cannot resolve
+the request.
+
+Timestamped scans and watches use the same snapshot across their fragments.
+A watch returns a complete revision group before advancing. Resume using
+the successor of the last revision received. Timestamp mode retains one hour
+of history by default, subject to unresolved transactions that need older
+versions.
 
 #### Keys from earlier operations
 

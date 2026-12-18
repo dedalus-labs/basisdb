@@ -61,6 +61,8 @@ pub struct NodeConfig {
     pub join: bool,
     /// Keys where one range ends and the next begins; none serves one range.
     pub split_keys: Vec<Vec<u8>>,
+    /// Source and semantics of commit revisions.
+    pub time: crate::TimeConfig,
     /// Applied entries past the last snapshot that trigger the next one.
     pub snapshot_entries: u64,
     /// Log entries kept behind each snapshot, so a follower that lags by fewer catches up from

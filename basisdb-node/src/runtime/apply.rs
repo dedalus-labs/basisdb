@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use std::net::SocketAddr;
 
+use basisdb_mvcc::admission::DeferredEntry;
 use connectrpc::ConnectError;
 use dedalus_raft::{Command, LogIndex, SnapshotMeta, Term};
 use tokio::sync::RwLock;
@@ -24,7 +25,7 @@ use super::ready::{Applying, Batch};
 use super::runs::{self, RunStore};
 use super::snapshot::SnapshotFile;
 use super::{RuntimeError, Shared};
-use crate::command::{KvApplyResult, KvCommand, KvEntry, KvState};
+use crate::command::{KvApplyResult, KvCommand, KvEntry, KvState, split_command};
 use crate::config::NodeConfig;
 use crate::incarnation::Slot;
 use crate::snapshot::Image;
@@ -90,6 +91,7 @@ impl Applier {
         restored.changes = crate::watch::Changes::new(self.config.store.watch_buffer);
         restored.snapshots_installed = state.snapshots_installed + 1;
         *state = restored;
+        self.shared.closed.store(state.closed, Ordering::Release);
         drop(state);
         if index > self.applied {
             self.applied = index;
@@ -107,8 +109,10 @@ impl Applier {
             if index <= self.applied {
                 continue;
             }
-            let result = self.apply_one(index, &command, leading)?;
-            if let Some((waited, reply)) = self.waiters.remove(&index) {
+            let applied = self.apply_one(index, term, &command, leading)?;
+            if let Some(result) = applied
+                && let Some((waited, reply)) = self.waiters.remove(&index)
+            {
                 let _ = reply.send(answer(waited, term, result));
             }
         }
@@ -137,7 +141,7 @@ impl Applier {
         self.imaged = self.applied;
         let state = self.state.blocking_read();
         if let Some(runs) = &mut self.runs {
-            let checkpoint = postcard::to_stdvec(&(&self.meta, &*state))
+            let checkpoint = crate::snapshot::encode_checkpoint(&self.meta, &state)
                 .map_err(RuntimeError::RunCheckpointCodec)?;
             let frozen =
                 runs.engine.freeze_checkpoint(runs.engine.reader().applied(), checkpoint)?;
@@ -206,27 +210,40 @@ impl Applier {
     fn apply_one(
         &mut self,
         index: LogIndex,
+        term: Term,
         command: &Command,
         leading: bool,
-    ) -> Result<Result<KvApplyResult, connectrpc::ConnectError>, RuntimeError> {
+    ) -> Result<Option<Result<KvApplyResult, ConnectError>>, RuntimeError> {
         // The apply thread runs each command to completion before releasing the state.
-        let applied = self.executor.block_on(apply_entry(
-            &mut self.state.blocking_write(),
-            index,
-            command,
-            self.runs.as_mut().map(|runs| &mut runs.engine),
-        ));
-        if let Err(error) = &applied.result
-            && error.source_arc().is_some_and(|source| source.is::<basisdb_storage::Error>())
-        {
-            return Err(RuntimeError::ApplyStorage(error.clone()));
+        let applied = {
+            let mut state = self.state.blocking_write();
+            let applied = self.executor.block_on(apply_entry(
+                &mut state,
+                index,
+                term,
+                command,
+                self.runs.as_mut().map(|runs| &mut runs.engine),
+            ))?;
+            self.shared.closed.store(state.closed, Ordering::Release);
+            applied
+        };
+        if let Some(result) = &applied.result {
+            check_storage(result)?;
         }
         if leading {
             self.compact_history(applied.before, applied.after);
         }
-        if let (Some((slot, raft_addr, client_addr)), Ok(_)) = (applied.route, &applied.result) {
+        if let (Some((slot, raft_addr, client_addr)), Some(Ok(_))) =
+            (applied.route, &applied.result)
+        {
             self.shared.transport.add(slot, raft_addr);
             self.shared.route_client(slot, client_addr);
+        }
+        for (index, term, result) in applied.released {
+            check_storage(&result)?;
+            if let Some((waited, reply)) = self.waiters.remove(&index) {
+                let _ = reply.send(answer(waited, term, result));
+            }
         }
         Ok(applied.result)
     }
@@ -236,12 +253,16 @@ impl Applier {
     /// replica discards the same history at the same index, and it writes no key, so it never
     /// triggers another.
     fn compact_history(&self, before: LogIndex, after: LogIndex) {
-        let retain = self.config.store.retain_versions;
-        let every = (retain / 10).max(1);
-        let below = after.saturating_sub(retain);
-        if below == 0 || before / every == after / every {
+        let below = if self.config.time.is_legacy() {
+            let retain = self.config.store.retain_versions;
+            let every = (retain / 10).max(1);
+            (before / every != after / every).then(|| after.saturating_sub(retain))
+        } else {
+            crate::clock::retention_boundary(before, after)
+        };
+        let Some(below) = below.filter(|below| *below != 0) else {
             return;
-        }
+        };
         // Nothing waits for the result: a refused or lost compaction is retried at the next tenth.
         match encode(KvCommand::Compact { below }) {
             Ok(command) => {
@@ -315,19 +336,42 @@ struct Applied {
     before: LogIndex,
     after: LogIndex,
     route: Option<(Slot, SocketAddr, SocketAddr)>,
-    result: Result<KvApplyResult, ConnectError>,
+    result: Option<Result<KvApplyResult, ConnectError>>,
+    released: Vec<(LogIndex, Term, Result<KvApplyResult, ConnectError>)>,
+}
+
+fn check_storage(result: &Result<KvApplyResult, ConnectError>) -> Result<(), RuntimeError> {
+    if let Err(error) = result
+        && error.source_arc().is_some_and(|source| source.is::<basisdb_storage::Error>())
+    {
+        return Err(RuntimeError::ApplyStorage(error.clone()));
+    }
+    Ok(())
 }
 
 async fn apply_entry(
     state: &mut KvState,
     index: LogIndex,
+    term: Term,
     command: &Command,
-    engine: Option<&mut basisdb_storage::Engine>,
-) -> Applied {
+    mut engine: Option<&mut basisdb_storage::Engine>,
+) -> Result<Applied, RuntimeError> {
     let before = state.read_store().applied();
-    let Ok(entry) = postcard::from_bytes::<KvEntry>(&command.0) else {
-        let result = Err(ConnectError::internal("invalid Raft command payload"));
-        return Applied { before, after: before, route: None, result };
+    let (stamp, bytes) = split_command(&command.0).map_err(RuntimeError::CommandCodec)?;
+    let mut entry = postcard::from_bytes::<KvEntry>(bytes).map_err(RuntimeError::CommandCodec)?;
+    let revision = if let Some(revision) = stamp {
+        let previous = state.closed.max(before);
+        if revision <= previous {
+            return Err(RuntimeError::TimestampOrder { revision, previous });
+        }
+        state.closed = revision;
+        entry.at_ms = crate::clock::millis(revision);
+        revision
+    } else {
+        if state.closed != 0 {
+            return Err(RuntimeError::TimestampMode);
+        }
+        index
     };
     let route = match &entry.command {
         KvCommand::SetPeer { slot, raft_addr, client_addr, .. } => {
@@ -335,6 +379,41 @@ async fn apply_entry(
         }
         _ => None,
     };
-    let result = state.apply_command(index, entry, engine).await;
-    Applied { before, after: state.read_store().applied(), route, result }
+    let deciding = matches!(entry.command, KvCommand::Decide { .. });
+    if stamp.is_some() && !matches!(entry.command, KvCommand::Admit { .. }) {
+        state.cross.admitted.close(revision).map_err(|_| RuntimeError::TimestampOrder {
+            revision,
+            previous: state.cross.admitted.closed(),
+        })?;
+    }
+    let result = if stamp.is_some()
+        && let Some((accesses, writes)) = state.conflicting_command(revision, &entry.command)
+    {
+        state.applied = index;
+        state.cross.deferred.enqueue(
+            revision,
+            DeferredEntry {
+                entry: crate::cross_range::DeferredCommand { index, term, entry },
+                accesses,
+                writes,
+            },
+        );
+        None
+    } else {
+        Some(state.apply_at(index, revision, entry, engine.as_deref_mut()).await)
+    };
+    if let Some(result) = &result {
+        check_storage(result)?;
+    }
+    let mut released = Vec::new();
+    if deciding && matches!(&result, Some(Ok(_))) {
+        while let Some((revision, waiting)) = state.cross.deferred.take_ready(&state.cross.admitted)
+        {
+            let result =
+                state.apply_at(waiting.index, revision, waiting.entry, engine.as_deref_mut()).await;
+            check_storage(&result)?;
+            released.push((waiting.index, waiting.term, result));
+        }
+    }
+    Ok(Applied { before, after: state.read_store().applied(), route, result, released })
 }

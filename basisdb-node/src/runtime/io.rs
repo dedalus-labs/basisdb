@@ -182,9 +182,10 @@ fn start(runtime: &RaftRuntime, parked: Parked) -> Result<Threads, RuntimeError>
     let range = shared.range;
     let ending = Arc::new(Ending(shared.clone()));
     let held = ending.clone();
+    let clock = runtime.clock.clone();
     let ready = spawn(format!("raft-{range}"), move || {
         let _held = held;
-        let mut ready = Ready::new(node, staged, disk);
+        let mut ready = Ready::new(node, staged, disk).with_clock(clock, shared.closed.clone());
         let ended = ready.run(&inputs, &|| shared.failed.load(Ordering::Acquire));
         match ended {
             Ok(Ended::Stopped) => {
@@ -252,6 +253,7 @@ fn write_records(
 
 /// The nice value of the applier and image writer. Under load they run behind the Ready loop
 /// and the WAL writer, so a busy node still ticks and heartbeats inside an election timeout.
+#[cfg(target_os = "linux")]
 const BACKGROUND_NICE: i32 = 5;
 
 /// Lower the calling thread's priority. Linux keeps a nice value per thread, so `None` names
