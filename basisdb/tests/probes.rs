@@ -184,13 +184,17 @@ async fn wait_for_leader(port: u16) -> Result<(&'static str, u16)> {
                 Some(CLIENT_TOKEN),
                 "{}",
             );
-            if status.is_ok_and(|(_, body)| body.contains(r#""mode":"leader""#)) {
+            // The first node's readiness does not cover another leader.
+            // Election can precede installation of its local range directory.
+            if status.is_ok_and(|(code, body)| code == 200 && body.contains(r#""mode":"leader""#))
+                && call((host, port), "GET", "/readyz", None, "")?.0 == 200
+            {
                 return Ok((host, port));
             }
         }
         sleep(WAIT).await;
     }
-    Err("no node became the leader".into())
+    Err("no leader became ready".into())
 }
 
 /// One request over a fresh HTTP/1.1 connection, returning its status and body.
