@@ -188,7 +188,6 @@ impl Segment {
     }
 
     /// A segment of `columns` in the given row order, unsorted.
-    #[cfg(test)]
     pub(crate) fn from_columns(rows: usize, mut columns: Vec<Column>) -> Self {
         columns.sort_by(|a, b| (&a.path, a.ty).cmp(&(&b.path, b.ty)));
         Self { rows, columns, order: Order::default(), run_keys: None }

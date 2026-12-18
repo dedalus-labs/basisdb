@@ -10,7 +10,9 @@
 //! nothing. Keys become owned strings when a segment's groups merge with the
 //! others.
 
+use rayon::prelude::*;
 use std::ops::Range;
+use std::sync::Arc;
 
 use ahash::RandomState;
 use arrow_array::cast::AsArray;
@@ -19,7 +21,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, StringArray,
 };
 use arrow_schema::ArrowError;
-use hashbrown::HashSet;
+use hashbrown::HashTable;
 
 use crate::exec::bind::{Bound, boolean, int};
 use crate::plan::Scalar;
@@ -189,13 +191,85 @@ pub(crate) enum Input<'a> {
     Max(Int64Array),
 }
 
+/// Values already have a uniform, segment-independent hash. Use it
+/// directly as the table hash both locally and when merging morsels.
+#[derive(Clone, Default)]
+pub(crate) struct DistinctSet {
+    small: HashTable<u64>,
+    // Only long dictionary runs allocate shards. Share the buffers when a
+    // merge gathers many morsels for one hot group.
+    shards: Vec<Arc<Vec<Vec<u64>>>>,
+}
+
+const SHARDS: usize = 64;
+
+impl DistinctSet {
+    fn insert(&mut self, hash: u64) {
+        self.small.entry(hash, |v| *v == hash, |v| *v).or_insert(hash);
+    }
+
+    fn len(&self) -> usize {
+        if self.shards.is_empty() {
+            return self.small.len();
+        }
+        let mut extra = vec![Vec::new(); SHARDS];
+        for &hash in &self.small {
+            extra[Self::shard(hash)].push(hash);
+        }
+        extra
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, tail)| {
+                let mut set = HashTable::new();
+                for hash in self.shards.iter().flat_map(|v| v[i].iter().copied()).chain(tail) {
+                    set.entry(hash, |v| *v == hash, |v| *v).or_insert(hash);
+                }
+                set.len()
+            })
+            .sum()
+    }
+
+    fn shard(hash: u64) -> usize {
+        // Leave the low bits and the high tag bits for the hash table.
+        (hash >> 32) as usize % SHARDS
+    }
+
+    /// Within a long run, mark dictionary ids first. Only the different
+    /// strings need to be fetched and hashed across segment dictionaries.
+    fn add_dictionary(
+        &mut self,
+        dictionary: &DictionaryArray<Int32Type>,
+        rows: Range<usize>,
+        hasher: &RandomState,
+    ) {
+        let strings = dictionary.values().as_string::<i32>();
+        let mut seen = vec![0u64; strings.len().div_ceil(64)];
+        let slice = dictionary.slice(rows.start, rows.len());
+        for index in slice.keys_iter().flatten() {
+            seen[index / 64] |= 1 << (index % 64);
+        }
+        if self.shards.is_empty() {
+            self.shards.push(Arc::new(vec![Vec::new(); SHARDS]));
+        }
+        let shards = Arc::make_mut(&mut self.shards[0]);
+        for (index, mut word) in seen.into_iter().enumerate() {
+            while word != 0 {
+                let id = index * 64 + word.trailing_zeros() as usize;
+                let hash = hasher.hash_one(Distinct::Str(strings.value(id)));
+                shards[Self::shard(hash)].push(hash);
+                word &= word - 1;
+            }
+        }
+    }
+}
+
 /// An aggregate's state for one group.
 #[derive(Clone)]
 pub(crate) enum Acc {
     Count(i64),
     /// Hashes of the distinct values, so the count is exact up to 64-bit
     /// hash collisions.
-    Distinct(HashSet<u64>),
+    Distinct(DistinctSet),
     Min(Option<i64>),
     Max(Option<i64>),
 }
@@ -232,6 +306,11 @@ impl Acc {
             (Self::Count(count), Input::CountStar) => {
                 *count += i64::try_from(rows.len()).unwrap_or(i64::MAX);
             }
+            (Self::Distinct(set), Input::Distinct(Reader::Dict(dict, offset)))
+                if rows.len() >= 1024 && dict.values().len().div_ceil(64) <= rows.len() =>
+            {
+                set.add_dictionary(dict, offset + rows.start..offset + rows.end, hasher);
+            }
             (state, input) => rows.for_each(|row| state.add(input, row, hasher)),
         }
     }
@@ -239,7 +318,12 @@ impl Acc {
     pub(crate) fn merge(&mut self, other: &Self) {
         match (self, other) {
             (Self::Count(count), Self::Count(other)) => *count += other,
-            (Self::Distinct(set), Self::Distinct(other)) => set.extend(other),
+            (Self::Distinct(set), Self::Distinct(other)) => {
+                set.shards.extend(other.shards.iter().cloned());
+                for &hash in &other.small {
+                    set.insert(hash);
+                }
+            }
             (Self::Min(least), Self::Min(other)) => {
                 *least = (*least).into_iter().chain(*other).min();
             }
@@ -262,4 +346,28 @@ impl Acc {
 pub(crate) fn fixed_hasher() -> RandomState {
     let [a, b, c, d] = DISTINCT_SEEDS;
     RandomState::with_seeds(a, b, c, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_runs_resolve_dictionary_ids_before_merging() {
+        let hasher = fixed_hasher();
+        let mut merged = Acc::Distinct(DistinctSet::default());
+        for values in [["a", "b"], ["b", "c"]] {
+            let dict: DictionaryArray<Int32Type> = std::iter::once(Some("outside"))
+                .chain(values.into_iter().map(Some).chain([None]).cycle().take(1200))
+                .chain([Some("after")])
+                .collect();
+            let mut state = Acc::Distinct(DistinctSet::default());
+            state.add_rows(&Input::Distinct(Reader::Dict(&dict, 1)), 0..1200, &hasher);
+            assert_eq!(state.finish(), Scalar::Int(2));
+            merged.merge(&state);
+        }
+        let extra: DictionaryArray<Int32Type> = ["a", "d"].into_iter().collect();
+        merged.add_rows(&Input::Distinct(Reader::Dict(&extra, 0)), 0..2, &hasher);
+        assert_eq!(merged.finish(), Scalar::Int(4));
+    }
 }

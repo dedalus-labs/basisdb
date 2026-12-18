@@ -262,6 +262,9 @@ fn randomized_sorted_segments_match_reference_before_and_after_round_trip() {
         assert!(built.order().key().iter().any(|(path, _)| path == &["commit", "collection"]));
         assert!(built.order().ends().len() < lines.len() / 16);
         write_segment(&built, &plain).expect("writes plaintext");
+        let mut catalog = Catalog::default();
+        catalog.segments.push(SegmentEntry { file: "plain.bdb".into(), rows: built.rows() });
+        write_catalog(dir.path(), &catalog).expect("writes the catalog");
         let (_, identity) =
             write_segment_with_key(&built, &encrypted, &key).expect("writes authenticated frames");
         assert!(read_segment(&encrypted, None).is_err());
@@ -271,6 +274,8 @@ fn randomized_sorted_segments_match_reference_before_and_after_round_trip() {
             let encrypted = read_segment_with_key(&encrypted, paths.as_deref(), &key, identity)
                 .expect("reads authenticated frames");
             let expected = expected(plan, &lines);
+            let scanned = exec::execute_table(plan, dir.path()).expect("scans sorted batches");
+            assert_allowed(plan, &expected, &scanned, &format!("seed {seed}, plan {index}, scan"));
             for (source, segment) in
                 [("memory", &built), ("disk", &plain), ("encrypted", &encrypted)]
             {

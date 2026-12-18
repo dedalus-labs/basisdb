@@ -290,6 +290,15 @@ pub(crate) struct BatchReader {
     ends: Vec<u32>,
 }
 
+/// A normal scan expands the keys. A run scan reads compact keys first,
+/// then reads the other columns only for batches with passing runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Scan<'a> {
+    Full,
+    Keys(&'a [u32]),
+    Payload,
+}
+
 impl BatchReader {
     pub(crate) fn open(
         path: &Path,
@@ -412,11 +421,38 @@ impl BatchReader {
         }
         let start = index * BATCH_ROWS;
         let rows = BATCH_ROWS.min(self.footer.rows - start);
+        let arrays = self.read_columns(index, Scan::Full)?;
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    pub(crate) fn read_columns(
+        &self,
+        index: usize,
+        scan: Scan<'_>,
+    ) -> Result<Vec<ArrayRef>, StoreError> {
+        if index >= self.batches() {
+            return Err(corrupt(&self.path, "a batch index is out of range"));
+        }
+        let start = index * BATCH_ROWS;
+        let rows = BATCH_ROWS.min(self.footer.rows - start);
         let continues_run =
             index > 0 && self.ends.binary_search_by_key(&start, |&end| end as usize).is_err();
         let mut arrays: Vec<ArrayRef> = Vec::new();
         for projected in &self.projection {
             let column = &self.footer.columns[projected.column];
+            let key = matches!(column.kind, Kind::Runs(_));
+            if !matches!(scan, Scan::Full) {
+                if key != self.key.contains(&column.name) {
+                    return Err(corrupt(&self.path, "sort key and column encoding disagree"));
+                }
+                if key != matches!(scan, Scan::Keys(_)) {
+                    continue;
+                }
+            }
             let extent = column.batches[index];
             let array: ArrayRef = match column.kind {
                 Kind::Ipc(_) => {
@@ -424,7 +460,7 @@ impl BatchReader {
                 }
                 Kind::Runs(_) => {
                     // A run encodes a u32 end, an option tag, and at most one i64.
-                    let runs: Vec<Run> =
+                    let mut runs: Vec<Run> =
                         read_list(&self.file, extent, self.end, &self.path, rows, 16)?;
                     if continues_run {
                         let previous: Vec<Run> = read_list(
@@ -448,8 +484,13 @@ impl BatchReader {
                     }
                     let ty = column.field().data_type().clone();
                     let dictionary = projected.dictionary.as_ref();
-                    runs::decode(&runs, rows, &ty, dictionary, &self.ends, start)
-                        .map_err(|reason| corrupt(&self.path, reason))?
+                    match scan {
+                        Scan::Keys(ends) => runs::compact(&mut runs, ends, &ty, dictionary),
+                        Scan::Full | Scan::Payload => {
+                            runs::decode(&runs, rows, &ty, dictionary, &self.ends, start)
+                        }
+                    }
+                    .map_err(|reason| corrupt(&self.path, reason))?
                 }
                 Kind::Int(encoding) | Kind::Dictionary(encoding, _) => {
                     let bytes = read(&self.file, extent, self.end, &self.path)?;
@@ -479,16 +520,16 @@ impl BatchReader {
                     }
                 }
             };
-            if array.len() != rows || array.data_type() != column.field().data_type() {
+            let expected = match scan {
+                Scan::Keys(ends) => ends.len(),
+                Scan::Full | Scan::Payload => rows,
+            };
+            if array.len() != expected || array.data_type() != column.field().data_type() {
                 return Err(corrupt(&self.path, "a decoded column has the wrong length or type"));
             }
             arrays.push(array);
         }
-        Ok(RecordBatch::try_new_with_options(
-            Arc::clone(&self.schema),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?)
+        Ok(arrays)
     }
 }
 

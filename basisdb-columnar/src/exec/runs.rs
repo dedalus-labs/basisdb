@@ -23,6 +23,7 @@ use super::bind::{Bound, Want, bind, int};
 use super::group::{Acc, KeyPart, Reader};
 use super::table::{GroupTable, KeyRef, encode, key_hasher};
 use super::{SegmentPlan, input, new_states, selected};
+use crate::ipc::Scan;
 use crate::plan::{Agg, Expr, Plan, Scalar};
 use crate::scalar::MICROS_PER_HOUR;
 use crate::segment::{ScalarType, Segment};
@@ -34,6 +35,8 @@ const HOURS: usize = 24;
 pub(super) struct Runs {
     /// The passing runs' rows, ascending.
     passing: Vec<Range<usize>>,
+    // Row in the compact key batch for each passing interval.
+    key_rows: Vec<usize>,
     /// Each passing run's encoded group key, when every group expression
     /// has one value per run.
     keys: Option<(Vec<u8>, Vec<KeyRef>)>,
@@ -58,7 +61,18 @@ impl Runs {
         if plan.filter.is_none() && !grouped && hour.is_none() {
             return None;
         }
-        let runs: Vec<Range<usize>> = runs_within(ends, &(0..segment.rows())).collect();
+        Self::from_keys(plan, firsts, ends, grouped, hour)
+    }
+
+    fn from_keys(
+        plan: &Plan,
+        firsts: &Segment,
+        ends: &[u32],
+        grouped: bool,
+        hour: Option<usize>,
+    ) -> Option<Self> {
+        let rows = ends.last().copied()? as usize;
+        let runs: Vec<Range<usize>> = runs_within(ends, &(0..rows)).collect();
         let all = 0..runs.len();
         let filter =
             plan.filter.as_ref().map(|filter| bind(filter, firsts, Want::Type(ScalarType::Bool)));
@@ -85,8 +99,9 @@ impl Runs {
         } else {
             None
         };
-        let passing = passing.into_iter().map(|run| runs[run].clone()).collect();
-        Some(Self { passing, keys, hour })
+        let key_rows = passing;
+        let passing = key_rows.iter().map(|&run| runs[run].clone()).collect();
+        Some(Self { passing, key_rows, keys, hour })
     }
 
     /// The passing runs that overlap `rows`, by index, cut to the range.
@@ -113,6 +128,75 @@ impl Runs {
     pub(super) fn grouped(&self) -> bool {
         self.keys.is_some()
     }
+}
+
+/// A compact scan binds filters and group paths against the key batch,
+/// and varying expressions against the payload batch. Fall back to a normal
+/// scan when any path needs both representations.
+pub(super) fn compact(
+    plan: &Plan,
+    file: &crate::store::SegmentFile,
+    index: usize,
+    hasher: &RandomState,
+) -> Result<Option<super::Partitioned>, super::ExecError> {
+    let order = file.order();
+    if order.key().is_empty() {
+        return Ok(None);
+    }
+    let mut key_paths = Vec::new();
+    let mut inputs = Vec::new();
+    if let Some(filter) = &plan.filter {
+        filter.collect_paths(&mut key_paths);
+    }
+    let mut hour = None;
+    for (i, expr) in plan.group_by.iter().enumerate() {
+        match expr {
+            Expr::Path(_) => expr.collect_paths(&mut key_paths),
+            Expr::HourOfMicros(_) if hour.is_none() && plan.aggs.as_slice() == [Agg::CountStar] => {
+                hour = Some(i);
+                expr.collect_paths(&mut inputs);
+            }
+            _ => return Ok(None),
+        }
+    }
+    for agg in &plan.aggs {
+        match agg {
+            Agg::CountStar => {}
+            Agg::Min(e) | Agg::Max(e) | Agg::CountDistinct(e) => e.collect_paths(&mut inputs),
+        }
+    }
+    if file.fields().iter().any(|(path, ty)| {
+        if order.contains(path, *ty) { inputs.contains(path) } else { key_paths.contains(path) }
+    }) {
+        return Ok(None);
+    }
+    let order = file.batch_order(index);
+    let keys = file.read_part(index, Scan::Keys(order.ends()))?;
+    let Some(runs) = Runs::from_keys(plan, &keys, order.ends(), hour.is_none(), hour) else {
+        return Ok(None);
+    };
+    if runs.passing.is_empty() {
+        return Ok(Some(super::Partitioned {
+            arena: Vec::new(),
+            keys: Vec::new(),
+            states: Vec::new(),
+            bounds: vec![0; super::PARTITIONS + 1],
+        }));
+    }
+    let payload = file.read_part(index, Scan::Payload)?;
+    let mut bound = SegmentPlan::bind(plan, &payload);
+    for (i, expr) in plan.group_by.iter().enumerate() {
+        if Some(i) != hour {
+            bound.group_by[i] = bind(expr, &keys, Want::Any);
+            bound.dictionaries[i] = super::string_dictionary(&bound.group_by[i]);
+        }
+    }
+    let rows = 0..payload.rows();
+    let (table, states) = match hour {
+        Some(i) => bound.count_by_hour(&runs, i, &rows, Some(keys.rows()))?,
+        None => bound.run_by_runs(&runs, &rows, hasher)?,
+    };
+    Ok(Some(bound.partition(&table, states)))
 }
 
 /// COUNT(*) with one varying hour can use a fixed-size histogram per run.
@@ -190,6 +274,7 @@ impl SegmentPlan<'_> {
         runs: &Runs,
         hour: usize,
         rows: &Range<usize>,
+        compact_rows: Option<usize>,
     ) -> Result<(GroupTable, Vec<Acc>), ArrowError> {
         let Bound::HourOfMicros(timestamps) = &self.group_by[hour] else {
             unreachable!("the chosen group expression computes an hour");
@@ -200,26 +285,33 @@ impl SegmentPlan<'_> {
         if passing.peek().is_none() {
             return Ok((table, Vec::new()));
         }
-        let readers = self
-            .group_by
-            .iter()
-            .enumerate()
-            .map(
-                |(index, expression)| {
-                    if index == hour { Ok(Reader::Null) } else { Reader::new(expression, rows) }
-                },
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+        let key_range = compact_rows.map_or_else(|| rows.clone(), |n| 0..n);
+        let readers =
+            self.group_by
+                .iter()
+                .enumerate()
+                .map(|(index, expression)| {
+                    if index == hour {
+                        Ok(Reader::Null)
+                    } else {
+                        Reader::new(expression, &key_range)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
         let hasher = key_hasher();
         let mut key = Vec::new();
-        for (_, run) in passing {
+        for (run_index, run) in passing {
+            let key_row = if compact_rows.is_some() {
+                runs.key_rows[run_index]
+            } else {
+                run.start - rows.start
+            };
             let histogram = hour_counts(&int(timestamps, &run)?);
             let parts = (0..24).map(KeyPart::Int).chain(std::iter::once(KeyPart::Null));
             for (part, count) in parts.zip(histogram).filter(|&(_, n)| n != 0) {
                 key.clear();
                 for (index, reader) in readers.iter().enumerate() {
-                    let value =
-                        if index == hour { part } else { reader.part(run.start - rows.start) };
+                    let value = if index == hour { part } else { reader.part(key_row) };
                     encode(value, &mut key);
                 }
                 let (group, created) = table.entry(&key, hasher.hash_one(key.as_slice()));

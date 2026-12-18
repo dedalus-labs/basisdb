@@ -106,14 +106,16 @@ pub fn execute_table(plan: &Plan, dir: &FsPath) -> Result<Table, ExecError> {
     {
         return Ok(merge(plan, &partitioned));
     }
-    let partitioned: Vec<Vec<Partitioned>> = store::scan_table(dir, paths.as_deref(), |segment| {
-        let bound = SegmentPlan::bind(plan, &segment);
-        morsels(std::slice::from_ref(&bound), |segment| segment.rows)
-            .into_iter()
-            .map(|(segment, rows)| segment.aggregate(&rows, &hasher))
-            .collect::<Result<Vec<_>, ExecError>>()
-    })?;
-    Ok(merge(plan, &partitioned.into_iter().flatten().collect::<Vec<_>>()))
+    let partitioned: Vec<Partitioned> =
+        store::scan_batches(dir, paths.as_deref(), |file, index| {
+            if let Some(result) = runs::compact(plan, file, index, &hasher)? {
+                return Ok(result);
+            }
+            let segment = file.read(index)?;
+            let bound = SegmentPlan::bind(plan, &segment);
+            bound.aggregate(&(0..segment.rows()), &hasher)
+        })?;
+    Ok(merge(plan, &partitioned))
 }
 
 /// Merges every morsel's groups into the result.
@@ -160,7 +162,7 @@ fn new_states(plan: &Plan) -> Vec<Acc> {
         .iter()
         .map(|agg| match agg {
             Agg::CountStar => Acc::Count(0),
-            Agg::CountDistinct(_) => Acc::Distinct(hashbrown::HashSet::new()),
+            Agg::CountDistinct(_) => Acc::Distinct(group::DistinctSet::default()),
             Agg::Min(_) => Acc::Min(None),
             Agg::Max(_) => Acc::Max(None),
         })
@@ -300,7 +302,7 @@ impl<'a> SegmentPlan<'a> {
         match &self.runs {
             Some(runs) if runs.grouped() => self.run_by_runs(runs, rows, hasher),
             Some(runs) => match runs.hour() {
-                Some(hour) => self.count_by_hour(runs, hour, rows),
+                Some(hour) => self.count_by_hour(runs, hour, rows, None),
                 None => self.run_by_rows(rows, hasher, runs.selected(rows)),
             },
             None => self.run_by_rows(rows, hasher, selected(self.filter.as_ref(), rows)?),

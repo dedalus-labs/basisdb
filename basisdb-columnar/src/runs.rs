@@ -8,7 +8,7 @@
 //! A sorted segment's key columns change value only at run boundaries, so
 //! each record batch of one stores the end of every run of equal values and
 //! the run's value, a few bytes per run rather than bits per row. A read
-//! expands the runs back into a plain array, and checks that every boundary
+//! decodes either rows or one value per composite run. Every boundary
 //! inside the batch is one of the segment's run ends, so the run table a
 //! query trusts agrees with the values it reads.
 
@@ -63,6 +63,29 @@ pub(crate) fn decode(
     table: &[u32],
     start: usize,
 ) -> Result<ArrayRef, String> {
+    validate(runs, rows, table, start)?;
+    materialize(runs, rows, ty, dictionary)
+}
+
+/// Retain one value per composite run. A column can stay constant across
+/// several adjacent runs when a different sort column changes.
+pub(crate) fn compact(
+    runs: &mut [Run],
+    ends: &[u32],
+    ty: &DataType,
+    dictionary: Option<&ArrayRef>,
+) -> Result<ArrayRef, String> {
+    let rows = ends.last().copied().unwrap_or_default() as usize;
+    validate(runs, rows, ends, 0)?;
+    let mut next = 0;
+    for (end, _) in runs.iter_mut() {
+        next += ends[next..].partition_point(|x| x <= end);
+        *end = u32::try_from(next).map_err(|e| e.to_string())?;
+    }
+    materialize(runs, ends.len(), ty, dictionary)
+}
+
+fn validate(runs: &[Run], rows: usize, table: &[u32], start: usize) -> Result<(), String> {
     let mut previous = 0;
     for &(end, _) in runs {
         let end = end as usize;
@@ -79,6 +102,15 @@ pub(crate) fn decode(
     if previous != rows {
         return Err("a column's runs do not cover their batch".into());
     }
+    Ok(())
+}
+
+fn materialize(
+    runs: &[Run],
+    rows: usize,
+    ty: &DataType,
+    dictionary: Option<&ArrayRef>,
+) -> Result<ArrayRef, String> {
     let lengths = || {
         let mut start = 0;
         runs.iter().map(move |&(end, value)| {
@@ -157,6 +189,16 @@ mod tests {
         }
         let empty: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
         assert_eq!(encode(&empty).unwrap(), []);
+    }
+
+    #[test]
+    fn compact_splits_at_composite_boundaries() {
+        let ty = DataType::Int64;
+        let mut runs = [(5, Some(7)), (9, None)];
+        let values = compact(&mut runs, &[2, 5, 6, 9], &ty, None).unwrap();
+        let expected = Int64Array::from(vec![Some(7), Some(7), None, None]);
+        assert_eq!(values.to_data(), expected.to_data());
+        assert!(compact(&mut [(4, None), (9, Some(2))], &[5, 9], &ty, None).is_err());
     }
 
     #[test]
