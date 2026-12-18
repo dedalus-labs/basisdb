@@ -23,7 +23,7 @@ use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ipc::BatchReader;
+use crate::ipc::{BatchReader, Scan};
 use crate::plan::Path;
 use crate::segment::{
     Column, InvalidLines, SEGMENT_ROWS, ScalarType, Segment, ShredError, parse_column_name,
@@ -192,6 +192,36 @@ impl SegmentFile {
         Ok(Self { reader, keys, order })
     }
 
+    pub(crate) fn order(&self) -> &Order {
+        &self.order
+    }
+
+    pub(crate) fn fields(&self) -> &[(Path, ScalarType)] {
+        &self.keys
+    }
+
+    pub(crate) fn batch_order(&self, index: usize) -> Order {
+        let start = index * BATCH_ROWS;
+        self.order.slice(&(start..self.reader.rows().min(start + BATCH_ROWS)))
+    }
+
+    /// Keep keys and payload in separate segments with their own row counts.
+    pub(crate) fn read_part(&self, index: usize, scan: Scan<'_>) -> Result<Segment, StoreError> {
+        let rows = match scan {
+            Scan::Keys(ends) => ends.len(),
+            Scan::Payload => BATCH_ROWS.min(self.reader.rows() - index * BATCH_ROWS),
+            Scan::Full => return self.read(index),
+        };
+        let columns = self
+            .keys
+            .iter()
+            .filter(|(path, ty)| self.order.contains(path, *ty) == matches!(scan, Scan::Keys(_)))
+            .zip(self.reader.read_columns(index, scan)?)
+            .map(|((path, ty), array)| Column { path: path.clone(), ty: *ty, array })
+            .collect();
+        Ok(Segment::from_columns(rows, columns))
+    }
+
     pub(crate) fn batches(&self) -> usize {
         self.reader.batches()
     }
@@ -254,6 +284,14 @@ pub fn scan_table<T: Send, E: From<StoreError> + Send>(
     paths: Option<&[Path]>,
     visit: impl Fn(Segment) -> Result<T, E> + Sync,
 ) -> Result<Vec<T>, E> {
+    scan_batches(dir, paths, |file, index| visit(file.read(index)?))
+}
+
+pub(crate) fn scan_batches<T: Send, E: From<StoreError> + Send>(
+    dir: &FsPath,
+    paths: Option<&[Path]>,
+    visit: impl Fn(&SegmentFile, usize) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
     let files: Vec<SegmentFile> = read_catalog(dir)?
         .segments
         .par_iter()
@@ -261,7 +299,7 @@ pub fn scan_table<T: Send, E: From<StoreError> + Send>(
         .collect::<Result<_, _>>()?;
     let batches: Vec<(&SegmentFile, usize)> =
         files.iter().flat_map(|file| (0..file.batches()).map(move |index| (file, index))).collect();
-    batches.into_par_iter().map(|(file, index)| visit(file.read(index)?)).collect()
+    batches.into_par_iter().map(|(file, index)| visit(file, index)).collect()
 }
 
 /// Loads gzipped NDJSON files into a new table in `dir`. Files load in
