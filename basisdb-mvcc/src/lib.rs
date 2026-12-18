@@ -12,6 +12,7 @@
 //! applying log entry. One applier writes a `Store` while any number of
 //! threads read it.
 
+pub mod admission;
 pub mod export;
 pub mod json_update;
 pub mod mutation;
