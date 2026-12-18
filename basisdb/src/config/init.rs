@@ -18,8 +18,9 @@ use serde::Serialize;
 
 use super::{
     AuthSection, ClusterSection, ConfigFile, ConsensusSection, DEFAULT_SNAPSHOT_CATCH_UP_ENTRIES,
-    DEFAULT_SNAPSHOT_ENTRIES, Disk, DurabilitySection, NodeSection, PeerSection, StorageSection,
-    TestingSection, default_max_store_bytes, default_retain_versions, parse_node_config,
+    DEFAULT_SNAPSHOT_ENTRIES, Disk, DurabilitySection, EncryptionMode, EncryptionSection,
+    NodeSection, PeerSection, StorageSection, TestingSection, default_max_store_bytes,
+    default_retain_versions, parse_node_config_at,
 };
 
 /// The tokens file holds secrets, so only its owner may read the directory.
@@ -34,6 +35,7 @@ pub(crate) struct NewCluster {
     /// The address every node binds, when it is not the node's own host.
     pub(crate) listen: Option<IpAddr>,
     pub(crate) data_dir: String,
+    pub(crate) encrypt: bool,
     /// The ports every node serves on, since each runs on a machine of its own.
     pub(crate) client_port: u16,
     pub(crate) raft_port: u16,
@@ -76,10 +78,24 @@ pub(crate) fn write_cluster(cluster: &NewCluster, out: &Path) -> Result<Vec<Path
         .collect();
     let rollback = cluster.incarnation_store.is_some();
     let mut written = Vec::new();
+    let key_file = PathBuf::from("cluster.key");
+    if cluster.encrypt {
+        let output = fs::canonicalize(out).into_diagnostic()?;
+        if fs::canonicalize(&cluster.data_dir).is_ok_and(|data| output.starts_with(data)) {
+            return Err(miette::miette!("the key directory must be outside the data directory"));
+        }
+        let path = out.join(&key_file);
+        basisdb_node::ClusterKey::generate(&path).into_diagnostic()?;
+        written.push(path);
+    }
     for (id, host) in ids.zip(&cluster.hosts) {
         let file = ConfigFile {
             tls: None,
-            encryption: None,
+            encryption: Some(if cluster.encrypt {
+                EncryptionSection::Key { key_file: key_file.clone() }
+            } else {
+                EncryptionSection::Mode(EncryptionMode::Off)
+            }),
             node: NodeSection {
                 id,
                 host: host.to_string(),
@@ -118,7 +134,8 @@ pub(crate) fn write_cluster(cluster: &NewCluster, out: &Path) -> Result<Vec<Path
             }),
         };
         let text = toml::to_string(&file).into_diagnostic()?;
-        parse_node_config(&text).with_context(|| format!("node {id}'s config does not load"))?;
+        parse_node_config_at(&text, out)
+            .with_context(|| format!("node {id}'s config does not load"))?;
         let path = out.join(format!("node-{id}.toml"));
         fs::write(&path, text).into_diagnostic()?;
         written.push(path);

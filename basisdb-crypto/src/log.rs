@@ -25,11 +25,22 @@ pub struct LogFile {
 impl LogFile {
     /// Publish a complete, synced header before the filename becomes visible.
     pub fn create(path: &Path, key: Option<&ClusterKey>) -> io::Result<Self> {
+        Self::create_linked(path, key, [0; 32])
+    }
+
+    /// Seal a segment number, predecessor identity and predecessor length into its header.
+    pub fn create_linked(
+        path: &Path,
+        key: Option<&ClusterKey>,
+        link: [u8; 32],
+    ) -> io::Result<Self> {
         if path.try_exists()? {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "WAL segment exists"));
         }
-        let encryption =
-            key.map(AuthenticatedCipher::create).transpose().map_err(io::Error::other)?;
+        let encryption = key
+            .map(|k| AuthenticatedCipher::create_bound(k, Some(link)))
+            .transpose()
+            .map_err(io::Error::other)?;
         let temp = path.with_extension("creating");
         let mut file = File::create(&temp)?;
         if let Some((_, header)) = encryption {
@@ -46,7 +57,7 @@ impl LogFile {
         let cipher = if let Some(key) = key {
             let mut header = [0; HEADER_LEN];
             file.file().read_exact_at(&mut header, 0)?;
-            Some(AuthenticatedCipher::open(key, &header).map_err(io::Error::other)?)
+            Some(AuthenticatedCipher::open_bound(key, &header, true).map_err(io::Error::other)?)
         } else {
             let mut magic = [0; 8];
             if file.metadata()?.len() >= 8 {
@@ -58,6 +69,12 @@ impl LogFile {
             None
         };
         Ok(Self { file, cipher, position: 0 })
+    }
+
+    /// Authenticated segment identity and predecessor binding, if encrypted.
+    pub fn identity(&self) -> Option<([u8; 16], [u8; 32])> {
+        let cipher = self.cipher.as_ref()?;
+        Some((cipher.id(), cipher.link?))
     }
 
     /// Header bytes charged to physical capacity but excluded from LSN offsets.

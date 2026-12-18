@@ -151,6 +151,14 @@ async fn request(addr: SocketAddr, config: Arc<ClientConfig>) -> Result<()> {
     let mut config = (*config).clone();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let mut stream = TlsConnector::from(Arc::new(config)).connect(name, tcp).await?;
+    assert_eq!(
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;

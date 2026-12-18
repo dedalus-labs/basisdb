@@ -63,9 +63,12 @@ impl Engine {
         next.sequence = self.manifest.sequence + 1;
         let mut runs = Vec::with_capacity(next.runs.len());
         for (position, file) in next.runs.iter_mut().enumerate() {
-            let source = join_path(shared_root, &shared_run(&file.sha256));
-            file.location =
-                format!("{RUNS}/snapshot-{:020}-{position}-{}", next.sequence, hex(&file.sha256));
+            let source = join_path(shared_root, &shared_run(file.object_digest()));
+            file.location = format!(
+                "{RUNS}/snapshot-{:020}-{position}-{}",
+                next.sequence,
+                hex(file.object_digest())
+            );
             let target = join_path(&self.shared.root, &file.location);
             copy_once(store, &source, &target).await?;
             runs.push(Arc::new(Run::lazy(
@@ -108,7 +111,10 @@ impl RunCheckpoint {
                 Manifest::decode(&bytes).map_err(|reason| Error::corrupt(&path, reason))?;
             live.insert(path);
             live.extend(
-                manifest.runs.iter().map(|file| join_path(shared_root, &shared_run(&file.sha256))),
+                manifest
+                    .runs
+                    .iter()
+                    .map(|file| join_path(shared_root, &shared_run(file.object_digest()))),
             );
         }
         for directory in [SNAPSHOTS, RUNS] {
@@ -133,7 +139,7 @@ impl RunCheckpoint {
         let store = &*self.shared.store;
         let mut manifest = self.manifest.clone();
         for (file, run) in manifest.runs.iter_mut().zip(&self.runs) {
-            file.location = shared_run(&file.sha256);
+            file.location = shared_run(file.object_digest());
             let target = join_path(shared_root, &file.location);
             copy_once(store, run.location(), &target).await?;
         }

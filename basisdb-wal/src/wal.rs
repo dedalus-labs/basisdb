@@ -115,7 +115,14 @@ impl Wal {
         options: WalOptions,
         key: ClusterKey,
     ) -> Result<Self> {
-        Self::open_key(dir.as_ref(), options, Some(key))
+        Self::open_key(
+            dir.as_ref(),
+            options,
+            Some(
+                key.into_wal_key()
+                    .map_err(|e| WalError::io(dir.as_ref().to_owned(), std::io::Error::other(e)))?,
+            ),
+        )
     }
 
     fn open_key(dir: &Path, options: WalOptions, key: Option<ClusterKey>) -> Result<Self> {
@@ -123,7 +130,7 @@ impl Wal {
         let dir = absolute_path(dir)?;
         segment::create_dir_all(&dir)?;
         let lock = segment::lock(&dir)?;
-        let existed = !segment::segment_ids(&dir)?.is_empty();
+        let existed = !segment::sorted_ids(&dir)?.is_empty();
         let (active_id, active_len) = segment::recover(&dir, options.segment_size, key.as_ref())?;
         let total_len = segment::total_len(&dir)?;
         if total_len > options.max_size {
@@ -196,10 +203,22 @@ impl Wal {
     /// Delete every sealed segment before `segment_id`, oldest first, so a crash midway leaves
     /// the ids contiguous. The active segment is never deleted. Returns how many were deleted.
     pub fn drop_before(&mut self, segment_id: u64) -> Result<usize> {
+        if self.poisoned {
+            return Err(WalError::Poisoned);
+        }
         let doomed: Vec<u64> = segment::segment_ids(&self.dir)?
             .into_iter()
             .take_while(|id| *id < segment_id.min(self.active_id))
             .collect();
+        if self.key.is_some() && !doomed.is_empty() {
+            self.sync()?;
+            self.poisoned = true;
+            segment::publish_head(
+                &self.dir,
+                segment_id.min(self.active_id),
+                self.key.as_ref().ok_or(WalError::Poisoned)?,
+            )?;
+        }
         for id in &doomed {
             let len = segment::segment_len(&self.dir, *id)?;
             let path = segment::segment_path(&self.dir, *id);
@@ -209,6 +228,7 @@ impl Wal {
         if !doomed.is_empty() {
             segment::sync_dir(&self.dir)?;
         }
+        self.poisoned = false;
         Ok(doomed.len())
     }
 

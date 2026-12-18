@@ -20,8 +20,8 @@ def generate() -> None:
         return
     if not KEY.exists():
         KEY.parent.mkdir(parents=True, exist_ok=True)
-        KEY.write_bytes(os.urandom(32))
-        KEY.chmod(0o600)
+        with os.fdopen(os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+            file.write(os.urandom(32))
 
 
 def probe_value() -> bytes:

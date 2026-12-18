@@ -77,9 +77,11 @@ impl Run {
             self.file.bytes.checked_sub(FOOTER as u64).ok_or_else(|| {
                 Error::corrupt(path, Corruption::Truncated { what: "run footer" })
             })?;
-        let footer = fetch(&*self.store, path, footer_at..self.file.bytes).await?;
+        let footer =
+            fetch(self.file.sealed, &*self.store, path, footer_at..self.file.bytes).await?;
         let layout = Layout::decode(&footer).map_err(|reason| Error::corrupt(path, reason))?;
-        let meta = fetch(&*self.store, path, layout.meta_offset..footer_at).await?;
+        let meta =
+            fetch(self.file.sealed, &*self.store, path, layout.meta_offset..footer_at).await?;
         layout.decode_parts(&meta).map_err(|reason| Error::corrupt(path, reason))
     }
 
@@ -125,7 +127,13 @@ impl Run {
             return Ok(block);
         }
         let entry = &self.load().await?.index[index];
-        let raw = fetch(&*self.store, &self.path, entry.offset..entry.offset + entry.len).await?;
+        let raw = fetch(
+            self.file.sealed,
+            &*self.store,
+            &self.path,
+            entry.offset..entry.offset + entry.len,
+        )
+        .await?;
         let block =
             Arc::new(Block::decode(&raw).map_err(|reason| Error::corrupt(&self.path, reason))?);
         self.cache.insert(id, block.clone());
@@ -205,7 +213,8 @@ impl Sequential {
         let blocks = plan_chunk(index, self.next);
         let start = index[blocks.start].offset;
         let last = &index[blocks.end - 1];
-        let chunk = fetch(&*run.store, &run.path, start..last.offset + last.len).await?;
+        let chunk =
+            fetch(run.file.sealed, &*run.store, &run.path, start..last.offset + last.len).await?;
         self.digest.update(&chunk);
         for entry in &index[blocks.clone()] {
             let at = usize::try_from(entry.offset - start).unwrap_or(usize::MAX);
@@ -223,7 +232,9 @@ impl Sequential {
     async fn verify(&mut self, index: &[IndexEntry]) -> Result<(), Error> {
         let run = &self.run;
         let data_end = index.last().map_or(0, |entry| entry.offset + entry.len);
-        self.digest.update(fetch(&*run.store, &run.path, data_end..run.file.bytes).await?);
+        self.digest.update(
+            fetch(run.file.sealed, &*run.store, &run.path, data_end..run.file.bytes).await?,
+        );
         let digest = std::mem::take(&mut self.digest);
         if digest.finalize().as_slice() != run.file.sha256 {
             return Err(Error::corrupt(&run.path, Corruption::FileDigest));
@@ -233,11 +244,19 @@ impl Sequential {
 }
 
 async fn fetch(
+    sealed: Option<crate::encryption::SealedRun>,
     store: &dyn ObjectStore,
     path: &Path,
     range: std::ops::Range<u64>,
 ) -> Result<Vec<u8>, Error> {
-    let bytes = store.get_range(path, range).await.map_err(|error| Error::store(path, error))?;
+    let bytes = if let Some(identity) = sealed {
+        let mut options = object_store::GetOptions::default().with_range(Some(range));
+        options.extensions.insert(identity);
+        let result = store.get_opts(path, options).await.map_err(|e| Error::store(path, e))?;
+        result.bytes().await.map_err(|e| Error::store(path, e))?
+    } else {
+        store.get_range(path, range).await.map_err(|error| Error::store(path, error))?
+    };
     Ok(bytes.to_vec())
 }
 

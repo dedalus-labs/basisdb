@@ -11,6 +11,7 @@
 # Jepsen's verdict.
 #
 #   $1         Seconds of workload, default 60.
+#   BASISDB_ENCRYPTION   Set to 0 to run with plaintext storage.
 #   BASISDB_TLS   Set to 1 to exercise mutual TLS on both node ports.
 #   WORKLOAD   register (default) or append, as singleton_driver_jepsen takes.
 set -euo pipefail
@@ -23,6 +24,9 @@ readonly SECONDS_OF_WORKLOAD=${1:-60}
 
 # Compose scoped to a project of its own, so cleanup removes only this run.
 COMPOSE=(docker compose -p "basisdb-jepsen-$$" -f "$HERE/config/docker-compose.yaml")
+if [[ "${BASISDB_ENCRYPTION:-1}" == 1 ]]; then
+  COMPOSE+=(-f "$HERE/config/docker-compose.encryption.yaml")
+fi
 # Enable mutual TLS on both node ports when this run requests it.
 if [[ "${BASISDB_TLS:-0}" == 1 ]]; then
   COMPOSE+=(-f "$HERE/config/docker-compose.tls.yaml")
@@ -78,3 +82,16 @@ KILLER=$!
 "${COMPOSE[@]}" exec -T -e JEPSEN_TIME_LIMIT="$SECONDS_OF_WORKLOAD" \
   -e WORKLOAD="${WORKLOAD:-register}" jepsen \
   /opt/harness/test/v1/jepsen/singleton_driver_jepsen
+
+if [[ "${BASISDB_ENCRYPTION:-1}" == 1 ]]; then
+  kill "$KILLER" 2>/dev/null || true
+  KILLER=
+  "${COMPOSE[@]}" stop "${REPLICAS[@]}"
+  "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint python driver -c '
+import encryption
+count, failures = encryption.inspect(encryption.ROOT)
+if failures or not count:
+    raise SystemExit(f"encrypted files checked: {count}, failures: {failures}")
+print(f"verified {count} encrypted files")
+'
+fi

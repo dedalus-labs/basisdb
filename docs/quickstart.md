@@ -175,13 +175,15 @@ bdb init --cluster logs --host 10.0.0.1 --host 10.0.0.2 --host 10.0.0.3 --out ./
 ```
 
 ```text
+./logs/cluster.key
 ./logs/node-1.toml
 ./logs/node-2.toml
 ./logs/node-3.toml
 ./logs/tokens.toml
 ```
 
-Copy `node-<id>.toml` to the machine at that node's address and start it there. `tokens.toml`
+Securely copy `node-<id>.toml` and `cluster.key` together to each corresponding machine.
+Keep both private and start the node there. `tokens.toml`
 holds the client and admin tokens, and the configs keep only their digests. The directory is
 readable by its owner alone, and `bdb init` refuses a directory that already exists, so it never
 overwrites a cluster's tokens. One `--host` makes a single-node cluster. `--listen 0.0.0.0` binds
@@ -440,15 +442,19 @@ Set its transport's `tls.Config.RootCAs` and `tls.Config.Certificates` to verify
 node certificates and present the client identity. The constructor preserves
 HTTP client settings and adds bearer authentication to RPCs and watches.
 
+Both TLS listeners require TLS 1.3 and the hybrid X25519MLKEM768 group.
+Check that clients and proxies support this group before enabling mutual TLS.
+
 ## Encryption at rest
 
-Before starting a new cluster, generate one raw 32-byte key and make it
-available to every node through a mounted secret or a restricted key file:
+By default, `bdb init` writes a random 32-byte `cluster.key` with mode
+`0600` alongside the generated configs. Distribute the same key securely to
+each node. Use `bdb init --encryption off` to generate a plaintext cluster.
+Existing hand-written configurations without an encryption section still
+open plaintext stores. To opt out explicitly, put `encryption = "off"` at
+the top level before any TOML tables.
 
-```sh
-openssl rand -out cluster.key 32
-chmod 600 cluster.key
-```
+The generated configuration uses this key source.
 
 ```toml
 [encryption]
@@ -458,6 +464,13 @@ key_file = "cluster.key"
 The key path resolves relative to the configuration file. Keep the key outside
 both `storage.data_dir` and `storage.run_store_dir`, on storage separate from
 the database volumes. Keep the key available when restoring encrypted backups.
+
+For a standalone node with stable storage, replace `key_file` with
+`passphrase_file = "passphrase"`. Supply the exact passphrase bytes (including
+any trailing newline) in a restricted file outside the database. At open,
+Argon2id derives the key using a random 16-byte salt, 19 MiB of memory, two
+passes and one lane. Preserve the hidden `.basisdb-encryption` marker when
+backing up the directory. Switching key sources requires migration.
 
 This setting encrypts WAL segments, snapshots, sorted runs, manifests,
 columnar segments, catalogs, snapshot collection roots, and rollback-mode
@@ -474,10 +487,11 @@ plaintext migration, and external KMS providers are not implemented. The earlier
 CTR file representation cannot be opened by this format and requires rebuilding
 or explicitly migrating the data.
 
-Authentication rejects altered frames and records. It does not establish file
-freshness or bind a complete valid file to its expected place in a manifest.
-Whole-file substitution, rollback, and malicious truncation remain outside the
-protection offered by this change. WAL recovery retains its sector-based torn
+Encrypted manifests bind runs to their random file identities. Each replica
+derives a separate WAL key per range. A new segment authenticates the previous
+segment's identity and length, and compaction publishes the new WAL head before
+deleting retired segments. These checks cannot detect rollback of a complete
+valid store or removal of the newest suffix. WAL recovery retains its sector-based torn
 write rules, so an attacker who can write zeros can imitate an unwritten tail.
 Do not rely on this recovery policy to distinguish every malicious modification
 from a crash. Attackers must not control startup configuration, read process

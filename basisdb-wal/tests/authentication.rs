@@ -72,3 +72,49 @@ fn valid_records_cannot_move_to_another_offset_or_segment() {
     fs_err::rename(&path, dir.path().join("00000000000000000001.wal")).unwrap();
     assert!(Wal::open_encrypted(dir.path(), WalOptions::default(), key()).is_err());
 }
+
+#[test]
+fn a_replica_rejects_other_slots_ranges_and_substituted_segments() {
+    let options = WalOptions { segment_size: 512, ..WalOptions::default() };
+    let replica = key().for_replica(2, 3);
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    for root in [dir.path(), other.path()] {
+        let mut wal = Wal::open_encrypted(root, options.clone(), replica.clone()).unwrap();
+        for payload in 0..4 {
+            wal.append(RecordKind::new(1).unwrap(), [payload; 320]).unwrap();
+        }
+        wal.sync().unwrap();
+    }
+    for wrong in [key().for_replica(1, 3), key().for_replica(2, 4)] {
+        assert!(Wal::open_encrypted(dir.path(), options.clone(), wrong).is_err());
+    }
+    let segment = "00000000000000000001.wal";
+    fs_err::copy(other.path().join(segment), dir.path().join(segment)).unwrap();
+    assert!(matches!(
+        Wal::open_encrypted(dir.path(), options, replica),
+        Err(WalError::CorruptRecord { reason: Corruption::Authentication, .. })
+    ));
+}
+
+#[test]
+fn recovery_distinguishes_retired_files_from_a_missing_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = WalOptions { segment_size: 512, ..WalOptions::default() };
+    let mut wal = Wal::open_encrypted(dir.path(), options.clone(), key()).unwrap();
+    for payload in 0..4 {
+        wal.append(RecordKind::new(1).unwrap(), [payload; 320]).unwrap();
+    }
+    wal.sync().unwrap();
+    let old = dir.path().join("00000000000000000000.wal");
+    let bytes = fs_err::read(&old).unwrap();
+    assert_eq!(wal.drop_before(2).unwrap(), 2);
+    drop(wal);
+    fs_err::write(&old, bytes).unwrap();
+    let wal = Wal::open_encrypted(dir.path(), options.clone(), key()).unwrap();
+    assert!(!old.exists());
+    assert_eq!(wal.records().unwrap().collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
+    drop(wal);
+    fs_err::remove_file(dir.path().join("00000000000000000002.wal")).unwrap();
+    assert!(Wal::open_encrypted(dir.path(), options, key()).is_err());
+}

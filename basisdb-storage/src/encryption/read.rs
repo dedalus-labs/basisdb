@@ -58,7 +58,8 @@ impl EncryptedObject {
             async move { store.get_opts(path, options).await?.bytes().await }
         };
         let header = fetch(0..HEADER_LEN as u64).await?;
-        let cipher = AuthenticatedCipher::open(key, &header).map_err(error)?;
+        let cipher =
+            AuthenticatedCipher::open(&super::object_key(key, path)?, &header).map_err(error)?;
         let trailer = fetch(physical - TRAILER..physical).await?;
         let layout = Layout::open(&cipher, physical, &trailer).map_err(error)?;
         let mut meta = head.meta;
@@ -69,6 +70,10 @@ impl EncryptedObject {
     /// Metadata expressed in plaintext bytes, retaining the backing object's version.
     pub fn metadata(&self) -> &ObjectMeta {
         &self.meta
+    }
+
+    pub(crate) fn identity(&self) -> [u8; 16] {
+        self.cipher.id()
     }
 
     pub(crate) fn matches(&self, meta: &ObjectMeta) -> bool {

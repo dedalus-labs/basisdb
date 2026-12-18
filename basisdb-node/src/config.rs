@@ -176,6 +176,8 @@ impl NodeConfig {
             Path::new(self.storage.data_dir.as_str()).join(RANGES_DIR).join(range.to_string());
         let mut config = self.clone();
         config.durability = config.durability.with_key(config.encryption.as_ref());
+        config.encryption =
+            self.encryption.as_ref().map(|key| key.for_replica(self.slot.0, range.0));
         config.storage.data_dir = SharedString::from(dir.to_string_lossy().into_owned());
         config
     }

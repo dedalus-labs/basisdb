@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-use basisdb_crypto::{ClusterKey, LogFile};
+use basisdb_crypto::{ClusterKey, LogFile, Reader, Writer};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fs_err::{self as fs, File, OpenOptions};
@@ -23,7 +24,56 @@ pub(crate) fn recover(
     segment_size: u64,
     key: Option<&ClusterKey>,
 ) -> Result<(u64, u64)> {
-    let mut ids = segment_ids(dir)?;
+    let mut ids = sorted_ids(dir)?;
+    let anchor = dir.join("wal.head");
+    if anchor.try_exists().map_err(|e| WalError::io(anchor.clone(), e))? {
+        let key = key.ok_or_else(|| damaged(0))?;
+        let head = Reader::open(&anchor, Some(key)).map_err(|e| WalError::io(anchor.clone(), e))?;
+        let mut bytes = [0; 24];
+        if head.len() != 24 {
+            return Err(damaged(0));
+        }
+        head.read_exact_at(&mut bytes, 0).map_err(|e| WalError::io(anchor.clone(), e))?;
+        let oldest = u64::from_be_bytes(bytes[..8].try_into().map_err(|_| damaged(0))?);
+        let index = ids.binary_search(&oldest).map_err(|_| damaged(oldest))?;
+        let (identity, _) = identity_at(dir, oldest, key)?;
+        if bytes[8..] != identity {
+            return Err(damaged(oldest));
+        }
+        check_contiguous(&ids[index..])?;
+        // A crash may leave files whose retirement was already published.
+        for id in ids.drain(..index) {
+            let path = segment_path(dir, id);
+            fs::remove_file(&path).map_err(|e| WalError::io(path, e))?;
+        }
+        if index != 0 {
+            sync_dir(dir)?;
+        }
+    } else if let Some(key) = key {
+        // Only a fresh, empty first segment can predate its first anchor.
+        if !ids.is_empty()
+            && (ids.as_slice() != [0] || segment_len(dir, 0)? != basisdb_crypto::HEADER_LEN as u64)
+        {
+            return Err(damaged(0));
+        }
+        open_segment(dir, 0, Some(key))?;
+        sync_dir(dir)?;
+        publish_head(dir, 0, key)?;
+        ids = vec![0];
+    }
+    check_contiguous(&ids)?;
+    if let Some(key) = key {
+        let mut previous = None;
+        for &id in &ids {
+            let (identity, link) = identity_at(dir, id, key)?;
+            if let Some((parent, length)) = previous
+                && link != predecessor(id, parent, length)
+            {
+                return Err(damaged(id));
+            }
+            previous = Some((identity, segment_len(dir, id)?));
+        }
+    }
     if ids.is_empty() {
         let segment_id = 0;
         open_segment(dir, segment_id, key)?;
@@ -148,6 +198,12 @@ impl SegmentReader {
 }
 
 pub(crate) fn segment_ids(dir: &Path) -> Result<Vec<u64>> {
+    let ids = sorted_ids(dir)?;
+    check_contiguous(&ids)?;
+    Ok(ids)
+}
+
+pub(crate) fn sorted_ids(dir: &Path) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(dir).map_err(|source| WalError::io(dir.to_path_buf(), source))? {
         let entry = entry.map_err(|source| WalError::io(dir.to_path_buf(), source))?;
@@ -157,6 +213,10 @@ pub(crate) fn segment_ids(dir: &Path) -> Result<Vec<u64>> {
         }
     }
     ids.sort_unstable();
+    Ok(ids)
+}
+
+fn check_contiguous(ids: &[u64]) -> Result<()> {
     // Dropping segments starts at the oldest, so the ids left are contiguous from the first.
     for pair in ids.windows(2) {
         let expected = pair[0].checked_add(1).ok_or(WalError::SegmentIdExhausted)?;
@@ -164,11 +224,51 @@ pub(crate) fn segment_ids(dir: &Path) -> Result<Vec<u64>> {
             return Err(WalError::MissingSegment { expected, found: pair[1] });
         }
     }
-    Ok(ids)
+    Ok(())
 }
 
 pub(crate) fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
     dir.join(format!("{segment_id:020}.wal"))
+}
+
+fn damaged(segment_id: u64) -> WalError {
+    WalError::CorruptRecord {
+        lsn: Lsn { segment_id, offset: 0 },
+        reason: Corruption::Authentication,
+    }
+}
+
+fn identity_at(dir: &Path, id: u64, key: &ClusterKey) -> Result<([u8; 16], [u8; 32])> {
+    let path = segment_path(dir, id);
+    let file = LogFile::open(&path, Some(key)).map_err(|e| WalError::io(path, e))?;
+    let (identity, link) = file.identity().ok_or_else(|| damaged(id))?;
+    if link[..8] != id.to_be_bytes() {
+        return Err(damaged(id));
+    }
+    Ok((identity, link))
+}
+
+fn predecessor(id: u64, parent: [u8; 16], length: u64) -> [u8; 32] {
+    let mut link = [0; 32];
+    link[..8].copy_from_slice(&id.to_be_bytes());
+    link[8..24].copy_from_slice(&parent);
+    link[24..].copy_from_slice(&length.to_be_bytes());
+    link
+}
+
+/// Publish the retained prefix boundary before removing any sealed files.
+pub(crate) fn publish_head(dir: &Path, id: u64, key: &ClusterKey) -> Result<()> {
+    let (identity, _) = identity_at(dir, id, key)?;
+    let temp = dir.join("wal.head.tmp");
+    let write = || -> std::io::Result<()> {
+        let mut writer = Writer::create(&temp, Some(key))?;
+        writer.write_all(&id.to_be_bytes())?;
+        writer.write_all(&identity)?;
+        writer.finish()?.sync_all()?;
+        fs::rename(&temp, dir.join("wal.head"))
+    };
+    write().map_err(|e| WalError::io(temp, e))?;
+    sync_dir(dir)
 }
 
 pub(crate) fn open_segment(
@@ -180,7 +280,13 @@ pub(crate) fn open_segment(
     let file = if path.try_exists().map_err(|source| WalError::io(path.clone(), source))? {
         LogFile::open(&path, key)
     } else {
-        LogFile::create(&path, key)
+        let link = if let (Some(key), Some(parent)) = (key, segment_id.checked_sub(1)) {
+            let (identity, _) = identity_at(dir, parent, key)?;
+            predecessor(segment_id, identity, segment_len(dir, parent)?)
+        } else {
+            [0; 32]
+        };
+        LogFile::create_linked(&path, key, link)
     };
     file.map_err(|source| WalError::io(path, source))
 }
