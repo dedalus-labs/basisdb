@@ -189,7 +189,7 @@ async fn invariant_full_table_update_conflicts_with_insert() -> Result<()> {
     let (insert_sql, update_sql) = (insert_sql?, update_sql?);
     let racing =
         async { tokio::join!(execute(&insert, &insert_sql), execute(&update, &update_sql)) };
-    let (inserted, updated) = tokio::time::timeout(WAIT_LIMIT, racing).await?;
+    let (inserted, updated) = Box::pin(tokio::time::timeout(WAIT_LIMIT, racing)).await?;
     assert!(inserted.is_ok(), "{inserted:?}");
     let Err(refused) = updated else { bail!("both statements committed: {updated:?}") };
     assert_eq!("40001", refused.sqlstate(), "{refused}");

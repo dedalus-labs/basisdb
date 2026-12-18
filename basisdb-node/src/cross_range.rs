@@ -20,7 +20,9 @@ use dedalus_raft::{LogIndex, Term};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{KvApplyResult, KvCommand, KvEntry, KvState, conflict_error, storage_error};
-use crate::range::{RangeId, Ranges};
+#[cfg(test)]
+use crate::range::RangeId;
+use crate::range::Ranges;
 use crate::txn::TxnCommand;
 use crate::versioned::fragment_keys;
 
@@ -56,6 +58,8 @@ pub(crate) struct Decided {
     pub(crate) decision: Decision,
     /// Encoded local `TxnResponse` for a committed branch.
     pub(crate) response: Vec<u8>,
+    /// The original operation order survives later changes of ownership.
+    pub(crate) positions: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,6 +69,8 @@ pub(crate) struct State {
     pub(crate) decided: BTreeMap<TransactionId, Decided>,
     pub(crate) requests: BTreeMap<u64, RequestRecord>,
     pub(crate) certified: BTreeSet<TransactionId>,
+    /// Retain each retired participant's own reply even when both ranges voted.
+    pub(crate) inherited: BTreeMap<(u64, TransactionId), Decided>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +88,7 @@ pub(crate) enum Receipt {
     Aborted,
 }
 
+#[cfg(test)]
 pub(crate) fn participant(range: RangeId) -> Participant {
     Participant { range: range.0, generation: 1 }
 }
@@ -92,9 +99,19 @@ pub(crate) fn plan(
     transaction: &TxnCommand,
 ) -> Result<BTreeMap<Participant, Part>, ConnectError> {
     let mut parts = BTreeMap::<Participant, Part>::new();
+    let descriptors = ranges.descriptors();
+    if descriptors.is_empty() {
+        return Err(ConnectError::unavailable("range directory is not ready"));
+    }
+    let fragments = |keys: &KeyRange| {
+        let requested = basisdb_storage::Span::of(keys);
+        descriptors.iter().filter_map(move |d| d.span.clip(&requested).map(|part| (d, part)))
+    };
     for (index, compare) in transaction.txn.compares.iter().enumerate() {
-        for (range, span) in ranges.fragments(&compare.keys) {
-            let part = parts.entry(participant(range.id)).or_default();
+        for (range, span) in fragments(&compare.keys) {
+            let part = parts
+                .entry(Participant { range: range.id.0, generation: range.generation })
+                .or_default();
             let compare = Compare { keys: fragment_keys(span), ..compare.clone() };
             part.command.txn.compares.push(compare);
             part.compares.push(index);
@@ -106,9 +123,11 @@ pub(crate) fn plan(
     ] {
         for (index, (op, report)) in ops.iter().zip(reports).enumerate() {
             let keys = op.key_range();
-            let fragments = ranges.fragments(&keys);
+            let fragments = fragments(&keys);
             for (range, span) in fragments {
-                let part = parts.entry(participant(range.id)).or_default();
+                let part = parts
+                    .entry(Participant { range: range.id.0, generation: range.generation })
+                    .or_default();
                 let (ops, reports, positions) = if succeeded {
                     (&mut part.command.txn.success, &mut part.command.success, &mut part.success)
                 } else {
@@ -164,7 +183,7 @@ pub(crate) fn before(revision: Version, materialized: Version) -> Version {
 }
 
 pub(crate) fn admission_error(error: &AdmissionError) -> ConnectError {
-    ConnectError::invalid_argument(error.to_string())
+    ConnectError::invalid_argument(format!("{error}"))
 }
 
 impl Part {
@@ -182,7 +201,12 @@ impl Part {
 }
 
 impl KvState {
+    pub(crate) fn drained(&self) -> bool {
+        self.cross.admitted.pending_attempts().next().is_none() && self.cross.deferred.is_empty()
+    }
+
     pub(crate) fn retire_decisions(&mut self, watermark: Version) -> Result<(), ConnectError> {
+        self.cross.inherited.retain(|_, answer| answer.attempt.revision >= watermark);
         let certified = &mut self.cross.certified;
         let admitted = &mut self.cross.admitted;
         for (id, record) in self.cross.decided.extract_if(.., |id, record| {
@@ -408,8 +432,11 @@ impl KvState {
             }
             return Ok(KvApplyResult::Decided(decided.clone()));
         }
+        let mut positions = Vec::new();
         let response = if let Decision::Commit { succeeded } = decision {
-            let command = self.part_at(&attempt)?.branch(succeeded);
+            let part = self.part_at(&attempt)?;
+            positions.clone_from(if succeeded { &part.success } else { &part.failure });
+            let command = part.branch(succeeded);
             let KvApplyResult::Txn(mut response) =
                 self.apply_txn(attempt.revision, 0, 0, command, engine).await?
             else {
@@ -421,7 +448,7 @@ impl KvState {
             Vec::new()
         };
         self.cross.admitted.release(&attempt).map_err(|error| admission_error(&error))?;
-        let decided = Decided { attempt, decision, response };
+        let decided = Decided { attempt, decision, response, positions };
         self.cross.decided.insert(decided.attempt.id, decided.clone());
         Ok(KvApplyResult::Decided(decided))
     }

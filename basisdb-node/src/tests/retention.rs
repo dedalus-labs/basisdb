@@ -112,8 +112,10 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     driver.await??;
     drop(runtime);
 
+    // Leave time to measure the compacted checkpoint before another expiration
+    // tick adds unrelated Raft entries to the run directory.
     config.retention =
-        vec![RetentionPolicy { prefix: b"log/".to_vec(), retain_ms: 7 * DAY, period_ms: 20 }];
+        vec![RetentionPolicy { prefix: b"log/".to_vec(), retain_ms: 7 * DAY, period_ms: 2_000 }];
     let (ranges, runtime, state) = Ranges::open_first(&config).await?;
     let api = KvApi::new(ranges);
     let mut watch = api

@@ -39,6 +39,8 @@ mod image;
 mod incarnation;
 mod leader;
 mod listener;
+mod merges;
+mod meta_range;
 mod ranges;
 mod ready;
 mod recover;
@@ -322,6 +324,8 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             join: false,
             split_keys: Vec::new(),
             time: crate::TimeConfig::LogIndex,
+            online_merges: false,
+            merge_split_bytes: None,
             snapshot_entries: 8192,
             snapshot_catch_up_entries: 0,
             auth: crate::ClientAuth::Open,
@@ -390,6 +394,8 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         join: false,
         split_keys: Vec::new(),
         time: crate::TimeConfig::LogIndex,
+        online_merges: false,
+        merge_split_bytes: None,
         snapshot_entries: 8192,
         snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,

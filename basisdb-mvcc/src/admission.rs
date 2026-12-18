@@ -303,6 +303,11 @@ impl<E> Default for Deferred<E> {
 }
 
 impl<E> Deferred<E> {
+    /// A range may hand off ownership only after every queued operation applies.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn resolved_through<P>(&self, admitted: &Admissions<P>) -> Version {
         let pending = admitted
             .pending

@@ -105,6 +105,7 @@ pub(crate) enum RangeCall {
         receipt: Option<Receipt>,
     },
     Certify(Attempt),
+    HistoricalStatus(u64, Attempt),
 }
 
 #[derive(Serialize, Deserialize)]

@@ -14,11 +14,13 @@ mod calls;
 mod identity;
 mod inputs;
 mod io;
+mod merge;
 mod ready;
 mod retention;
-mod runs;
+pub(crate) mod runs;
 mod snapshot;
 pub(crate) mod snapshot_gc;
+pub(crate) mod split;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -84,6 +86,8 @@ pub(crate) enum RuntimeError {
     Incarnation(#[from] IncarnationError),
     #[error("moving unproven Raft state to {dir} failed")]
     Retire { dir: PathBuf, source: std::io::Error },
+    #[error("checking for pending admission at {dir} failed")]
+    PendingAdmission { dir: PathBuf, source: std::io::Error },
     #[error("snapshot at index {snapshot} is behind the Raft log's snapshot at index {log}")]
     SnapshotBehindLog { snapshot: LogIndex, log: LogIndex },
     #[error("Raft runtime previously failed")]
@@ -128,6 +132,7 @@ pub(crate) struct RaftRuntime {
     proposals: Histogram,
     /// Names each snapshot receive's own file.
     next_rx: AtomicU64,
+    topology_gate: tokio::sync::Semaphore,
 }
 
 impl RaftRuntime {
@@ -164,3 +169,7 @@ impl RaftRuntime {
         self.shared.failed.load(Ordering::Acquire)
     }
 }
+
+// Each admission takes one permit. A topology writer reserves the full set,
+// so new attempts get a retryable refusal as soon as a drain starts.
+const ADMISSION_PERMITS: u32 = 65_536;

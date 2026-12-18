@@ -177,14 +177,16 @@ impl Engine {
         let (held, doomed): (Vec<_>, Vec<_>) =
             self.retired.drain(..).partition(|run| Arc::strong_count(run) > 1);
         self.retired = held;
-        for run in &doomed {
-            delete(&*self.shared.store, run.location()).await?;
-        }
         let mut live: HashSet<Path> =
             self.retired.iter().map(|run| run.location().clone()).collect();
         live.extend(self.shared.view().runs.iter().map(|run| run.location().clone()));
         if let Some(path) = self.frozen.as_ref().and_then(|frozen| frozen.output.upgrade()) {
             live.insert((*path).clone());
+        }
+        for run in &doomed {
+            if !live.contains(run.location()) {
+                delete(&*self.shared.store, run.location()).await?;
+            }
         }
         let prefix = self.shared.root.clone().join(RUNS);
         let listed: Vec<_> = self

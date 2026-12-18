@@ -67,6 +67,16 @@ impl Fragments {
         self.0.is_empty()
     }
 
+    /// Clip the already-disjoint fragments without rebuilding their stacks.
+    pub(crate) fn restrict_to(&mut self, span: &Span) {
+        if self.measure().is_some_and(|bounds| bounds.intersect(span) != bounds) {
+            self.0.retain_mut(|fragment| {
+                fragment.span = fragment.span.intersect(span);
+                !fragment.span.is_empty()
+            });
+        }
+    }
+
     /// Every tombstone, one per fragment and revision.
     pub(crate) fn list(&self) -> impl Iterator<Item = (Span, Revision)> + '_ {
         self.0.iter().flat_map(|f| f.stack.iter().map(|revision| (f.span.clone(), *revision)))

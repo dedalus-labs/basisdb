@@ -63,6 +63,10 @@ impl SnapshotFile {
 }
 
 impl RaftRuntime {
+    pub(crate) fn durable_snapshot_index(&self) -> LogIndex {
+        *lock_std(&self.snapshot.index)
+    }
+
     /// Decode the received file and hand it to the Ready loop with the request. Raft decides
     /// whether to install it (Figure 5.3 step 8: reset the state machine from the snapshot).
     pub(crate) async fn install_snapshot(

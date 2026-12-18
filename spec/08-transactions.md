@@ -434,8 +434,20 @@ key is pending in both with one answer. A message to the parent returns the
 children's descriptors, the sender re-sends to each child, and their common
 answer is the parent's.
 
-**Merges.** The merged range takes the greater closed timestamp, the greater
-watermark, and the union of both ranges' records.
+**Merges.** Both ranges drain pending transactions and deferred entries before
+merging and must have equal watermarks. The destination closes the merge
+entry's timestamp above the source fence's closed timestamp. It preserves both
+ranges' protections, decided outcomes and merge decisions. When a session
+appears on both sides, keep its higher sequence with the corresponding request
+and reply.
+
+Retried writes and admissions carry their original attempt identity and
+timestamp, or a pre-send lower bound on the assigned timestamp for a
+single-range write. Resolve a stale route or fenced refusal through the same
+attempt's status before creating a new attempt. A successor answers from the
+inherited outcome when present. When the attempt lies below the watermark and
+the outcome is gone, return `Compacted` and preserve ambiguity. A forgotten
+attempt must never run again. Only a definitive refusal permits a new attempt.
 
 **Client disconnect.** The client receives an ambiguous result with the
 identity and resolves it through `Status` at any participant, which enforces

@@ -100,6 +100,14 @@ def swap_request(kvs: list[dict[str, str]]) -> dict[str, object] | None:
     }
 
 
+def report_deep_retry(details: dict[str, object]) -> None:
+    properties.sometimes(
+        int(details["losses"]) >= DEEP_RETRY,
+        "A cycle swap commits after ten compare losses",
+        details,
+    )
+
+
 class CycleRules:
     """The Cycle rules, mixed into the driver's state machine."""
 
@@ -114,9 +122,8 @@ class CycleRules:
         # Created now or before: the compare fails only once cycle/00 exists.
         self.ring_created = True
 
-    def swap(self, url: str, first: int, stall_ms: int, details: dict[str, object]) -> bool:
-        """Whether a swap starting at `first` commits, and `details` names the
-        replica its Txn went to."""
+    def swap(self, url: str, first: int, stall_ms: int, details: dict[str, object]) -> bool | None:
+        """Whether the swap commits, or None when its reads raced another swap."""
         self.create_ring(url)
         kvs = []
         node = first
@@ -125,7 +132,7 @@ class CycleRules:
             node = link(kvs[-1])[1]
         request = swap_request(kvs)
         if request is None:
-            return False
+            return None
         if CROSS_RANGE:
             details["spanned_ranges"] = len({link(kv)[0] // 16 for kv in kvs}) > 1
         time.sleep(stall_ms / 1000)
@@ -159,14 +166,11 @@ class CycleRules:
                         "A cycle swap commits across ranges",
                         details,
                     )
-                properties.sometimes(
-                    details["losses"] >= DEEP_RETRY,
-                    "A cycle swap commits after ten compare losses",
-                    details,
-                )
+                report_deep_retry(details)
                 return
-            details["losses"] += 1
-            properties.sometimes(True, "A cycle swap loses its compare", details)
+            if committed is False:
+                details["losses"] += 1
+                properties.sometimes(True, "A cycle swap loses its compare", details)
 
     @staticmethod
     def note_lost_outcome(start: int, error: Unavailable, details: dict[str, object]) -> None:

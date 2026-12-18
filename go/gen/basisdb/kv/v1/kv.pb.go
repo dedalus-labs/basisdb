@@ -1158,8 +1158,10 @@ type RangeStatus struct {
 	ClosedRevision uint64 `protobuf:"varint,12,opt,name=closed_revision,json=closedRevision,proto3" json:"closed_revision,omitempty"`
 	// Every key has a final answer at or below this timestamp.
 	ResolvedRevision uint64 `protobuf:"varint,13,opt,name=resolved_revision,json=resolvedRevision,proto3" json:"resolved_revision,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The committed directory generation, or zero until the directory is ready.
+	Generation    uint64 `protobuf:"varint,11,opt,name=generation,proto3" json:"generation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RangeStatus) Reset() {
@@ -1272,6 +1274,13 @@ func (x *RangeStatus) GetClosedRevision() uint64 {
 func (x *RangeStatus) GetResolvedRevision() uint64 {
 	if x != nil {
 		return x.ResolvedRevision
+	}
+	return 0
+}
+
+func (x *RangeStatus) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
 	}
 	return 0
 }
@@ -3545,6 +3554,121 @@ func (*JsonGuardFailed) Descriptor() ([]byte, []int) {
 	return file_basisdb_kv_v1_kv_proto_rawDescGZIP(), []int{46}
 }
 
+// A committed route for a span of the user keyspace.
+type RangeDescriptor struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	RangeId  uint64                 `protobuf:"varint,1,opt,name=range_id,json=rangeId,proto3" json:"range_id,omitempty"`
+	StartKey []byte                 `protobuf:"bytes,2,opt,name=start_key,json=startKey,proto3" json:"start_key,omitempty"`
+	// Empty for the range with no upper bound.
+	EndKey        []byte `protobuf:"bytes,3,opt,name=end_key,json=endKey,proto3" json:"end_key,omitempty"`
+	Generation    uint64 `protobuf:"varint,4,opt,name=generation,proto3" json:"generation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RangeDescriptor) Reset() {
+	*x = RangeDescriptor{}
+	mi := &file_basisdb_kv_v1_kv_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RangeDescriptor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RangeDescriptor) ProtoMessage() {}
+
+func (x *RangeDescriptor) ProtoReflect() protoreflect.Message {
+	mi := &file_basisdb_kv_v1_kv_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RangeDescriptor.ProtoReflect.Descriptor instead.
+func (*RangeDescriptor) Descriptor() ([]byte, []int) {
+	return file_basisdb_kv_v1_kv_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *RangeDescriptor) GetRangeId() uint64 {
+	if x != nil {
+		return x.RangeId
+	}
+	return 0
+}
+
+func (x *RangeDescriptor) GetStartKey() []byte {
+	if x != nil {
+		return x.StartKey
+	}
+	return nil
+}
+
+func (x *RangeDescriptor) GetEndKey() []byte {
+	if x != nil {
+		return x.EndKey
+	}
+	return nil
+}
+
+func (x *RangeDescriptor) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+// The server refused the request before applying it. Refresh its route.
+type RangeMismatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Current       *RangeDescriptor       `protobuf:"bytes,1,opt,name=current,proto3" json:"current,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RangeMismatch) Reset() {
+	*x = RangeMismatch{}
+	mi := &file_basisdb_kv_v1_kv_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RangeMismatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RangeMismatch) ProtoMessage() {}
+
+func (x *RangeMismatch) ProtoReflect() protoreflect.Message {
+	mi := &file_basisdb_kv_v1_kv_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RangeMismatch.ProtoReflect.Descriptor instead.
+func (*RangeMismatch) Descriptor() ([]byte, []int) {
+	return file_basisdb_kv_v1_kv_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *RangeMismatch) GetCurrent() *RangeDescriptor {
+	if x != nil {
+		return x.Current
+	}
+	return nil
+}
+
 var File_basisdb_kv_v1_kv_proto protoreflect.FileDescriptor
 
 const file_basisdb_kv_v1_kv_proto_rawDesc = "" +
@@ -3623,7 +3747,7 @@ const file_basisdb_kv_v1_kv_proto_rawDesc = "" +
 	"\x14compaction_watermark\x18\b \x01(\x04R\x13compactionWatermark\x12/\n" +
 	"\x13snapshots_installed\x18\t \x01(\x04R\x12snapshotsInstalled\x12\x1b\n" +
 	"\tuptime_ms\x18\n" +
-	" \x01(\x04R\buptimeMs\"\xb0\x03\n" +
+	" \x01(\x04R\buptimeMs\"\xd0\x03\n" +
 	"\vRangeStatus\x12\x19\n" +
 	"\brange_id\x18\x01 \x01(\x04R\arangeId\x12\x1b\n" +
 	"\tstart_key\x18\x02 \x01(\fR\bstartKey\x12\x17\n" +
@@ -3639,7 +3763,10 @@ const file_basisdb_kv_v1_kv_proto_rawDesc = "" +
 	"\x13snapshots_installed\x18\n" +
 	" \x01(\x04R\x12snapshotsInstalled\x12'\n" +
 	"\x0fclosed_revision\x18\f \x01(\x04R\x0eclosedRevision\x12+\n" +
-	"\x11resolved_revision\x18\r \x01(\x04R\x10resolvedRevision\"N\n" +
+	"\x11resolved_revision\x18\r \x01(\x04R\x10resolvedRevision\x12\x1e\n" +
+	"\n" +
+	"generation\x18\v \x01(\x04R\n" +
+	"generation\"N\n" +
 	"\x15ListNamespacesRequest\x12\x1f\n" +
 	"\vstart_after\x18\x01 \x01(\tR\n" +
 	"startAfter\x12\x14\n" +
@@ -3835,7 +3962,16 @@ const file_basisdb_kv_v1_kv_proto_rawDesc = "" +
 	"ValuePatch\x12\x0e\n" +
 	"\x02op\x18\x01 \x01(\rR\x02op\x12\x0e\n" +
 	"\x02at\x18\x02 \x01(\rR\x02at\"\x11\n" +
-	"\x0fJsonGuardFailed2\xd2\a\n" +
+	"\x0fJsonGuardFailed\"\x82\x01\n" +
+	"\x0fRangeDescriptor\x12\x19\n" +
+	"\brange_id\x18\x01 \x01(\x04R\arangeId\x12\x1b\n" +
+	"\tstart_key\x18\x02 \x01(\fR\bstartKey\x12\x17\n" +
+	"\aend_key\x18\x03 \x01(\fR\x06endKey\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x04 \x01(\x04R\n" +
+	"generation\"I\n" +
+	"\rRangeMismatch\x128\n" +
+	"\acurrent\x18\x01 \x01(\v2\x1e.basisdb.kv.v1.RangeDescriptorR\acurrent2\xd2\a\n" +
 	"\tKvService\x12`\n" +
 	"\x0fRegisterSession\x12%.basisdb.kv.v1.RegisterSessionRequest\x1a&.basisdb.kv.v1.RegisterSessionResponse\x12?\n" +
 	"\x04Head\x12\x1a.basisdb.kv.v1.HeadRequest\x1a\x1b.basisdb.kv.v1.HeadResponse\x12<\n" +
@@ -3865,7 +4001,7 @@ func file_basisdb_kv_v1_kv_proto_rawDescGZIP() []byte {
 }
 
 var file_basisdb_kv_v1_kv_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_basisdb_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 47)
+var file_basisdb_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 49)
 var file_basisdb_kv_v1_kv_proto_goTypes = []any{
 	(AtomicOp_Mutation)(0),               // 0: basisdb.kv.v1.AtomicOp.Mutation
 	(Compare_Result)(0),                  // 1: basisdb.kv.v1.Compare.Result
@@ -3919,16 +4055,18 @@ var file_basisdb_kv_v1_kv_proto_goTypes = []any{
 	(*JsonUpdate)(nil),                   // 49: basisdb.kv.v1.JsonUpdate
 	(*ValuePatch)(nil),                   // 50: basisdb.kv.v1.ValuePatch
 	(*JsonGuardFailed)(nil),              // 51: basisdb.kv.v1.JsonGuardFailed
-	(*TypedValue)(nil),                   // 52: basisdb.kv.v1.TypedValue
-	(*PathSegment)(nil),                  // 53: basisdb.kv.v1.PathSegment
+	(*RangeDescriptor)(nil),              // 52: basisdb.kv.v1.RangeDescriptor
+	(*RangeMismatch)(nil),                // 53: basisdb.kv.v1.RangeMismatch
+	(*TypedValue)(nil),                   // 54: basisdb.kv.v1.TypedValue
+	(*PathSegment)(nil),                  // 55: basisdb.kv.v1.PathSegment
 }
 var file_basisdb_kv_v1_kv_proto_depIdxs = []int32{
 	17, // 0: basisdb.kv.v1.StatusResponse.ranges:type_name -> basisdb.kv.v1.RangeStatus
 	19, // 1: basisdb.kv.v1.ListNamespacesResponse.namespaces:type_name -> basisdb.kv.v1.Namespace
 	8,  // 2: basisdb.kv.v1.ListResponse.entries:type_name -> basisdb.kv.v1.HeadResponse
-	52, // 3: basisdb.kv.v1.KeyValue.typed_value:type_name -> basisdb.kv.v1.TypedValue
+	54, // 3: basisdb.kv.v1.KeyValue.typed_value:type_name -> basisdb.kv.v1.TypedValue
 	23, // 4: basisdb.kv.v1.RangeResponse.kvs:type_name -> basisdb.kv.v1.KeyValue
-	52, // 5: basisdb.kv.v1.PutOp.typed_value:type_name -> basisdb.kv.v1.TypedValue
+	54, // 5: basisdb.kv.v1.PutOp.typed_value:type_name -> basisdb.kv.v1.TypedValue
 	47, // 6: basisdb.kv.v1.PutOp.key_ref:type_name -> basisdb.kv.v1.KeyRef
 	50, // 7: basisdb.kv.v1.PutOp.value_patch:type_name -> basisdb.kv.v1.ValuePatch
 	23, // 8: basisdb.kv.v1.PutOpResult.prev_kv:type_name -> basisdb.kv.v1.KeyValue
@@ -3937,8 +4075,8 @@ var file_basisdb_kv_v1_kv_proto_depIdxs = []int32{
 	49, // 11: basisdb.kv.v1.AtomicOp.json_update:type_name -> basisdb.kv.v1.JsonUpdate
 	1,  // 12: basisdb.kv.v1.Compare.result:type_name -> basisdb.kv.v1.Compare.Result
 	2,  // 13: basisdb.kv.v1.Compare.target:type_name -> basisdb.kv.v1.Compare.Target
-	53, // 14: basisdb.kv.v1.Compare.path:type_name -> basisdb.kv.v1.PathSegment
-	52, // 15: basisdb.kv.v1.Compare.typed_value:type_name -> basisdb.kv.v1.TypedValue
+	55, // 14: basisdb.kv.v1.Compare.path:type_name -> basisdb.kv.v1.PathSegment
+	54, // 15: basisdb.kv.v1.Compare.typed_value:type_name -> basisdb.kv.v1.TypedValue
 	24, // 16: basisdb.kv.v1.Op.request_range:type_name -> basisdb.kv.v1.RangeRequest
 	26, // 17: basisdb.kv.v1.Op.request_put:type_name -> basisdb.kv.v1.PutOp
 	28, // 18: basisdb.kv.v1.Op.request_delete_range:type_name -> basisdb.kv.v1.DeleteRangeOp
@@ -3956,37 +4094,38 @@ var file_basisdb_kv_v1_kv_proto_depIdxs = []int32{
 	38, // 30: basisdb.kv.v1.WatchResponse.events:type_name -> basisdb.kv.v1.Event
 	4,  // 31: basisdb.kv.v1.TransactionStatusResponse.state:type_name -> basisdb.kv.v1.TransactionStatusResponse.State
 	48, // 32: basisdb.kv.v1.JsonUpdate.checks:type_name -> basisdb.kv.v1.JsonCheck
-	5,  // 33: basisdb.kv.v1.KvService.RegisterSession:input_type -> basisdb.kv.v1.RegisterSessionRequest
-	7,  // 34: basisdb.kv.v1.KvService.Head:input_type -> basisdb.kv.v1.HeadRequest
-	9,  // 35: basisdb.kv.v1.KvService.Get:input_type -> basisdb.kv.v1.GetRequest
-	11, // 36: basisdb.kv.v1.KvService.Put:input_type -> basisdb.kv.v1.PutRequest
-	13, // 37: basisdb.kv.v1.KvService.Delete:input_type -> basisdb.kv.v1.DeleteRequest
-	15, // 38: basisdb.kv.v1.KvService.Status:input_type -> basisdb.kv.v1.StatusRequest
-	18, // 39: basisdb.kv.v1.KvService.ListNamespaces:input_type -> basisdb.kv.v1.ListNamespacesRequest
-	21, // 40: basisdb.kv.v1.KvService.List:input_type -> basisdb.kv.v1.ListRequest
-	24, // 41: basisdb.kv.v1.KvService.Range:input_type -> basisdb.kv.v1.RangeRequest
-	35, // 42: basisdb.kv.v1.KvService.Txn:input_type -> basisdb.kv.v1.TxnRequest
-	45, // 43: basisdb.kv.v1.KvService.TransactionStatus:input_type -> basisdb.kv.v1.TransactionStatusRequest
-	37, // 44: basisdb.kv.v1.KvService.Watch:input_type -> basisdb.kv.v1.WatchRequest
-	40, // 45: basisdb.kv.v1.KvService.Compact:input_type -> basisdb.kv.v1.CompactRequest
-	6,  // 46: basisdb.kv.v1.KvService.RegisterSession:output_type -> basisdb.kv.v1.RegisterSessionResponse
-	8,  // 47: basisdb.kv.v1.KvService.Head:output_type -> basisdb.kv.v1.HeadResponse
-	10, // 48: basisdb.kv.v1.KvService.Get:output_type -> basisdb.kv.v1.GetResponse
-	12, // 49: basisdb.kv.v1.KvService.Put:output_type -> basisdb.kv.v1.PutResponse
-	14, // 50: basisdb.kv.v1.KvService.Delete:output_type -> basisdb.kv.v1.DeleteResponse
-	16, // 51: basisdb.kv.v1.KvService.Status:output_type -> basisdb.kv.v1.StatusResponse
-	20, // 52: basisdb.kv.v1.KvService.ListNamespaces:output_type -> basisdb.kv.v1.ListNamespacesResponse
-	22, // 53: basisdb.kv.v1.KvService.List:output_type -> basisdb.kv.v1.ListResponse
-	25, // 54: basisdb.kv.v1.KvService.Range:output_type -> basisdb.kv.v1.RangeResponse
-	36, // 55: basisdb.kv.v1.KvService.Txn:output_type -> basisdb.kv.v1.TxnResponse
-	46, // 56: basisdb.kv.v1.KvService.TransactionStatus:output_type -> basisdb.kv.v1.TransactionStatusResponse
-	39, // 57: basisdb.kv.v1.KvService.Watch:output_type -> basisdb.kv.v1.WatchResponse
-	41, // 58: basisdb.kv.v1.KvService.Compact:output_type -> basisdb.kv.v1.CompactResponse
-	46, // [46:59] is the sub-list for method output_type
-	33, // [33:46] is the sub-list for method input_type
-	33, // [33:33] is the sub-list for extension type_name
-	33, // [33:33] is the sub-list for extension extendee
-	0,  // [0:33] is the sub-list for field type_name
+	52, // 33: basisdb.kv.v1.RangeMismatch.current:type_name -> basisdb.kv.v1.RangeDescriptor
+	5,  // 34: basisdb.kv.v1.KvService.RegisterSession:input_type -> basisdb.kv.v1.RegisterSessionRequest
+	7,  // 35: basisdb.kv.v1.KvService.Head:input_type -> basisdb.kv.v1.HeadRequest
+	9,  // 36: basisdb.kv.v1.KvService.Get:input_type -> basisdb.kv.v1.GetRequest
+	11, // 37: basisdb.kv.v1.KvService.Put:input_type -> basisdb.kv.v1.PutRequest
+	13, // 38: basisdb.kv.v1.KvService.Delete:input_type -> basisdb.kv.v1.DeleteRequest
+	15, // 39: basisdb.kv.v1.KvService.Status:input_type -> basisdb.kv.v1.StatusRequest
+	18, // 40: basisdb.kv.v1.KvService.ListNamespaces:input_type -> basisdb.kv.v1.ListNamespacesRequest
+	21, // 41: basisdb.kv.v1.KvService.List:input_type -> basisdb.kv.v1.ListRequest
+	24, // 42: basisdb.kv.v1.KvService.Range:input_type -> basisdb.kv.v1.RangeRequest
+	35, // 43: basisdb.kv.v1.KvService.Txn:input_type -> basisdb.kv.v1.TxnRequest
+	45, // 44: basisdb.kv.v1.KvService.TransactionStatus:input_type -> basisdb.kv.v1.TransactionStatusRequest
+	37, // 45: basisdb.kv.v1.KvService.Watch:input_type -> basisdb.kv.v1.WatchRequest
+	40, // 46: basisdb.kv.v1.KvService.Compact:input_type -> basisdb.kv.v1.CompactRequest
+	6,  // 47: basisdb.kv.v1.KvService.RegisterSession:output_type -> basisdb.kv.v1.RegisterSessionResponse
+	8,  // 48: basisdb.kv.v1.KvService.Head:output_type -> basisdb.kv.v1.HeadResponse
+	10, // 49: basisdb.kv.v1.KvService.Get:output_type -> basisdb.kv.v1.GetResponse
+	12, // 50: basisdb.kv.v1.KvService.Put:output_type -> basisdb.kv.v1.PutResponse
+	14, // 51: basisdb.kv.v1.KvService.Delete:output_type -> basisdb.kv.v1.DeleteResponse
+	16, // 52: basisdb.kv.v1.KvService.Status:output_type -> basisdb.kv.v1.StatusResponse
+	20, // 53: basisdb.kv.v1.KvService.ListNamespaces:output_type -> basisdb.kv.v1.ListNamespacesResponse
+	22, // 54: basisdb.kv.v1.KvService.List:output_type -> basisdb.kv.v1.ListResponse
+	25, // 55: basisdb.kv.v1.KvService.Range:output_type -> basisdb.kv.v1.RangeResponse
+	36, // 56: basisdb.kv.v1.KvService.Txn:output_type -> basisdb.kv.v1.TxnResponse
+	46, // 57: basisdb.kv.v1.KvService.TransactionStatus:output_type -> basisdb.kv.v1.TransactionStatusResponse
+	39, // 58: basisdb.kv.v1.KvService.Watch:output_type -> basisdb.kv.v1.WatchResponse
+	41, // 59: basisdb.kv.v1.KvService.Compact:output_type -> basisdb.kv.v1.CompactResponse
+	47, // [47:60] is the sub-list for method output_type
+	34, // [34:47] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_basisdb_kv_v1_kv_proto_init() }
@@ -4022,7 +4161,7 @@ func file_basisdb_kv_v1_kv_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_basisdb_kv_v1_kv_proto_rawDesc), len(file_basisdb_kv_v1_kv_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   47,
+			NumMessages:   49,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
