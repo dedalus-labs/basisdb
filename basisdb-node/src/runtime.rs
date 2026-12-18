@@ -147,6 +147,7 @@ impl RaftRuntime {
         Progress {
             leader_slot: status.leader.map(|leader| u64::from(MemberId::from(leader).slot().0)),
             is_leader: status.role == "leader",
+            term: status.term,
             commit: status.commit,
             applied: status.applied,
         }

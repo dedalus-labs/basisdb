@@ -45,7 +45,7 @@ struct Options {
     runs: Option<std::path::PathBuf>,
     retention: Vec<RetentionPolicy>,
     tls: Option<Arc<crate::TlsConfig>>,
-    time: crate::TimeConfig,
+    time: Option<crate::TimeConfig>,
     topology: bool,
     joining: bool,
 }
@@ -78,7 +78,7 @@ impl Cluster {
             &["m"],
             Options {
                 runs: Some(dir.join("runs")),
-                time: crate::TimeConfig::TestBounded,
+                time: Some(crate::TimeConfig::TestBounded),
                 ..Options::default()
             },
         )
@@ -94,7 +94,7 @@ impl Cluster {
             &["m"],
             Options {
                 runs: Some(dir.join("runs")),
-                time: crate::TimeConfig::TestBounded,
+                time: Some(crate::TimeConfig::TestBounded),
                 joining: true,
                 ..Options::default()
             },
@@ -224,7 +224,12 @@ impl Cluster {
                 durability: Durability::Stable,
                 join: id == 3,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
-                time: options.time,
+                time: match options.time {
+                    Some(crate::TimeConfig::TestBounded) if id == 1 => {
+                        crate::TimeConfig::TestSkew { offset_us: 3_000 }
+                    }
+                    other => other.unwrap_or(crate::TimeConfig::LogIndex),
+                },
                 online_merges: options.topology,
                 merge_split_bytes: options.topology.then_some(512 * 1024 * 1024),
                 snapshot_entries,

@@ -24,7 +24,7 @@ services:
     <<: *node
     networks:
       default: {ipv4_address: 10.237.0.12}
-    environment: {BASISDB_NODE: "2", BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
+    environment: {BASISDB_NODE: "2", BASISDB_CLOCK_SKEW_US: "${BASISDB_CLOCK_SKEW_US:-0}", BASISDB_CROSS_RANGE: "${BASISDB_CROSS_RANGE:-0}"}
     volumes: [./node-2.toml:/etc/basisdb.toml:ro, node-2:/data, knobs:/knobs:ro]
   node-3:
     <<: *node

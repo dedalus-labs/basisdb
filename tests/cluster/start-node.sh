@@ -29,9 +29,16 @@ until [[ -s "$KNOBS" ]]; do sleep 0.1; done
 if [[ "$CROSS_RANGE" == 1 ]]; then
   sed "s|^split_keys = .*|$SPLITS|" /etc/basisdb.toml > "$CONFIG"
   cat "$KNOBS" >> "$CONFIG"
-  printf '\n[time]\nmode = "test-bounded"\n' >> "$CONFIG"
 else
   cat /etc/basisdb.toml "$KNOBS" > "$CONFIG"
+fi
+
+# Run every workload with bounded time. Only the test binary accepts skew.
+if [[ "$BASISDB_NODE" == 2 && "${BASISDB_CLOCK_SKEW_US:-0}" != 0 ]]; then
+  [[ "$BASISDB_CLOCK_SKEW_US" =~ ^-?[1-9][0-9]{0,5}$ ]] || exit 2
+  printf '\n[time]\nmode = "test-skew"\noffset_us = %s\n' "$BASISDB_CLOCK_SKEW_US" >> "$CONFIG"
+else
+  printf '\n[time]\nmode = "test-bounded"\n' >> "$CONFIG"
 fi
 
 # Keep signal handling and the container's exit state with the node.

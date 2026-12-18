@@ -11,7 +11,6 @@ package basisdb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -35,6 +34,9 @@ raft_port = %d
 
 [storage]
 data_dir = %q
+
+[time]
+mode = "loopback"
 
 [durability]
 disk = "stable"
@@ -212,35 +214,19 @@ func TestClientRoutesEachKeyToItsRangeLeader(t *testing.T) {
 	}
 }
 
-// Witness: a transaction across the split key is refused whole with a
-// CrossRange detail naming both ranges, and writes neither key.
-func TestClientSurfacesCrossRangeRefusals(t *testing.T) {
+// Both sides of a distributed commit must expose the transaction's timestamp.
+func TestClientCrossRangeCommitTimestamp(t *testing.T) {
 	c := startCluster(t)
 	client, _ := New(c.urls, "")
 	ctx := context.Background()
-	_, err := client.Txn(ctx, &kvv1.TxnRequest{Success: []*kvv1.Op{put("apple", "a"), put("zebra", "z")}})
-	if connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Fatalf("want invalid_argument, got %v", err)
-	}
-	var connectErr *connect.Error
-	if !errors.As(err, &connectErr) {
-		t.Fatalf("not a Connect error: %v", err)
-	}
-	var ranges []uint64
-	for _, detail := range connectErr.Details() {
-		if value, err := detail.Value(); err == nil {
-			if cross, ok := value.(*kvv1.CrossRange); ok {
-				ranges = cross.GetRangeIds()
-			}
-		}
-	}
-	if fmt.Sprint(ranges) != "[1 2]" {
-		t.Fatalf("want CrossRange [1 2], got %v", ranges)
+	result, err := client.Txn(ctx, &kvv1.TxnRequest{Success: []*kvv1.Op{put("apple", "a"), put("zebra", "z")}})
+	if err != nil || !result.GetSucceeded() || result.GetRevision() == 0 {
+		t.Fatalf("cross-range commit: %v %v", result, err)
 	}
 	for _, key := range []string{"apple", "zebra"} {
-		read, err := client.Range(ctx, &kvv1.RangeRequest{Key: []byte(key)})
-		if err != nil || len(read.GetKvs()) != 0 {
-			t.Fatalf("%q after the refused txn: %v %v", key, read, err)
+		read, err := client.Range(ctx, &kvv1.RangeRequest{Key: []byte(key), Revision: result.GetRevision()})
+		if err != nil || len(read.GetKvs()) != 1 || read.GetKvs()[0].GetModRevision() != result.GetRevision() {
+			t.Fatalf("%q at commit revision %d: %v %v", key, result.GetRevision(), read, err)
 		}
 	}
 }

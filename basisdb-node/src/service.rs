@@ -66,7 +66,12 @@ impl KvApi {
 
 #[instrument(skip_all)]
 pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
-    let ranges = Arc::new(Ranges::open(&config).await?);
+    let ranges = Arc::new(Ranges::open(&config).await.map_err(|error| match error {
+        crate::range::RangeError::Runtime(crate::runtime::RuntimeError::Clock(clock)) => {
+            anyhow::Error::new(clock)
+        }
+        other => anyhow::Error::new(other),
+    })?);
     let api = Arc::new(KvApi::new(ranges.clone()));
     let client_app = kv_app(api.clone());
     let raft_app = raft_app(ranges.clone());

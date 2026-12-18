@@ -63,6 +63,9 @@ raft_port = {raft_port}
 [storage]
 data_dir = "{data}"
 
+[time]
+mode = "loopback"
+
 [durability]
 disk = "stable"
 
@@ -130,6 +133,7 @@ async fn invariant_readyz_waits_for_a_leader_and_metrics_need_the_token() -> Res
     for series in [
         r#"basisdb_range_applied_index{range="1"}"#,
         r#"basisdb_range_commit_index{range="1"}"#,
+        r#"basisdb_range_leader_term{range="1"}"#,
         r#"basisdb_range_is_leader{range="1"} 1"#,
     ] {
         assert!(metrics.contains(series), "{series} missing from:\n{metrics}");

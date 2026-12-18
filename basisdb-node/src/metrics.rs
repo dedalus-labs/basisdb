@@ -37,6 +37,7 @@ pub(crate) struct Progress {
     /// The configured node id of the range's leader, if one is known.
     pub(crate) leader_slot: Option<u64>,
     pub(crate) is_leader: bool,
+    pub(crate) term: dedalus_raft::Term,
     pub(crate) commit: LogIndex,
     pub(crate) applied: LogIndex,
 }
@@ -48,6 +49,7 @@ pub(crate) struct Metrics {
     committed: Family<RangeLabel, Gauge>,
     leader: Family<RangeLabel, Gauge>,
     is_leader: Family<RangeLabel, Gauge>,
+    leader_term: Family<RangeLabel, Gauge>,
     proposals: Family<RangeLabel, Histogram, fn() -> Histogram>,
 }
 
@@ -66,6 +68,12 @@ impl Metrics {
         let committed = Family::default();
         let leader = Family::default();
         let is_leader = Family::default();
+        let leader_term = Family::default();
+        registry.register(
+            "range_leader_term",
+            "Current term while this node leads the range, otherwise zero",
+            leader_term.clone(),
+        );
         let proposals = Family::new_with_constructor(proposal_histogram as fn() -> Histogram);
         registry.register("range_applied_index", "Last log index applied", applied.clone());
         registry.register(
@@ -88,7 +96,7 @@ impl Metrics {
             "Time from proposing a command to its result",
             proposals.clone(),
         );
-        Self { registry, applied, committed, leader, is_leader, proposals }
+        Self { registry, applied, committed, leader, is_leader, leader_term, proposals }
     }
 
     /// The latency histogram of `range`'s proposals.
@@ -101,6 +109,11 @@ impl Metrics {
         self.applied.get_or_create(&label).set(gauge(progress.applied));
         self.committed.get_or_create(&label).set(gauge(progress.commit));
         self.leader.get_or_create(&label).set(gauge(progress.leader_slot.unwrap_or(0)));
+        self.leader_term.get_or_create(&label).set(if progress.is_leader {
+            gauge(progress.term)
+        } else {
+            0
+        });
         self.is_leader.get_or_create(&label).set(i64::from(progress.is_leader));
     }
 }
@@ -126,6 +139,11 @@ pub(crate) async fn metrics(State(api): State<Arc<KvApi>>) -> Result<String, Sta
 /// that is not.
 pub(crate) async fn readyz(State(api): State<Arc<KvApi>>) -> (StatusCode, String) {
     let mut waiting = String::new();
+    if let Some(clock) = &api.ranges.first().runtime.clock
+        && let Err(error) = clock.bounds()
+    {
+        let _ = writeln!(waiting, "{error}");
+    }
     if api.ranges.generation(api.ranges.first()) == 0 {
         let _ = writeln!(waiting, "range directory is not ready");
     }

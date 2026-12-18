@@ -168,6 +168,14 @@ async fn bounds_and_peer_calls_survive_participant_leader_loss() -> Result<()> {
     let read = cluster.apis[gateway].range_at(range(b"a", b"\0", write.revision)).await?;
     assert_eq!(2, read.kvs.len());
     assert!(read.kvs.iter().all(|key| key.mod_revision == write.revision));
+    let next = cluster.apis[gateway]
+        .txn_apply(TxnRequest {
+            success: vec![put(b"a", b"after"), put(b"z", b"after")],
+            ..Default::default()
+        })
+        .await?;
+    assert!(next.succeeded);
+    assert!(next.revision > first.revision.max(second.revision));
     Ok(())
 }
 
@@ -356,6 +364,33 @@ async fn transfer_during_replica_replacement() -> Result<()> {
     let historical = api.range_at(range(b"a", b"zz", initial.revision)).await?;
     assert_eq!(historical.kvs.len(), 2);
     assert!(historical.kvs.iter().all(|kv| kv.value == [50]));
-    assert!(api.txn_apply(txn(61)).await?.succeeded);
+    let after = api.txn_apply(txn(61)).await?;
+    assert!(after.succeeded);
+    assert!(after.revision > initial.revision);
+    Ok(())
+}
+
+#[tokio::test]
+async fn distributed_startup_requires_a_bounded_provider() -> Result<()> {
+    use crate::clock::{Clock, ClockError};
+    let dir = tempfile::tempdir()?;
+    let mut config = test_config(dir.path());
+    config.time = crate::TimeConfig::default();
+    config.join = true;
+    assert!(matches!(Clock::open(&config), Err(ClockError::LocalNeedsStandalone)));
+    config.join = false;
+    config.peers.insert(crate::Slot(2), "127.0.0.1:19092".parse()?);
+    assert!(matches!(Clock::open(&config), Err(ClockError::LocalNeedsStandalone)));
+    config.time = crate::TimeConfig::Loopback;
+    assert!(Clock::open(&config)?.is_some());
+    config.listen = "0.0.0.0".parse()?;
+    assert!(matches!(Clock::open(&config), Err(ClockError::NonLoopback)));
+    config.time =
+        crate::TimeConfig::Ntp { address: "127.0.0.1:0".parse()?, max_uncertainty_us: 1000 };
+    let error = crate::launch(config).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ClockError>(),
+        Some(ClockError::Provider { provider: "ntp", .. })
+    ));
     Ok(())
 }

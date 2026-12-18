@@ -250,6 +250,7 @@ token. Every series carries a `range` label:
 
 | Metric | Meaning |
 |---|---|
+| `basisdb_range_leader_term` | The current term if this replica leads the range, otherwise zero. |
 | `basisdb_range_applied_index` | The last log index this node applied. |
 | `basisdb_range_commit_index` | The last log index this node knows committed. |
 | `basisdb_range_leader_slot` | The leader's node id, or 0 when none is known. |
@@ -623,8 +624,8 @@ $ curl -sS http://127.0.0.1:19090/basisdb.admin.v1.AdminService/Digest \
 ## Versioned KV
 
 `Range`, `Txn`, `Watch` and `Compact` follow etcd's v3 KV API, on the same keys as the v1 calls.
-Every write has a revision. In log-index mode it is the Raft log index of the entry that applied
-the write. In timestamp mode it is the commit timestamp shared by the transaction's participants.
+Every write has a revision, the commit timestamp shared by the transaction's participants.
+Treat it as an opaque integer. Raft log indexes track replication separately.
 A key keeps its
 `createRevision` (the write that created it since its last delete), its `modRevision` (the write that
 last changed it) and its `version` (writes since creation). A v1 key is the store key `namespace`,
@@ -691,13 +692,31 @@ A commit can be acknowledged while participants are still applying the
 branch. Reads at or after its revision wait for any overlapping writes to
 finish.
 
-For one replica with stable storage, set `[time]` and `mode = "local"`. For a
-cluster, configure a bounded provider on every replica before activating time
-revisions. The supported modes are `shared-memory` for ClockBound and `ntp`
-for chronyd. Both take `max_uncertainty_us`. The `ntp` mode also takes
-`address`, such as `127.0.0.1:323`. Upgrade all replicas before enabling
-timestamped entries. The default `log-index` mode retains range-local
-revisions and its cross-range refusal.
+A standalone replica with stable storage defaults to `mode = "local"`. Joining
+and multi-replica nodes require a bounded clock. Configure every host before
+starting the cluster. For example, with chronyd listening locally and a
+10 ms uncertainty limit, use
+
+```toml
+[time]
+mode = "ntp"
+address = "127.0.0.1:323"
+max_uncertainty_us = 10000
+```
+
+For ClockBound, use `mode = "shared-memory"` with the same uncertainty setting
+and omit `address`. Choose the limit for your deployment. A missing or unhealthy
+provider prevents startup. A write waits until the earliest possible time
+is strictly later than its commit timestamp. If the clock loses its bound,
+readiness fails and the node cannot acknowledge the write.
+
+For development only, `mode = "loopback"` assumes that all processes share
+one host clock within 1 ms. All listeners and peers must use loopback addresses.
+Never use this with tunnels to other hosts.
+
+When upgrading a log-index cluster, stop all replicas, upgrade them together
+and replace any `log-index` setting before restarting. Do not mix revision
+modes. Register new sessions after the upgrade.
 
 For example, add a split key to the existing `[cluster]` table and add this
 time configuration to a standalone node.

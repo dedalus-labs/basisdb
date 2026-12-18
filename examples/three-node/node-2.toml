@@ -7,6 +7,9 @@ raft_port = 19093
 [storage]
 data_dir = "./data/node-2"
 
+[time]
+mode = "loopback"
+
 [durability]
 disk = "stable"
 

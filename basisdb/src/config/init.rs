@@ -80,7 +80,15 @@ pub(crate) fn write_cluster(cluster: &NewCluster, out: &Path) -> Result<Vec<Path
         let file = ConfigFile {
             ranges: None,
             tls: None,
-            time: super::TimeConfig::default(),
+            time: if cluster.hosts.len() == 1 && !rollback {
+                super::TimeConfig::Local
+            } else if cluster.hosts.iter().all(IpAddr::is_loopback)
+                && cluster.listen.is_none_or(|ip| ip.is_loopback())
+            {
+                super::TimeConfig::Loopback
+            } else {
+                super::TimeConfig::SharedMemory { max_uncertainty_us: 10_000 }
+            },
             node: NodeSection {
                 id,
                 host: host.to_string(),

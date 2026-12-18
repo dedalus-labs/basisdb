@@ -106,6 +106,12 @@ impl RaftRuntime {
             return Err(RuntimeError::TimestampMode);
         }
         let node = RaftNode::restore(consensus, persistent);
+        if clock.as_ref().is_some_and(|clock| clock.is_local()) {
+            let membership = node.configuration();
+            if membership.voters().chain(membership.learners()).any(|id| id != member.node()) {
+                return Err(crate::clock::ClockError::LocalNeedsStandalone.into());
+            }
+        }
         let (inputs, receiver) = mpsc::channel();
         let reports = inputs.clone();
         transport.register(

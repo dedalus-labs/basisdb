@@ -11,6 +11,7 @@
 # Jepsen's verdict.
 #
 #   $1         Seconds of workload, default 60.
+#   BASISDB_CLOCK_SKEW_US   Signed offset on node 2, up to 100000 microseconds.
 #   BASISDB_TLS   Set to 1 to exercise mutual TLS on both node ports.
 #   BASISDB_TOPOLOGY   Set to 1 to run a delete-heavy split and merge workload
 #                      alongside Jepsen and require both topology changes.
@@ -25,7 +26,7 @@ readonly HERE
 
 readonly SECONDS_OF_WORKLOAD=${1:-60}
 # List-append exercises transactions across ranges. The register workload
-# still runs on the compatibility layout unless the caller overrides it.
+# uses the standard split layout unless the caller overrides it.
 if [[ "${WORKLOAD:-register}" == append ]]; then
   export BASISDB_CROSS_RANGE="${BASISDB_CROSS_RANGE:-1}"
 fi
@@ -70,6 +71,9 @@ cleanup() {
   if [[ -n "${KILLER:-}" ]]; then
     kill "$KILLER" 2>/dev/null || true
   fi
+  if [[ -n "${CLOCK_PID:-}" ]]; then
+    kill "$CLOCK_PID" 2>/dev/null || true
+  fi
   if [[ -n "${TOPOLOGY_PID:-}" ]]; then
     kill "$TOPOLOGY_PID" 2>/dev/null || true
   fi
@@ -100,6 +104,13 @@ if [[ "${BASISDB_TOPOLOGY:-0}" == 1 ]]; then
   readonly TOPOLOGY_PID=$!
 fi
 
+# Sample the same safety properties as the state machine during skew runs.
+if [[ "${BASISDB_CLOCK_SKEW_US:-0}" != 0 ]]; then
+  "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint python driver \
+    checks.py "$SECONDS_OF_WORKLOAD" &
+  readonly CLOCK_PID=$!
+fi
+
 # Run the same command the fault-injection harness runs.
 "${COMPOSE[@]}" exec -T -e JEPSEN_TIME_LIMIT="$SECONDS_OF_WORKLOAD" \
   -e WORKLOAD="${WORKLOAD:-register}" jepsen \
@@ -108,4 +119,7 @@ fi
 # Require progress from the companion workload as well as a valid Jepsen history.
 if [[ -n "${TOPOLOGY_PID:-}" ]]; then
   wait "$TOPOLOGY_PID"
+fi
+if [[ -n "${CLOCK_PID:-}" ]]; then
+  wait "$CLOCK_PID"
 fi
