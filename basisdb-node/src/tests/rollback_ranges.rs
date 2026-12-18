@@ -15,7 +15,7 @@ use object_store::memory::InMemory;
 
 use super::group::Group;
 use super::incarnation::{Running, copy_dir, rollback_configs, wait_for_voters};
-use super::wait_for_cluster_leader;
+use super::{until, wait_for_cluster_leader};
 use crate::command::{KvApplyResult, KvCommand};
 use crate::config::NodeConfig;
 use crate::incarnation::{MemberId, Slot};
@@ -26,9 +26,14 @@ use crate::v1::KvName;
 /// A key below the split, in range 1, and one above it, in range 2.
 const NAMESPACES: [&str; 2] = ["apple", "zebra"];
 
-fn split(mut configs: Vec<NodeConfig>) -> Vec<NodeConfig> {
+fn split(mut configs: Vec<NodeConfig>, backend: &crate::Backend) -> Vec<NodeConfig> {
     for config in &mut configs {
         config.split_keys = vec![b"m".to_vec()];
+        config.backend = backend.clone();
+        if backend.is_local() {
+            config.snapshot_entries = 2;
+            config.snapshot_catch_up_entries = 0;
+        }
     }
     configs
 }
@@ -65,7 +70,7 @@ async fn write(group: &Group, range: usize) -> Result<()> {
 async fn invariant_clean_shutdown_resumes_every_range() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (configs, sockets) = rollback_configs(dir.path(), &Arc::new(InMemory::new()), 1)?;
-    let config = split(configs).remove(0);
+    let config = split(configs, &crate::Backend::Disk).remove(0);
     let node = Running::boot(config.clone(), &sockets[0]).await?;
     for range in 0..2 {
         write(&Group::new(&[runtime(&node, range as u64 + 1)?], &[0]), range).await?;
@@ -93,9 +98,18 @@ async fn invariant_clean_shutdown_resumes_every_range() -> Result<()> {
 /// its old identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariant_rolled_back_member_rejoins_every_range() -> Result<()> {
+    rejoin(crate::Backend::Memory).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolled_back_volumes_recover_both_ranges_from_peers() -> Result<()> {
+    rejoin(crate::Backend::Disk).await
+}
+
+async fn rejoin(backend: crate::Backend) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (configs, sockets) = rollback_configs(dir.path(), &Arc::new(InMemory::new()), 3)?;
-    let configs = split(configs);
+    let configs = split(configs, &backend);
     let mut nodes = Vec::new();
     for (config, sockets) in configs.iter().zip(&sockets) {
         nodes.push(Some(Running::boot(config.clone(), sockets).await?));
@@ -108,6 +122,13 @@ async fn invariant_rolled_back_member_rejoins_every_range() -> Result<()> {
         let runtimes =
             nodes.iter().flatten().map(|node| runtime(node, id)).collect::<Result<Vec<_>>>()?;
         write(&Group::new(&runtimes, &all), range).await?;
+        if backend.is_local() {
+            let voters: Vec<_> = runtimes.iter().map(AsRef::as_ref).collect();
+            until(&voters, || async {
+                Ok(voters.iter().all(|r| r.status().borrow().snapshot_index > 0))
+            })
+            .await?;
+        }
         ranges.push(runtimes);
     }
 
@@ -130,6 +151,13 @@ async fn invariant_rolled_back_member_rejoins_every_range() -> Result<()> {
         assert_eq!(MemberId::new(slot, 2), runtime(&rejoined, id)?.member(), "range {id}");
         let group = Group::new(runtimes, &survivors);
         wait_for_voters(group.runtime(group.leader().await?), &expected).await?;
+        let Some(hosted) = rejoined.ranges.get(RangeId(id)) else { bail!("missing range {id}") };
+        let name = KvName::new(NAMESPACES[range], "key")?;
+        until(&[&hosted.runtime], || async {
+            let state = hosted.state.read().await;
+            Ok(state.record(&name).await?.is_some_and(|record| record.body == b"ripe"))
+        })
+        .await?;
     }
     drop(rejoined.stop().await?);
     for node in nodes.into_iter().flatten() {

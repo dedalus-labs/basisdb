@@ -621,3 +621,26 @@ fn decode_chunked(mut body: &str) -> Result<String> {
         body = &rest[len + 2..];
     }
 }
+
+#[tokio::test]
+async fn wal_only_node_rejects_backend_changes_before_replay() -> Result<()> {
+    use crate::Backend;
+    use crate::backend::BackendError;
+    use crate::range::RangeError;
+
+    let dir = tempfile::tempdir()?;
+    for backend in [Backend::Disk, Backend::Memory, Backend::Shared(dir.path().join("shared"))] {
+        let home = tempfile::tempdir_in(dir.path())?;
+        let mut config = test_config(home.path());
+        config.backend = backend.clone();
+        drop(Ranges::open(&config).await?);
+        config.backend = if backend == Backend::Disk { Backend::Memory } else { Backend::Disk };
+        assert!(matches!(
+            Ranges::open(&config).await,
+            Err(RangeError::Backend(BackendError::Mismatch { .. }))
+        ));
+        config.backend = backend;
+        drop(Ranges::open(&config).await?);
+    }
+    Ok(())
+}
