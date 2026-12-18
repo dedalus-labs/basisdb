@@ -81,6 +81,16 @@ pub enum Error {
     CheckpointOutOfDate { through: Revision, applied: Revision },
     #[error("The received checkpoint precedes the engine's applied revision or watermark.")]
     StaleCheckpoint,
+    #[error("A merge requires adjacent ranges, with every run restricted to its source span.")]
+    MergeSpans,
+    #[error(
+        "The destination must flush through its applied revision before absorbing a checkpoint."
+    )]
+    MergeUnflushed,
+    #[error("The merge revision must exceed both checkpoints' applied revisions.")]
+    MergeRevision,
+    #[error("The merge requires the same watermark on both checkpoints.")]
+    MergeWatermark,
     #[error("A flush through revision {through} is already pending.")]
     FlushPending { through: Revision },
     #[error("The written flush does not belong to this engine's pending flush.")]

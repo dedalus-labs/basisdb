@@ -100,8 +100,15 @@ async fn invariant_readyz_waits_for_a_leader_and_metrics_need_the_token() -> Res
     let mut nodes = Nodes(vec![start(dir.path(), 1, client_port, raft_port)?]);
 
     // Alone, the node serves its API but can never elect.
-    let alone = wait_for(|| call(first, "GET", "/readyz", None, "")).await?;
-    assert_eq!((503, "range 1: no leader is known\n".to_owned()), alone);
+    let (status, body) = wait_for(|| call(first, "GET", "/readyz", None, "")).await?;
+    assert_eq!(503, status, "{body}");
+    for reason in [
+        "range directory is not ready",
+        "range 0: no leader is known",
+        "range 1: no leader is known",
+    ] {
+        assert!(body.lines().any(|line| line == reason), "{reason} missing from:\n{body}");
+    }
 
     for id in 2..=3 {
         nodes.0.push(start(dir.path(), id, client_port, raft_port)?);
@@ -177,13 +184,17 @@ async fn wait_for_leader(port: u16) -> Result<(&'static str, u16)> {
                 Some(CLIENT_TOKEN),
                 "{}",
             );
-            if status.is_ok_and(|(_, body)| body.contains(r#""mode":"leader""#)) {
+            // The first node's readiness does not cover another leader.
+            // Election can precede installation of its local range directory.
+            if status.is_ok_and(|(code, body)| code == 200 && body.contains(r#""mode":"leader""#))
+                && call((host, port), "GET", "/readyz", None, "")?.0 == 200
+            {
                 return Ok((host, port));
             }
         }
         sleep(WAIT).await;
     }
-    Err("no node became the leader".into())
+    Err("no leader became ready".into())
 }
 
 /// One request over a fresh HTTP/1.1 connection, returning its status and body.

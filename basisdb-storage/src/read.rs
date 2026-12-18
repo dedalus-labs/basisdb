@@ -89,7 +89,7 @@ impl View {
         }
         for run in &self.runs {
             let (oldest, newest) = run.file.timestamps;
-            if oldest > at {
+            if oldest > at || !run.file.keys.contains(user_key) {
                 continue;
             }
             hidden = hidden.max(run.cover(user_key, at).await?);
@@ -175,6 +175,8 @@ enum Cursor {
     },
     Run {
         run: Arc<Run>,
+        start: Vec<u8>,
+        end: Option<Vec<u8>>,
         block: usize,
         entry: usize,
         head: Option<(Vec<u8>, Vec<u8>)>,
@@ -213,9 +215,9 @@ impl Cursor {
                     None => None,
                 };
             }
-            Cursor::Run { run, block, entry, head } => {
+            Cursor::Run { run, end, block, entry, head, .. } => {
                 *entry += 1;
-                *head = step_run(run, block, entry, end).await?;
+                *head = step_run(run, block, entry, end.as_deref()).await?;
             }
             Cursor::Sequential { scan, block, entry, .. } => {
                 *entry += 1;
@@ -233,12 +235,12 @@ async fn step_run(
     run: &Run,
     block: &mut usize,
     entry: &mut usize,
-    end: Option<&Vec<u8>>,
+    end: Option<&[u8]>,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, Error> {
     while *block < run.count_blocks().await? {
         let decoded = run.read_block(*block).await?;
         if let Some(found) = decoded.entries.get(*entry) {
-            if end.is_some_and(|end| found.0 >= *end) {
+            if end.is_some_and(|end| found.0.as_slice() >= end) {
                 return Ok(None);
             }
             return Ok(Some(found.clone()));
@@ -267,8 +269,20 @@ impl Merged {
             .map(|memtable| Cursor::Memtable { memtable: memtable.clone(), head: None })
             .collect();
         for run in &view.runs {
-            if run.file.timestamps.0 <= at && run.file.keys.overlaps(span) {
-                cursors.push(Cursor::Run { run: run.clone(), block: 0, entry: 0, head: None });
+            if run.file.timestamps.0 <= at {
+                let window = run.file.keys.intersect(span);
+                if window.is_empty() {
+                    continue;
+                }
+                let (start, end) = window.to_stored();
+                cursors.push(Cursor::Run {
+                    run: run.clone(),
+                    start,
+                    end,
+                    block: 0,
+                    entry: 0,
+                    head: None,
+                });
             }
         }
         Merged { cursors, start, end, at, started: false }
@@ -294,12 +308,12 @@ impl Merged {
                 Cursor::Memtable { memtable, head } => {
                     *head = memtable.next(Bound::Included(&self.start), self.end.as_ref());
                 }
-                Cursor::Run { run, block, entry, head } => {
-                    *block = run.find_block(&self.start).await?;
+                Cursor::Run { run, start, end, block, entry, head } => {
+                    *block = run.find_block(start).await?;
                     if *block < run.count_blocks().await? {
-                        *entry = run.read_block(*block).await?.seek(&self.start);
+                        *entry = run.read_block(*block).await?.seek(start);
                     }
-                    *head = step_run(run, block, entry, self.end.as_ref()).await?;
+                    *head = step_run(run, block, entry, end.as_deref()).await?;
                 }
                 Cursor::Sequential { scan, block, entry, .. } => {
                     *block = scan.next().await?;

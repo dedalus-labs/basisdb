@@ -13,6 +13,26 @@ from kv import Unavailable
 from liveness import LivenessRules, Members
 
 
+class ClusterReadiness(unittest.TestCase):
+    def test_waits_for_voters_before_the_joining_node_has_a_directory(self) -> None:
+        from workload import wait_for_cluster
+
+        with (
+            patch("workload.replicas", return_value=["one", "two", "three", "joining"]),
+            patch("workload.rpc", side_effect=[Unavailable("starting"), {}, {}, {}]) as rpc,
+            patch("workload.time.sleep") as sleep,
+            patch("workload.leader", return_value="one"),
+            patch("workload.read") as read,
+        ):
+            wait_for_cluster()
+        sleep.assert_called_once()
+        self.assertEqual(
+            rpc.call_args_list,
+            [call(node, "Status", {}) for node in ("one", "one", "two", "three")],
+        )
+        read.assert_called_once_with("one", "readiness-check")
+
+
 class MembershipRecovery(unittest.TestCase):
     def check(self, replies: list[object], attempts: int) -> tuple[object, ...]:
         with (

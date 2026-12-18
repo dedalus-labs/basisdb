@@ -79,6 +79,8 @@ pub(crate) struct Batch {
     pub(crate) through: LogIndex,
     pub(crate) meta: SnapshotMeta,
     pub(crate) leading: bool,
+    pub(crate) topology_positions:
+        std::collections::BTreeMap<LogIndex, (SnapshotMeta, SnapshotMeta)>,
 }
 
 /// The loop's effects on the world, so a simulator can stand in for disk and network.
@@ -405,7 +407,7 @@ impl<I: Io> Ready<I> {
         if through <= self.handed {
             return;
         }
-        let entries = self
+        let entries: Vec<_> = self
             .node
             .persistent()
             .log
@@ -416,10 +418,26 @@ impl<I: Io> Ready<I> {
                 EntryPayload::Config(_) | EntryPayload::Noop => None,
             })
             .collect();
+        let topology_positions = entries
+            .iter()
+            .filter(|(_, _, command)| crate::command::KvEntry::topology_checkpoint(&command.0))
+            .map(|(index, _, _)| {
+                (
+                    *index,
+                    (self.node.snapshot_meta_at(index - 1), self.node.snapshot_meta_at(*index)),
+                )
+            })
+            .collect();
         self.handed = through;
         let meta = self.node.snapshot_meta_at(through);
         let leading = self.node.is_leader();
-        self.io.hand(Applying::Apply(Batch { entries, through, meta, leading }));
+        self.io.hand(Applying::Apply(Batch {
+            entries,
+            through,
+            meta,
+            leading,
+            topology_positions,
+        }));
     }
 
     fn start_reads(&mut self) {

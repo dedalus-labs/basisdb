@@ -55,7 +55,7 @@ pub(crate) struct TxnCommand {
 
 impl TxnCommand {
     /// Every key the transaction compares, reads or writes, as ranges.
-    fn key_ranges(&self) -> Vec<KeyRange> {
+    pub(crate) fn key_ranges(&self) -> Vec<KeyRange> {
         let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {
             Op::Put { key, .. }
             | Op::Atomic { key, .. }
@@ -349,12 +349,22 @@ fn json_update(
 
 impl KvApi {
     pub(crate) async fn txn_apply(&self, request: TxnRequest) -> Result<TxnResponse, ConnectError> {
+        self.txn_routed(request, None).await
+    }
+
+    pub(crate) async fn txn_routed(
+        &self,
+        request: TxnRequest,
+        hint: Option<crate::directory::RouteHint>,
+    ) -> Result<TxnResponse, ConnectError> {
         if request.client_id != 0 || request.sequence != 0 {
             validate_mutation_request(request.client_id, request.sequence)?;
         }
         let (txn, put_bytes) = admit(&request)?;
         let range = self.ranges.for_keys(&txn.key_ranges())?;
-        admit_puts(range, put_bytes).await?;
+        self.ranges.check_route(&range, hint)?;
+        self.ranges.check_committed_route(&range, &*range.state.read().await)?;
+        admit_puts(&range, put_bytes).await?;
         let command =
             KvCommand::Txn { client_id: request.client_id, sequence: request.sequence, txn };
         match range.runtime.propose(command).await? {
