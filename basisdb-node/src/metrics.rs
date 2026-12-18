@@ -148,8 +148,14 @@ pub(crate) async fn readyz(State(api): State<Arc<KvApi>>) -> (StatusCode, String
     }
     if let Some(meta) = api.ranges.meta() {
         let progress = meta.runtime.progress();
-        if progress.leader_slot.is_none() || progress.applied < progress.commit {
-            let _ = writeln!(waiting, "range zero: metadata is not ready");
+        if progress.leader_slot.is_none() {
+            let _ = writeln!(waiting, "range 0: no leader is known");
+        } else if progress.applied < progress.commit {
+            let _ = writeln!(
+                waiting,
+                "range 0: applied {} of {} committed",
+                progress.applied, progress.commit
+            );
         }
     }
     if waiting.is_empty() {
