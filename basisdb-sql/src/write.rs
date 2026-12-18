@@ -58,7 +58,7 @@ pub(crate) struct Batch {
 impl Default for Batch {
     fn default() -> Self {
         Self {
-            timestamp: chrono::Utc::now().timestamp_micros(),
+            timestamp: crate::time::now_micros(),
             compares: Vec::new(),
             compared: BTreeSet::new(),
             changes: BTreeMap::new(),

@@ -335,17 +335,11 @@ fn assignment(desc: &TableDesc, index: usize, value: LExpr) -> Result<LExpr, Sql
                 hex::decode(s.strip_prefix("\\x").ok_or_else(invalid)?).map_err(|_| invalid())?,
             )),
             LType::Timestamptz => {
-                let time = chrono::DateTime::parse_from_rfc3339(s)
-                    .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z"))
-                    .map_err(|_| invalid())?;
-                Some(Literal::Timestamp(time.timestamp_micros()))
+                Some(Literal::Timestamp(crate::time::parse_timestamptz(s).ok_or_else(invalid)?))
             }
-            LType::Timestamp => Some(Literal::Timestamp(
-                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
-                    .map_err(|_| invalid())?
-                    .and_utc()
-                    .timestamp_micros(),
-            )),
+            LType::Timestamp => {
+                Some(Literal::Timestamp(crate::time::parse_timestamp(s).ok_or_else(invalid)?))
+            }
             _ => None,
         };
         if let Some(literal) = literal {

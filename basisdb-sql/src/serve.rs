@@ -369,14 +369,8 @@ fn encode(
                 Value::Int(n)
                     if matches!(*field.datatype(), Type::TIMESTAMP | Type::TIMESTAMPTZ) =>
                 {
-                    let dt = chrono::DateTime::from_timestamp_micros(*n)
-                        .ok_or_else(|| RowError::Overflow("timestamp".into()))?;
-                    let fmt = if *field.datatype() == Type::TIMESTAMPTZ {
-                        "%Y-%m-%d %H:%M:%S%.6f+00"
-                    } else {
-                        "%Y-%m-%d %H:%M:%S%.6f"
-                    };
-                    encoder.encode_field(&dt.format(fmt).to_string())?;
+                    let zone = *field.datatype() == Type::TIMESTAMPTZ;
+                    encoder.encode_field(&crate::time::format(*n, zone))?;
                 }
                 Value::Int(n) => encoder.encode_field(n)?,
                 Value::Float(x) => encoder.encode_field(&x.get())?,

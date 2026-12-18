@@ -21,6 +21,7 @@ pub mod rows;
 mod schema;
 pub mod serve;
 pub mod session;
+mod time;
 mod write;
 
 use basisdb_columnar::plan::Plan;

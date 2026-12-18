@@ -527,7 +527,6 @@ dependencies = [
  "basisdb-columnar",
  "basisdb-mvcc",
  "bigdecimal",
- "chrono",
  "clap",
  "futures",
  "hex",

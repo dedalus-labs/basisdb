@@ -32,7 +32,7 @@ pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<TableSchema>;
 
 /// Binds `statement`, resolving the tables it names through `lookup`.
 pub fn bind(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlError> {
-    START.sync_scope(chrono::Utc::now().timestamp_micros(), || bind_scoped(statement, lookup))
+    START.sync_scope(crate::time::now_micros(), || bind_scoped(statement, lookup))
 }
 
 pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<Command, SqlError> {
