@@ -50,7 +50,7 @@ pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<C
         None => None,
     };
     match statement {
-        Statement::Query(query) => query::bind(query, lookup).map(Command::Query),
+        Statement::Query(query) => query::statement(query, lookup).map(Command::Query),
         Statement::Explain { .. } => crate::explain::bind(statement, lookup),
         Statement::CreateTable(create) => ddl::create(create),
         Statement::Drop { .. } => ddl::drop(statement),

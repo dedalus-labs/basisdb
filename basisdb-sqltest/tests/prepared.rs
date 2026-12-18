@@ -100,6 +100,35 @@ async fn invariant_prepared_writes_obey_the_open_transaction() -> TestResult<()>
     Ok(())
 }
 
+/// An optimistic read cannot emulate blocking policies or nested row locks.
+#[tokio::test]
+async fn invariant_refuse_unsupported_row_locks_on_both_protocols() -> TestResult<()> {
+    let client = connect().await?;
+    client.batch_execute("CREATE TABLE items (id INTEGER PRIMARY KEY)").await?;
+    for sql in [
+        "SELECT id FROM items FOR SHARE",
+        "SELECT id FROM items FOR UPDATE OF items",
+        "SELECT id FROM items FOR UPDATE NOWAIT",
+        "SELECT id FROM items FOR UPDATE SKIP LOCKED",
+        "SELECT id FROM (SELECT id FROM items FOR UPDATE) AS locked",
+    ] {
+        let Err(parse) = client.prepare(sql).await else {
+            return Err(format!("prepared unsupported query {sql}").into());
+        };
+        let Err(simple) = client.batch_execute(sql).await else {
+            return Err(format!("executed unsupported query {sql}").into());
+        };
+        for error in [parse, simple] {
+            assert_eq!(
+                error.code(),
+                Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A changed result contract must be refused before an autocommit writes.
 #[tokio::test]
 async fn invariant_stale_returning_type_cannot_commit() -> TestResult<()> {

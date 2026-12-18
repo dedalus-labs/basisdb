@@ -13,7 +13,7 @@ use std::ops::ControlFlow;
 
 use pgwire::api::results::{Response, Tag};
 use pgwire::api::{ClientInfo, portal::Format};
-use sqlparser::ast::{Expr, LockClause, LockType, SelectItem, Set, SetExpr, Statement};
+use sqlparser::ast::{Expr, SelectItem, Set, SetExpr, Statement};
 
 use super::{Catalog, Kv, ServeError, response};
 use crate::kv::Pinned;
@@ -63,7 +63,7 @@ impl Transaction {
         &mut self,
         db: &(impl Catalog + Kv),
         client: &(impl ClientInfo + Sync),
-        mut statement: Statement,
+        statement: Statement,
         format: &Format,
     ) -> Result<Response, ServeError> {
         match &statement {
@@ -104,7 +104,6 @@ impl Transaction {
             self.lock(lock)?;
             return Ok(Response::Execution(Tag::new("LOCK TABLE")));
         }
-        bind_lock(&mut statement)?;
         if setting_call(&statement) {
             use crate::settings::{PENDING, Pending};
             let pending = Pending {
@@ -179,22 +178,6 @@ impl Transaction {
         };
         Ok(Response::TransactionEnd(Tag::new(tag)))
     }
-}
-
-/// An update lock uses optimistic validation of the pinned reads.
-fn bind_lock(statement: &mut Statement) -> Result<(), ServeError> {
-    if let Statement::Query(query) = statement
-        && !query.locks.is_empty()
-    {
-        if !matches!(
-            query.locks.as_slice(),
-            [LockClause { lock_type: LockType::Update, of: None, nonblock: None }]
-        ) {
-            return Err(RowError::Unsupported("this row locking clause".into()).into());
-        }
-        query.locks.clear();
-    }
-    Ok(())
 }
 
 /// Only an explicit top-level setting projection can publish an effect.
