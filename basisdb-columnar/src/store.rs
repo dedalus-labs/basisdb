@@ -200,6 +200,10 @@ impl SegmentFile {
         &self.keys
     }
 
+    pub(crate) fn bounds(&self, path: &[String], batch: usize) -> Option<&[(i64, i64)]> {
+        self.reader.bounds(&crate::segment::column_name(path, ScalarType::Int), batch)
+    }
+
     pub(crate) fn batch_order(&self, index: usize) -> Order {
         let start = index * BATCH_ROWS;
         self.order.slice(&(start..self.reader.rows().min(start + BATCH_ROWS)))
