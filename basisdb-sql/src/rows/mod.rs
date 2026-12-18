@@ -36,6 +36,9 @@ pub enum RowError {
     /// A scalar subquery returned more than one row.
     #[error("More than one row returned by a subquery used as an expression.")]
     Cardinality,
+    /// One `INSERT ... ON CONFLICT DO UPDATE` proposed the same key twice.
+    #[error("ON CONFLICT DO UPDATE cannot affect row {0} a second time.")]
+    ConflictTwice(String),
     #[error("The value of {0} is out of range for type bigint.")]
     Overflow(String),
     /// A value exceeds the declared character limit.
@@ -71,7 +74,7 @@ impl RowError {
     /// The Postgres error code a client sees.
     pub fn sqlstate(&self) -> &'static str {
         match self {
-            Self::Cardinality => "21000",
+            Self::Cardinality | Self::ConflictTwice(_) => "21000",
             Self::Overflow(_) => "22003",
             Self::StringTooLong(_) => "22001",
             Self::DivisionByZero => "22012",

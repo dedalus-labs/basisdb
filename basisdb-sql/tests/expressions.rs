@@ -170,6 +170,19 @@ async fn backfill_columns_under_composite_keys() {
         rows(&db, "SELECT value FROM rel WHERE b='ab'").await,
         vec![vec![Value::Bytes(vec![1, 35])]]
     );
+    // A key proposed twice is refused before either action, new or existing.
+    for (a, b) in [("n", "n"), ("c", "ab")] {
+        let twice = format!(
+            "INSERT INTO rel (a,b) VALUES ('{a}','{b}'),('{a}','{b}') \
+             ON CONFLICT (b,a) DO UPDATE SET value=NULL"
+        );
+        assert_eq!(statement(&db, &twice).await.expect_err("twice").sqlstate(), "21000");
+    }
+    assert_eq!(rows(&db, "SELECT a FROM rel WHERE b='n'").await, Vec::<Vec<Value>>::new());
+    assert_eq!(
+        rows(&db, "SELECT value FROM rel WHERE b='ab'").await,
+        vec![vec![Value::Bytes(vec![1, 35])]]
+    );
 }
 
 /// Invariant: a hidden row id never merges duplicates or leaks into SELECT *.

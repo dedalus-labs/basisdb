@@ -332,9 +332,14 @@ pub(crate) fn insert(
             key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
         let seen = plan.get(key.clone());
-        if !inserted.insert(key.clone()) || (seen.is_some() && conflict.is_none()) {
+        let repeated = !inserted.insert(key.clone());
+        if repeated || (seen.is_some() && conflict.is_none()) {
             let pk =
                 desc.primary_key.iter().map(|&i| render(&row[i])).collect::<Vec<_>>().join(", ");
+            // Postgres refuses a second proposal for one key before choosing an action.
+            if repeated && conflict.is_some() {
+                return Err(RowError::ConflictTwice(pk));
+            }
             return Err(RowError::Unique { table: desc.name.clone(), key: pk });
         }
         let original = if let (Some(previous), Some((idx, expr))) = (&seen, conflict) {
