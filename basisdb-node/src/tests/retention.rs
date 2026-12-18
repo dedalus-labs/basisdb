@@ -112,9 +112,13 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     driver.await??;
     drop(runtime);
 
+    // Per-entry checkpoints only shape the initial runs. During expiry,
+    // let the advancing watermark trigger the flush. Otherwise each 20 ms
+    // tick can write another tombstone run while we measure reclamation.
+    config.snapshot_entries = u64::MAX;
     config.retention =
         vec![RetentionPolicy { prefix: b"log/".to_vec(), retain_ms: 7 * DAY, period_ms: 20 }];
-    let (ranges, runtime, state) = Ranges::open_first(&config).await?;
+    let (ranges, runtime, _) = Ranges::open_first(&config).await?;
     let api = KvApi::new(ranges);
     let mut watch = api
         .watch_from(WatchRequest {
@@ -137,8 +141,9 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     assert!(
         matches!(result, KvApplyResult::Compact(compact) if compact.revision == response.revision)
     );
-    let applied = state.read().await.applied;
-    wait_for_checkpoint(&runtime, applied).await?;
+    // The watermark checkpoint covers the compact command after expiry.
+    // A later scheduler tick may already be applied without needing a flush.
+    wait_for_checkpoint(&runtime, response.revision + 1).await?;
     let after = bytes(&replica)?;
     assert!(after * 4 < before, "private bytes: {before} -> {after}");
     assert_eq!(
@@ -160,7 +165,6 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     driver.await??;
     drop(api);
     drop(runtime);
-    drop(state);
     let (_, runtime, state) = Ranges::open_first(&config).await?;
     let store = state.read().await.read_store();
     let pin = store.pin(store.applied())?;
