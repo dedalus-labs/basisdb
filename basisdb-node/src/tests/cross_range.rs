@@ -351,6 +351,9 @@ async fn transfer_during_replica_replacement() -> Result<()> {
         .call(|i| group.runtime(i).transfer_leadership(new.node()))
         .await
         .context("transferring leadership")??;
+    // The transfer completes when the old leader steps down. Its published
+    // status can lag, so wait for the promoted voter before checking uniqueness.
+    super::wait_for_runtime_leader(&cluster.runtimes[3]).await?;
     let remaining: Vec<_> = (0..4).filter(|n| *n != old).collect();
     assert_eq!(cluster.group(&remaining).leader().await?, 3);
     let historical = api.range_at(range(b"a", b"zz", initial.revision)).await?;
