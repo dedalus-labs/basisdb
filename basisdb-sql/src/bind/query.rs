@@ -5,6 +5,8 @@
 
 //! Binds a query using one lexical scope per SELECT.
 
+mod constant;
+
 use sqlparser::ast::{
     Distinct, Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByExpr, OrderByKind,
     OrderByOptions, OrderBySort, Query, Select, SelectFlavor, SelectItem,
@@ -17,9 +19,9 @@ use super::sets;
 use super::{Lookup, column_name, ident_name, object_name, reject};
 use crate::error::{SqlError, unsupported};
 use crate::logical::{LAgg, LExpr, LType, Logical, SortKey};
-fn check_query(query: &Query) -> Result<(), SqlError> {
+pub(super) fn check_query(query: &Query) -> Result<(), SqlError> {
     let Query {
-        with,
+        with: _,
         body: _,
         order_by: _,
         limit_clause: _,
@@ -31,7 +33,6 @@ fn check_query(query: &Query) -> Result<(), SqlError> {
         pipe_operators,
     } = query;
     reject(&[
-        (with.is_some(), "WITH"),
         (fetch.is_some(), "FETCH"),
         (!locks.is_empty(), "row locking clauses"),
         (for_clause.is_some(), "FOR clauses"),
@@ -41,7 +42,7 @@ fn check_query(query: &Query) -> Result<(), SqlError> {
     ])
 }
 
-pub(super) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
+pub(crate) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
     bind_in(query, lookup, None)
 }
 
@@ -51,7 +52,16 @@ pub(super) fn bind_in<'a>(
     outer: Option<&'a Scope<'a>>,
 ) -> Result<Logical, SqlError> {
     check_query(query)?;
-    let mut plan = bind_body(&query.body, query.order_by.as_ref(), lookup, outer)?;
+    let mut plan = if let Some(with) = &query.with {
+        let bindings = super::common::bind(with, lookup)?;
+        let visible = |name: &str| match bindings.get(name) {
+            Some(plan) => Some(crate::catalog::TableSchema::Common(plan.clone())),
+            None => lookup(name),
+        };
+        bind_body(&query.body, query.order_by.as_ref(), &visible, outer)?
+    } else {
+        bind_body(&query.body, query.order_by.as_ref(), lookup, outer)?
+    };
     let (limit, offset) = limit(query.limit_clause.as_ref())?;
     if limit.is_some() || offset > 0 {
         plan = Logical::Limit { input: Box::new(plan), limit, offset };
@@ -66,6 +76,7 @@ fn bind_body<'a>(
     outer: Option<&'a Scope<'a>>,
 ) -> Result<Logical, SqlError> {
     let plan = match body {
+        SetExpr::Table(table) => table_body(table, lookup)?,
         SetExpr::Select(select) => return bind_select(select, order_by, lookup, outer),
         SetExpr::Query(query) => bind_in(query, lookup, outer)?,
         SetExpr::Values(values) => {
@@ -94,6 +105,25 @@ fn bind_body<'a>(
     Ok(if keys.is_empty() { plan } else { Logical::Sort { input: Box::new(plan), keys } })
 }
 
+/// TABLE in a derived query exposes each column in its declared order.
+fn table_body(source: &sqlparser::ast::Table, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
+    let (Some(id), None) = (&source.table_name, &source.schema_name) else {
+        return Err(unsupported("qualified TABLE query"));
+    };
+    let (table, schema) = super::table(&id.clone().into(), lookup)?;
+    if let crate::catalog::TableSchema::Common(binding) = schema {
+        return Ok((*binding).clone());
+    }
+    let fields = schema.columns();
+    let input = Box::new(Logical::Scan { table, alias: None, width: fields.len() });
+    let exprs = fields
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, ty))| (name, LExpr::Column { index, ty }))
+        .collect();
+    Ok(Logical::Project { input, exprs })
+}
+
 fn bind_select<'a>(
     select: &Select,
     order_by: Option<&OrderBy>,
@@ -101,22 +131,27 @@ fn bind_select<'a>(
     outer: Option<&'a Scope<'a>>,
 ) -> Result<Logical, SqlError> {
     check_select(select)?;
-    let (mut plan, columns) = scope::bind(&select.from, lookup, outer)?;
-    if let Some(pred) = &select.selection {
-        let pred = Exprs::row(&columns, "WHERE").bind(pred)?;
+    let (plan, columns) = scope::bind(&select.from, lookup, outer)?;
+    let selection = if let Some(expr) = &select.selection {
+        let pred = Exprs::row(&columns, "WHERE").bind(expr)?;
         boolean("WHERE", &pred)?;
-        plan = Logical::Filter { input: Box::new(plan), pred };
-    }
+        Some(pred)
+    } else {
+        None
+    };
+    let source = constant::Source { plan, selection };
     let mut items = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
         items.extend(select_items(item, &columns)?);
     }
-    let mut group = group_keys(&select.group_by, &items, &columns)?;
+    let group = group_keys(&select.group_by, &items, &columns)?;
 
     let mut aggs = Vec::new();
     let mut exprs = Vec::with_capacity(items.len());
+    let mut windows = Vec::new();
     for (name, item) in &items {
-        exprs.push((name.clone(), Exprs::grouped(&columns, &mut aggs).bind(item)?));
+        exprs
+            .push((name.clone(), Exprs::projection(&columns, &mut aggs, &mut windows).bind(item)?));
     }
     let having = match &select.having {
         Some(pred) => {
@@ -126,47 +161,46 @@ fn bind_select<'a>(
         }
         None => None,
     };
-    let mut sort = Vec::new();
+    // Register hidden sort slots before regrouping so they pass the same
+    // validation and aggregate remapping as the visible projection.
+    let visible = exprs.len();
+    let mut keys = Vec::new();
     for item in order_items(order_by)? {
         let target = sort_target(item.expr, &items, &columns, &mut aggs)?;
-        sort.push((target, item.desc, item.nulls_first));
+        keys.push(SortKey {
+            column: target.column(&mut exprs),
+            desc: item.desc,
+            nulls_first: item.nulls_first,
+        });
     }
 
     let distinct = matches!(select.distinct, Some(Distinct::Distinct));
     let grouped = !group.is_empty() || !aggs.is_empty() || having.is_some();
-    if distinct {
-        if grouped {
-            return Err(unsupported("DISTINCT with aggregation"));
-        }
-        // Group by all projected expressions so equal rows, including
-        // duplicate NULLs, produce one result before ORDER BY and LIMIT.
-        group = exprs.iter().map(|(_, expr)| expr.clone()).collect();
+    if !windows.is_empty() && (grouped || distinct) {
+        return Err(unsupported("grouping or DISTINCT with window functions"));
     }
-    if grouped || distinct {
+    let plan = if grouped {
         let regroup = |e: LExpr| regroup(e, &group, &columns);
         for (_, expr) in &mut exprs {
             *expr = regroup(expr.clone())?;
         }
-        for (target, _, _) in &mut sort {
-            if let SortTarget::Expr(expr) = target {
-                *expr = regroup(expr.clone())?;
-            }
-        }
         let having = having.map(regroup).transpose()?;
-        plan = Logical::Aggregate { input: Box::new(plan), group, aggs };
-        if let Some(pred) = having {
-            plan = Logical::Filter { input: Box::new(plan), pred };
-        }
-    }
-    let visible = exprs.len();
-    let keys: Vec<_> = sort
-        .into_iter()
-        .map(|(target, desc, nulls_first)| SortKey {
-            column: target.column(&mut exprs),
-            desc,
-            nulls_first,
-        })
-        .collect();
+        constant::grouped(source, group, aggs, having, &mut exprs)
+    } else {
+        exprs = exprs.into_iter().map(|(name, expr)| (name, constant::project(expr))).collect();
+        let plan = source.restrict(None);
+        if windows.is_empty() { plan } else { Logical::Window { input: Box::new(plan), windows } }
+    };
+    finish(plan, exprs, keys, visible, distinct)
+}
+
+fn finish(
+    mut plan: Logical,
+    mut exprs: Vec<(String, LExpr)>,
+    keys: Vec<SortKey>,
+    visible: usize,
+    distinct: bool,
+) -> Result<Logical, SqlError> {
     // ORDER BY may name a column absent from the select list. Project
     // hidden expressions once, sort on them, then remove them from output.
     let projection = if exprs.len() == visible {
@@ -183,6 +217,19 @@ fn bind_select<'a>(
                 .collect(),
         )
     };
+    // DISTINCT groups the final projection after HAVING. The replacement
+    // slots keep the output names and never re-evaluate volatile inputs.
+    if distinct {
+        let group = exprs
+            .iter_mut()
+            .enumerate()
+            .map(|(index, (_, expr))| {
+                let slot = LExpr::Column { index, ty: expr.ty() };
+                std::mem::replace(expr, slot)
+            })
+            .collect();
+        plan = Logical::Aggregate { input: Box::new(plan), group, aggs: Vec::new() };
+    }
     plan = Logical::Project { input: Box::new(plan), exprs };
     if !keys.is_empty() {
         plan = Logical::Sort { input: Box::new(plan), keys };
@@ -312,10 +359,10 @@ fn group_keys(
         .collect()
 }
 
-struct OrderItem<'a> {
-    expr: &'a Expr,
-    desc: bool,
-    nulls_first: bool,
+pub(super) struct OrderItem<'a> {
+    pub(super) expr: &'a Expr,
+    pub(super) desc: bool,
+    pub(super) nulls_first: bool,
 }
 
 /// Postgres sorts nulls as larger than every value unless told otherwise.
@@ -327,6 +374,10 @@ fn order_items(order_by: Option<&OrderBy>) -> Result<Vec<OrderItem<'_>>, SqlErro
         return Err(unsupported("ORDER BY ALL"));
     };
     reject(&[(interpolate.is_some(), "INTERPOLATE")])?;
+    order_terms(items)
+}
+
+pub(super) fn order_terms(items: &[OrderByExpr]) -> Result<Vec<OrderItem<'_>>, SqlError> {
     items
         .iter()
         .map(|OrderByExpr { expr, options: OrderByOptions { sort, nulls_first }, with_fill }| {

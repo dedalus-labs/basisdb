@@ -7,7 +7,7 @@
 
 use sqlparser::ast::{SetOperator, SetQuantifier, Values};
 
-use super::expr::{Exprs, unify};
+use super::expr::{Exprs, coerce, unify};
 use super::scope::Scope;
 use crate::error::{SqlError, unsupported};
 use crate::logical::{LExpr, LType, Logical, SetOp};
@@ -58,8 +58,28 @@ pub(super) fn combine(
     };
     let mut types = left.columns().iter().map(|(_, e)| e.ty()).collect::<Vec<_>>();
     merge(&mut types, right.columns().iter().map(|(_, e)| e.ty()))?;
+    let left = coerce_output(left, &types);
+    let right = coerce_output(right, &types);
     let columns = output(left.columns().iter().map(|(n, _)| n.clone()), types);
     Ok(Logical::Set { left: Box::new(left), right: Box::new(right), op, all, columns })
+}
+
+fn coerce_output(plan: Logical, types: &[LType]) -> Logical {
+    if !plan.columns().iter().zip(types).any(|((_, e), ty)| e.ty() != *ty) {
+        return plan;
+    }
+    let exprs = plan
+        .columns()
+        .iter()
+        .zip(types)
+        .enumerate()
+        .map(|(index, ((name, e), &target))| {
+            let mut expr = LExpr::Column { index, ty: e.ty() };
+            coerce(&mut expr, target);
+            (name.clone(), expr)
+        })
+        .collect();
+    Logical::Project { input: Box::new(plan), exprs }
 }
 
 pub(super) fn values(values: &Values, scope: &Scope<'_>) -> Result<Logical, SqlError> {
@@ -74,8 +94,33 @@ pub(super) fn values(values: &Values, scope: &Scope<'_>) -> Result<Logical, SqlE
             .iter()
             .map(|expr| Exprs::row(scope, "VALUES").bind(expr))
             .collect::<Result<Vec<_>, _>>()?;
-        merge(&mut types, exprs.iter().map(LExpr::ty))?;
+        // An undecorated string takes its column type from the other
+        // rows of VALUES. Explicit text casts retain their declared type.
+        merge(
+            &mut types,
+            exprs.iter().map(|e| match e {
+                LExpr::Lit(crate::logical::Literal::Text(_)) => LType::Unknown,
+                _ => e.ty(),
+            }),
+        )?;
         bound.push(exprs);
+    }
+    for (index, ty) in types.iter_mut().enumerate() {
+        if *ty == LType::Unknown
+            && bound
+                .iter()
+                .any(|row| matches!(&row[index], LExpr::Lit(crate::logical::Literal::Text(_))))
+        {
+            *ty = LType::Text;
+        }
+        for row in &mut bound {
+            if let LExpr::Lit(crate::logical::Literal::Text(text)) = &row[index]
+                && *ty != LType::Text
+            {
+                row[index] = crate::input::constant(text, *ty)?;
+            }
+            coerce(&mut row[index], *ty);
+        }
     }
     let columns = output((1..).map(|i| format!("column{i}")), types);
     Ok(Logical::Values { rows: bound, columns })

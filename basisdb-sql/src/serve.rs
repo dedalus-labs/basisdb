@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Serves SQL over the Postgres wire protocol's simple-query flow: each
-//! connection owns its open transaction until commit, rollback or disconnect, and
-//! its rows go back in text encoding. A JSON column, such as `data` or
-//! `data -> 'commit'`, goes back as its JSON text.
+//! Postgres simple and extended queries share one transaction per socket.
+//! The text protocol and prepared portals use the same result encoder.
 
+mod copy;
+mod diagnostic;
+mod extended;
+mod settings;
+mod temp;
 mod transaction;
+pub(crate) mod wire;
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -17,18 +21,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use basisdb_columnar::exec::ExecError;
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::Value;
 use futures::{Sink, stream};
 use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
 use pgwire::api::auth::{
     AuthSource, DefaultServerParameterProvider, LoginInfo, Password as StoredPassword,
     StartupHandler,
 };
-use pgwire::api::query::SimpleQueryHandler;
-use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::portal::Format;
+use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
+use pgwire::api::results::{QueryResponse, Response, Tag};
 use pgwire::api::store::PortalStore;
-use pgwire::api::{ClientInfo, ClientPortalStore, NoopHandler, PgWireServerHandlers, Type};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::api::{ClientInfo, ClientPortalStore, NoopHandler, PgWireServerHandlers};
+use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use tokio::net::TcpListener;
@@ -36,9 +40,9 @@ use transaction::Transaction;
 
 use crate::Error;
 use crate::kv::{Kv, KvError};
-use crate::logical::LType;
 use crate::rows::RowError;
 use crate::session::{self, Output};
+use transaction::Block;
 
 /// The tables a [`Handler`] answers from.
 pub trait Catalog: Send + Sync + 'static {
@@ -64,6 +68,12 @@ pub enum CatalogError {
 /// A statement that fails after it lowers.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    #[error("cannot execute {0} in a read-only transaction")]
+    ReadOnly(&'static str),
+    #[error("{0} can only be used in transaction blocks")]
+    OutsideTransaction(&'static str),
+    #[error("transaction characteristics must be set before any query")]
+    TransactionStarted,
     /// The connection requires a rollback after an earlier error.
     #[error("The transaction is aborted. Roll it back before continuing.")]
     Aborted,
@@ -90,7 +100,9 @@ impl ServeError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
             Self::Aborted => "25P02",
-            Self::Nested => "25001",
+            Self::Nested | Self::TransactionStarted => "25001",
+            Self::OutsideTransaction(_) => "25P01",
+            Self::ReadOnly(_) => "25006",
             Self::Sql(e) => e.sqlstate(),
             Self::Catalog(CatalogError::Unavailable(_)) => "57P03",
             Self::Execute(ExecError::TooManyRows { .. }) => "54000",
@@ -133,11 +145,11 @@ impl<D: Catalog + Kv> Handler<D> {
     }
 }
 
-fn response(output: Output) -> Result<Response, ServeError> {
+fn response(output: Output, format: &Format) -> Result<Response, ServeError> {
     match output {
         Output::Rows { columns, rows } => {
-            let fields = Arc::new(fields(&columns));
-            let rows = encode(&fields, &rows)?;
+            let fields = Arc::new(wire::fields(&columns, format)?);
+            let rows = wire::encode(&fields, &rows)?;
             Ok(Response::Query(QueryResponse::new(fields, stream::iter(rows.into_iter().map(Ok)))))
         }
         Output::Affected { tag, rows } => {
@@ -148,7 +160,12 @@ fn response(output: Output) -> Result<Response, ServeError> {
                 session::Tag::Update => Tag::new("UPDATE"),
                 session::Tag::Delete => Tag::new("DELETE"),
                 session::Tag::CreateTable
+                | session::Tag::Truncate
                 | session::Tag::DropTable
+                | session::Tag::CreateView
+                | session::Tag::DropView
+                | session::Tag::CreateFunction
+                | session::Tag::DropFunction
                 | session::Tag::AlterTable
                 | session::Tag::CreateIndex
                 | session::Tag::DropIndex => {
@@ -162,6 +179,11 @@ fn response(output: Output) -> Result<Response, ServeError> {
         Output::Done { tag } => Ok(Response::Execution(Tag::new(match tag {
             session::Tag::CreateTable => "CREATE TABLE",
             session::Tag::DropTable => "DROP TABLE",
+            session::Tag::CreateView => "CREATE VIEW",
+            session::Tag::DropView => "DROP VIEW",
+            session::Tag::CreateFunction => "CREATE FUNCTION",
+            session::Tag::DropFunction => "DROP FUNCTION",
+            session::Tag::Truncate => "TRUNCATE TABLE",
             session::Tag::AlterTable => "ALTER TABLE",
             session::Tag::CreateIndex => "CREATE INDEX",
             session::Tag::DropIndex => "DROP INDEX",
@@ -181,49 +203,59 @@ impl<D: Catalog + Kv> SimpleQueryHandler for Handler<D> {
         CI::Error: Debug,
         PgWireError: From<<CI as Sink<PgWireBackendMessage>>::Error>,
     {
-        // Remove the previous state before any await. On an error or
-        // cancellation, dropping the pending query releases the pinned
-        // snapshot and the socket cannot recover a partially updated batch.
-        let mut transaction = match client.transaction_status() {
-            TransactionStatus::Idle => Transaction::Idle,
-            TransactionStatus::Error => {
-                client.session_extensions().insert(Transaction::Aborted);
-                Transaction::Aborted
-            }
-            TransactionStatus::Transaction => client
-                .session_extensions()
-                .insert(Transaction::Aborted)
-                .and_then(Arc::into_inner)
-                .ok_or(PgWireError::NotReadyForQuery)?,
-        };
+        let mut transaction = take_transaction(client)?;
         let statements =
-            match crate::index::parse_wire(query, !matches!(transaction, Transaction::Idle)) {
+            match crate::parse::parse_wire(query, !matches!(transaction, Transaction::Idle)) {
                 Ok(statements) => statements,
-                Err(e) => return Ok(vec![error(&ServeError::Sql(e.into()))]),
+                Err(e) => return Ok(vec![error(&ServeError::Sql(e.into()), query)]),
             };
+        if let [statement @ sqlparser::ast::Statement::Copy { .. }] = statements.as_slice() {
+            return Ok(vec![copy::begin(&*self.db, client, statement, transaction).await?]);
+        }
         let mut responses = Vec::with_capacity(statements.len());
+        let multiple = statements.len() > 1;
         for statement in statements {
+            if multiple && matches!(transaction, Transaction::Idle) {
+                let context = settings::session(client)?;
+                let open = transaction.begin(&*self.db, Block::Message);
+                if let Err(e) = crate::settings::ACTIVE.scope(context, open).await {
+                    responses.push(error(&e, query));
+                    return Ok(responses);
+                }
+            }
             let committing = matches!(statement, sqlparser::ast::Statement::Commit { .. });
-            match transaction.run(&*self.db, statement).await {
+            if let Some(reply) =
+                settings::apply(client, &statement, &mut transaction, &Format::UnifiedText)?
+            {
+                responses.push(reply);
+                continue;
+            }
+            let context = settings::active(client, &transaction)?;
+            let execute = transaction.run(&*self.db, client, statement, &Format::UnifiedText);
+            match crate::settings::ACTIVE.scope(context, execute).await {
                 Ok(output) => responses.push(output),
                 Err(e) => {
                     // A failed commit ends the transaction. Returning an error
                     // response in a live block would leave pgwire in failed state.
                     if committing && matches!(transaction, Transaction::Idle) {
                         client.set_transaction_status(TransactionStatus::Idle);
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            e.sqlstate().into(),
-                            e.to_string(),
-                        ))));
+                        return Err(PgWireError::UserError(Box::new(diagnostic::info(&e, query))));
                     }
-                    responses.push(error(&e));
+                    responses.push(error(&e, query));
                     return Ok(responses);
                 }
             }
         }
-        if matches!(transaction, Transaction::Open { .. }) {
-            client.session_extensions().insert(transaction);
+        match transaction {
+            Transaction::Open { block: Block::Message, .. } => {
+                if let Err(e) = transaction.commit(&*self.db, client).await {
+                    return Err(PgWireError::UserError(Box::new(diagnostic::info(&e, query))));
+                }
+            }
+            Transaction::Open { block: Block::Explicit, .. } => {
+                client.session_extensions().insert(transaction);
+            }
+            Transaction::Idle | Transaction::Aborted => {}
         }
         Ok(responses)
     }
@@ -232,6 +264,14 @@ impl<D: Catalog + Kv> SimpleQueryHandler for Handler<D> {
 impl<D: Catalog + Kv> PgWireServerHandlers for Handler<D> {
     fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
         Arc::new(Self { db: Arc::clone(&self.db), login: self.login.clone() })
+    }
+
+    fn copy_handler(&self) -> Arc<impl pgwire::api::copy::CopyHandler> {
+        Arc::new(Self::new(Arc::clone(&self.db), self.login.clone()))
+    }
+
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        Arc::new(Self::new(Arc::clone(&self.db), self.login.clone()))
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
@@ -320,69 +360,24 @@ pub async fn serve<D: Catalog + Kv>(
     }
 }
 
-fn error(e: &ServeError) -> Response {
-    Response::Error(Box::new(ErrorInfo::new("ERROR".into(), e.sqlstate().into(), e.to_string())))
-}
-
-/// The wire type of each output column, as the engines represent it: a
-/// timestamp is unix microseconds.
-fn fields(columns: &[(String, LType)]) -> Vec<FieldInfo> {
-    columns
-        .iter()
-        .map(|(name, ty)| {
-            let ty = match ty {
-                LType::Json => Type::JSON,
-                LType::Text | LType::Unknown => Type::TEXT,
-                LType::Int => Type::INT8,
-                LType::Int2 => Type::INT2,
-                LType::Int4 => Type::INT4,
-                LType::Timestamptz => Type::TIMESTAMPTZ,
-                LType::Timestamp => Type::TIMESTAMP,
-                LType::Bytea => Type::BYTEA,
-                LType::Numeric => Type::NUMERIC,
-                LType::Bool => Type::BOOL,
-                LType::Interval => Type::INTERVAL,
-            };
-            FieldInfo::new(name.clone(), None, None, ty, FieldFormat::Text)
-        })
-        .collect()
-}
-
-fn encode(
-    fields: &Arc<Vec<FieldInfo>>,
-    rows: &[Vec<Value>],
-) -> Result<Vec<pgwire::messages::data::DataRow>, ServeError> {
-    let mut encoder = DataRowEncoder::new(Arc::clone(fields));
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        for (value, field) in row.iter().zip(fields.iter()) {
-            match value {
-                Value::Null => encoder.encode_field(&None::<i64>)?,
-                // `->>` on a JSON boolean is the text `true`, not Postgres's `t`.
-                Value::Bool(b) if *field.datatype() == Type::TEXT => {
-                    encoder.encode_field(&b.to_string())?;
-                }
-                Value::Bool(b) => encoder.encode_field(b)?,
-                Value::Bytes(bytes) => {
-                    encoder.encode_field(&format!("\\x{}", hex::encode(bytes)))?;
-                }
-                Value::Int(n)
-                    if matches!(*field.datatype(), Type::TIMESTAMP | Type::TIMESTAMPTZ) =>
-                {
-                    let zone = *field.datatype() == Type::TIMESTAMPTZ;
-                    encoder.encode_field(&crate::time::format(*n, zone))?;
-                }
-                Value::Int(n) => encoder.encode_field(n)?,
-                Value::Float(x) => encoder.encode_field(&x.get())?,
-                Value::Str(s) => encoder.encode_field(s)?,
-                other => {
-                    return Err(ServeError::Rows(RowError::Unsupported(format!(
-                        "sending {other:?} as a SQL value"
-                    ))));
-                }
-            }
+fn take_transaction(client: &impl ClientInfo) -> PgWireResult<Transaction> {
+    // Remove the previous state before any await. On an error or
+    // cancellation, dropping the pending query releases the pinned
+    // snapshot and the socket cannot recover a partially updated batch.
+    Ok(match client.transaction_status() {
+        TransactionStatus::Idle => Transaction::Idle,
+        TransactionStatus::Error => {
+            client.session_extensions().insert(Transaction::Aborted);
+            Transaction::Aborted
         }
-        out.push(encoder.take_row());
-    }
-    Ok(out)
+        TransactionStatus::Transaction => client
+            .session_extensions()
+            .insert(Transaction::Aborted)
+            .and_then(Arc::into_inner)
+            .ok_or(PgWireError::NotReadyForQuery)?,
+    })
+}
+
+fn error(e: &ServeError, query: &str) -> Response {
+    Response::Error(Box::new(diagnostic::info(e, query)))
 }

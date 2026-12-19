@@ -158,7 +158,9 @@ async fn replace_a_table_in_one_transaction() -> Result<()> {
 async fn share_one_snapshot_across_reads() -> Result<()> {
     let (_, first, second) = setup().await?;
     first.batch_execute(CREATE).await?;
-    first.batch_execute("INSERT INTO items VALUES (1,'original'); BEGIN").await?;
+    // Publish the fixture before starting the transaction that pins its snapshot.
+    first.batch_execute("INSERT INTO items VALUES (1,'original')").await?;
+    first.batch_execute("BEGIN").await?;
     assert_eq!(labels(&first).await?, ["original"]);
     second.batch_execute("UPDATE items SET label='new' WHERE id=1").await?;
     assert_eq!(labels(&first).await?, ["original"]);
@@ -241,7 +243,8 @@ async fn validate_only_the_secondary_prefix_read() -> Result<()> {
 #[tokio::test]
 async fn include_pending_updates_in_secondary_reads() -> Result<()> {
     let (_, a, b) = setup().await?;
-    a.batch_execute("CREATE TABLE entries(id INT PRIMARY KEY, label TEXT, kind TEXT); CREATE INDEX live_label ON entries(label) WHERE kind='live'; INSERT INTO entries VALUES (1,'lee','live'); BEGIN; UPDATE entries SET label='jo' WHERE id=1").await?;
+    a.batch_execute("CREATE TABLE entries(id INT PRIMARY KEY, label TEXT, kind TEXT); CREATE INDEX live_label ON entries(label) WHERE kind='live'; INSERT INTO entries VALUES (1,'lee','live')").await?;
+    a.batch_execute("BEGIN; UPDATE entries SET label='jo' WHERE id=1").await?;
     let lookup = "SELECT id FROM entries WHERE label='jo' AND kind='live'";
     let hits = |messages: Vec<SimpleQueryMessage>| {
         messages.iter().filter(|m| matches!(m, SimpleQueryMessage::Row(_))).count()
@@ -311,5 +314,152 @@ async fn abort_on_multiple_scalar_rows() -> Result<()> {
     refused(&a, "SELECT (VALUES (1), (2))", "21000").await;
     refused(&a, "SELECT 1", "25P02").await;
     a.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+/// A view of a temporary relation shadows a permanent view only on its
+/// creating socket. DROP uses the same namespace as a query.
+#[tokio::test]
+async fn a_temporary_view_cannot_drop_a_permanent_view() -> Result<()> {
+    let (_, first, second) = setup().await?;
+    first.batch_execute("CREATE VIEW items AS SELECT 1 AS id, 'shared' AS label").await?;
+    first.batch_execute("CREATE TEMP TABLE private_data(id INT, label TEXT)").await?;
+    first.batch_execute("INSERT INTO private_data VALUES (2, 'local')").await?;
+    first.batch_execute("CREATE VIEW items AS SELECT * FROM private_data").await?;
+    assert_eq!(labels(&first).await?, ["local"]);
+    assert_eq!(labels(&second).await?, ["shared"]);
+    first.batch_execute("DROP VIEW items").await?;
+    assert_eq!(labels(&first).await?, ["shared"]);
+    assert_eq!(labels(&second).await?, ["shared"]);
+    Ok(())
+}
+
+/// A concurrent table drop and view creation cannot both commit. The view
+/// observes the base descriptor and the drop observes the view namespace.
+#[tokio::test]
+async fn a_view_cannot_outlive_its_base_table_after_concurrent_ddl() -> Result<()> {
+    let (_, first, second) = setup().await?;
+    first.batch_execute(CREATE).await?;
+    let view = "CREATE VIEW names AS SELECT label FROM items";
+    first.batch_execute("BEGIN; DROP TABLE items").await?;
+    second.batch_execute(view).await?;
+    refused(&first, "COMMIT", "40001").await;
+    first.batch_execute("SELECT * FROM names; DROP VIEW names").await?;
+
+    first.batch_execute("BEGIN").await?;
+    first.batch_execute(view).await?;
+    second.batch_execute("DROP TABLE items").await?;
+    refused(&first, "COMMIT", "40001").await;
+    refused(&second, "SELECT * FROM names", "42P01").await;
+    Ok(())
+}
+
+/// DROP INDEX must resolve both temporary and persistent indexes by name.
+#[tokio::test]
+async fn a_temporary_index_cannot_remove_a_permanent_constraint() -> Result<()> {
+    let (_, first, second) = setup().await?;
+    first.batch_execute(CREATE).await?;
+    first.batch_execute("CREATE UNIQUE INDEX by_label ON items(label)").await?;
+    first.batch_execute("INSERT INTO items VALUES (1,'shared')").await?;
+    first.batch_execute("CREATE TEMP TABLE scratch(id INT)").await?;
+    first.batch_execute("CREATE INDEX by_label ON scratch(id)").await?;
+    first.batch_execute("DROP INDEX by_label").await?;
+    refused(&second, "INSERT INTO items VALUES (2,'shared')", "23505").await;
+    assert_eq!(labels(&first).await?, ["shared"]);
+    Ok(())
+}
+
+/// A single simple-query message is atomic up to each explicit boundary.
+#[tokio::test]
+async fn reject_the_whole_message_after_a_duplicate() -> Result<()> {
+    let (_, a, b) = setup().await?;
+    a.batch_execute(CREATE).await?;
+    let duplicate = "INSERT INTO items VALUES(1,'first');INSERT INTO items VALUES(1,'second')";
+    refused(&a, duplicate, "23505").await;
+    assert_eq!(labels(&b).await?, Vec::<String>::new());
+    a.batch_execute("INSERT INTO items VALUES(1,'first'); BEGIN; ROLLBACK").await?;
+    assert_eq!(labels(&b).await?, Vec::<String>::new());
+    a.batch_execute(
+        "INSERT INTO items VALUES(1,'first'); COMMIT; INSERT INTO items VALUES(2,'second')",
+    )
+    .await?;
+    assert_eq!(labels(&b).await?, ["first", "second"]);
+    Ok(())
+}
+
+/// A dump can keep reading its original descriptor and rows while another
+/// connection modifies and even replaces the live table.
+#[tokio::test]
+async fn a_read_only_dump_pins_the_relation_and_its_contents() -> Result<()> {
+    use futures::{TryStreamExt, pin_mut};
+
+    let (_, reader, writer) = setup().await?;
+    writer.batch_execute(CREATE).await?;
+    writer.batch_execute("INSERT INTO items VALUES (1,'original')").await?;
+    reader
+        .batch_execute("BEGIN; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await?;
+    reader.batch_execute("LOCK TABLE public.items IN ACCESS SHARE MODE").await?;
+    let row = reader.query_one("SELECT current_setting('transaction_read_only'), current_setting('transaction_isolation')", &[]).await?;
+    assert_eq!(row.try_get::<_, &str>(0)?, "on");
+    assert_eq!(row.try_get::<_, &str>(1)?, "repeatable read");
+    writer.batch_execute("DROP TABLE items; CREATE TABLE items (replacement BIGINT)").await?;
+    assert_eq!(labels(&reader).await?, ["original"]);
+    let stream = reader.copy_out("COPY public.items (id, label) TO STDOUT").await?;
+    pin_mut!(stream);
+    let mut bytes = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        bytes.extend_from_slice(&row);
+    }
+    assert_eq!(bytes, b"1\toriginal\n");
+    reader.batch_execute("COMMIT; SELECT replacement FROM items").await?;
+    refused(&reader, "LOCK TABLE public.items IN ACCESS SHARE MODE", "25P01").await;
+    reader.batch_execute("BEGIN").await?;
+    refused(&reader, "LOCK TABLE public.unknown IN ACCESS SHARE MODE", "42P01").await;
+    reader.batch_execute("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_rejects_writes_before_reserving_identity_values() -> Result<()> {
+    let (_, db, _) = setup().await?;
+    db.batch_execute("CREATE TABLE ids(id BIGSERIAL PRIMARY KEY, label TEXT)").await?;
+    let insert = db.prepare("INSERT INTO ids (label) VALUES ($1)").await?;
+    for command in [
+        "INSERT INTO ids (label) VALUES ('x')",
+        "UPDATE ids SET label='x'",
+        "DELETE FROM ids",
+        "SELECT * FROM ids FOR UPDATE",
+        "CREATE TABLE unwanted (n INT)",
+        "TRUNCATE ids",
+        "DROP TABLE ids",
+    ] {
+        db.batch_execute("BEGIN READ ONLY").await?;
+        refused(&db, command, "25006").await;
+        refused(&db, "SELECT 1", "25P02").await;
+        db.batch_execute("ROLLBACK").await?;
+    }
+    db.batch_execute("BEGIN; SET TRANSACTION READ ONLY").await?;
+    let error = db.execute(&insert, &[&"prepared"]).await.expect_err("read-only prepared write");
+    assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("25006"));
+    db.batch_execute("ROLLBACK; BEGIN READ ONLY").await?;
+    let Err(error) = db.copy_in::<_, &[u8]>("COPY ids(label) FROM STDIN").await else {
+        return Err("COPY must fail before accepting data".into());
+    };
+    assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("25006"));
+    db.batch_execute("ROLLBACK").await?;
+    db.execute(&insert, &[&"first"]).await?;
+    assert_eq!(db.query_one("SELECT id FROM ids", &[]).await?.try_get::<_, i64>(0)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_cannot_be_disabled_after_the_first_query() -> Result<()> {
+    let (_, db, _) = setup().await?;
+    db.batch_execute("BEGIN READ ONLY; SELECT 1").await?;
+    refused(&db, "SET TRANSACTION READ WRITE", "25001").await;
+    db.batch_execute("ROLLBACK; BEGIN READ ONLY; RESET ALL").await?;
+    refused(&db, CREATE, "25006").await;
+    db.batch_execute("ROLLBACK").await?;
     Ok(())
 }

@@ -4,10 +4,9 @@
 //===----------------------------------------------------------------------===//
 
 //! Schema mutations share the row transaction and publish atomically.
-use crate::bind::{ddl::bind_column, object_name};
+use crate::bind::{ddl::bind_column, relation_name};
 use crate::catalog::{ColumnDefault, TableDesc};
 use crate::kv::{Kv, keys};
-use crate::logical::{LExpr, Literal};
 use crate::rows::RowError;
 use crate::serve::ServeError;
 use crate::session::{Output, Tag};
@@ -21,6 +20,21 @@ pub(crate) fn ddl(
     statement: &Statement,
 ) -> Result<Option<Output>, ServeError> {
     let tag = match statement {
+        Statement::Truncate(t)
+            if t.partitions.is_none()
+                && t.on_cluster.is_none()
+                && !t.if_exists
+                && t.cascade.is_none()
+                && !matches!(t.identity, Some(sqlparser::ast::TruncateIdentityOption::Restart)) =>
+        {
+            let [target] = t.table_names.as_slice() else {
+                return Err(RowError::Unsupported("truncating multiple tables".into()).into());
+            };
+            let name = relation_name(&target.name).map_err(Error::from)?;
+            plan.require_table(&name)?;
+            index::truncate(plan, &name)?;
+            Tag::Truncate
+        }
         Statement::CreateIndex(_) => {
             index::ddl(plan, statement)?;
             Tag::CreateIndex
@@ -39,7 +53,7 @@ pub(crate) fn ddl(
             table_type: None,
             end_token: _,
         }) => {
-            let name = object_name(name).map_err(Error::from)?;
+            let name = relation_name(name).map_err(Error::from)?;
             let key = keys::descriptor(&name);
             let seen =
                 plan.get(key.clone())?.ok_or_else(|| RowError::UndefinedTable(name.clone()))?;
@@ -56,6 +70,22 @@ pub(crate) fn ddl(
                     return Err(RowError::Unsupported(op.to_string()).into());
                 };
                 let (column, primary) = bind_column(column_def).map_err(Error::from)?;
+                if matches!(column.default, Some(ColumnDefault::Generated(_))) {
+                    return Err(RowError::Unsupported(
+                        "adding a stored expression to an existing table".into(),
+                    )
+                    .into());
+                }
+                if column_def
+                    .options
+                    .iter()
+                    .any(|o| matches!(o.option, sqlparser::ast::ColumnOption::Unique(_)))
+                {
+                    return Err(RowError::Unsupported(
+                        "adding a unique column to an existing table".into(),
+                    )
+                    .into());
+                }
                 if primary || column.default == Some(ColumnDefault::Identity) {
                     return Err(
                         RowError::Unsupported("adding a primary key or identity".into()).into()
@@ -90,6 +120,16 @@ pub(crate) fn identity_key(table: &str, index: usize) -> Vec<u8> {
     format!("sql/s/{table}/{index}").into_bytes()
 }
 
+/// Decode a reservation high-water mark. Descriptors written before
+/// counters were created eagerly have no key until the first reservation.
+pub(crate) fn identity_last(value: Option<&Value>) -> Result<i64, RowError> {
+    match value {
+        None => Ok(0),
+        Some(Value::Int(n)) if *n >= 0 => Ok(*n),
+        _ => Err(RowError::Corrupt("invalid identity counter".into())),
+    }
+}
+
 /// Allocate exactly the omitted values of one INSERT. A published sequence
 /// advances in its own transaction, so aborting the row writes cannot reuse
 /// a value already observed by another session. Unpublished DDL owns its
@@ -98,7 +138,7 @@ pub(crate) async fn reserve(
     db: &impl Kv,
     plan: &mut Plan<'_>,
     desc: &TableDesc,
-    rows: &mut [Vec<Option<LExpr>>],
+    rows: &mut [Vec<Option<Value>>],
 ) -> Result<(), ServeError> {
     if rows.len() > crate::MAX_STATEMENT_ROWS {
         return Err(
@@ -117,11 +157,7 @@ pub(crate) async fn reserve(
         let count = i64::try_from(count).map_err(|_| RowError::Overflow(column.name.clone()))?;
         let advance = |reservation: &mut Plan<'_>| -> Result<i64, RowError> {
             let seen = reservation.get(key.clone())?;
-            let last = match seen.as_ref().map(|entry| &entry.record.value) {
-                None => 0, // Descriptors created before the first generated value.
-                Some(Value::Int(n)) => *n,
-                _ => return Err(RowError::Corrupt("invalid identity counter".into())),
-            };
+            let last = identity_last(seen.as_ref().map(|entry| &entry.record.value))?;
             let high =
                 last.checked_add(count).ok_or_else(|| RowError::Overflow(column.name.clone()))?;
             column.ty.check_integer(high)?;
@@ -155,7 +191,7 @@ pub(crate) async fn reserve(
         };
         for row in rows.iter_mut().filter(|row| row[index].is_none()) {
             last += 1;
-            row[index] = Some(LExpr::Lit(Literal::Int(last)));
+            row[index] = Some(Value::Int(last));
         }
     }
     Ok(())
@@ -174,8 +210,16 @@ pub(crate) fn default_value(
                 column: column.name.clone(),
             });
         }
-        None => Value::Null,
-        Some(ColumnDefault::Text(s)) => Value::Str(s.clone()),
+        None | Some(ColumnDefault::Generated(_)) => Value::Null,
+        Some(ColumnDefault::Text(s) | ColumnDefault::Bit(s)) => Value::Str(s.clone()),
+        Some(ColumnDefault::Now) if column.ty == crate::logical::LType::Text => {
+            let s = crate::settings::current();
+            let text =
+                crate::temporal::format_timestamp_with(timestamp, s.style, s.order, Some(&s.zone))
+                    .map_err(SqlError::from)?;
+            Value::Str(text)
+        }
+
         Some(ColumnDefault::Now) => Value::Int(timestamp),
         Some(ColumnDefault::Identity) => {
             return Err(RowError::Corrupt("missing identity allocation".into()));

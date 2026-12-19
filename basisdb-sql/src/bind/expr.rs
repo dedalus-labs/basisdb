@@ -5,41 +5,108 @@
 
 //! Binds scalar expressions with Postgres typing.
 
+mod builtin;
+mod call;
+mod input;
+mod membership;
+mod pg;
+pub(super) use pg::unnest;
 mod temporal;
 mod types;
+mod window;
 pub(super) use types::unify;
 use types::{arith_type, is_compatible, is_numeric};
 
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CastKind, DataType, DateTimeField, DuplicateTreatment, Expr,
-    ExtractSyntax, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
-    InTarget, UnaryOperator, Value,
+    BinaryOperator, CaseWhen, CastKind, DateTimeField, Expr, ExtractSyntax, InTarget,
+    UnaryOperator, Value,
 };
 
 use super::scope::Scope;
-use super::{object_name, reject};
 use crate::error::{SqlError, unsupported};
 use crate::logical::{ArithOp, CmpOp, DateField, LAgg, LExpr, LType, Literal};
+use sqlparser::ast::Spanned;
 
 /// Binds scalar expressions over `columns`. Aggregate calls are allowed only
 /// when `aggs` collects them. Each becomes a slot column past the columns.
 pub(super) struct Exprs<'a> {
     columns: &'a Scope<'a>,
     aggs: Option<&'a mut Vec<LAgg>>,
+    windows: Option<&'a mut Vec<crate::logical::Window>>,
     clause: &'static str,
 }
 
 impl<'a> Exprs<'a> {
     pub(super) fn row(columns: &'a Scope<'a>, clause: &'static str) -> Self {
-        Self { columns, aggs: None, clause }
+        Self { columns, aggs: None, windows: None, clause }
     }
 
     pub(super) fn grouped(columns: &'a Scope<'a>, aggs: &'a mut Vec<LAgg>) -> Self {
-        Self { columns, aggs: Some(aggs), clause: "" }
+        Self { columns, aggs: Some(aggs), windows: None, clause: "" }
+    }
+
+    pub(super) fn projection(
+        columns: &'a Scope<'a>,
+        aggs: &'a mut Vec<LAgg>,
+        windows: &'a mut Vec<crate::logical::Window>,
+    ) -> Self {
+        Self { columns, aggs: Some(aggs), windows: Some(windows), clause: "SELECT" }
+    }
+
+    /// The surrounding operation can supply the type omitted by a client.
+    pub(super) fn bind_as(&mut self, expr: &Expr, ty: LType) -> Result<LExpr, SqlError> {
+        match expr {
+            Expr::Value(v) if matches!(v.value, Value::Placeholder(_)) => {
+                super::parameters::resolve(&v.value, Some(ty))
+            }
+            _ => self.bind(expr),
+        }
     }
 
     pub(super) fn bind(&mut self, expr: &Expr) -> Result<LExpr, SqlError> {
+        if let Some(result) = crate::bits::bind(expr, |e| self.bind(e)) {
+            return result.map_err(|e| match &e {
+                SqlError::Bit(crate::bits::BitError::Digit { .. }) => e.at(expr.span().start),
+                _ => e,
+            });
+        }
         match expr {
+            Expr::IsTrue(e)
+            | Expr::IsNotTrue(e)
+            | Expr::IsFalse(e)
+            | Expr::IsNotFalse(e)
+            | Expr::IsUnknown(e)
+            | Expr::IsNotUnknown(e) => self.truth(e, expr),
+            Expr::Collate { expr, collation }
+                if matches!(
+                    crate::catalog::pg::name(collation).as_deref(),
+                    Some("default" | "C")
+                ) =>
+            {
+                self.bind(expr)
+            }
+            Expr::Array(array) => self.array(&array.elem),
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                let a = self.bind(left)?;
+                let b = self.bind_as(right, a.ty())?;
+                let a = input::implicit(a, b.ty(), left)?;
+                let b = input::implicit(b, a.ty(), right)?;
+                if !is_compatible(a.ty(), b.ty()) {
+                    return Err(unsupported("incompatible IS DISTINCT FROM arguments"));
+                }
+                let negated = matches!(expr, Expr::IsNotDistinctFrom(..));
+                let op = crate::catalog::pg::Builtin::Distinct { negated };
+                Ok(LExpr::Call {
+                    function: crate::logical::Function::Catalog(op),
+                    args: vec![a, b],
+                })
+            }
+            Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => {
+                self.any_eq(left, right)
+            }
+            Expr::CompoundFieldAccess { root, access_chain } => {
+                self.array_index(root, access_chain)
+            }
             Expr::Identifier(id) => self.columns.resolve(None, id),
             Expr::CompoundIdentifier(ids) => match ids.as_slice() {
                 [rel, id] => self.columns.resolve(Some(rel), id),
@@ -72,7 +139,7 @@ impl<'a> Exprs<'a> {
                         operands: format!("{} and {ty}", expr.ty()),
                     });
                 }
-                let test = LExpr::Member { expr: Box::new(expr), query };
+                let test = LExpr::Member { expr: Box::new(expr), query: query.into() };
                 Ok(if *negated { LExpr::Not(Box::new(test)) } else { test })
             }
             Expr::Nested(inner) => {
@@ -85,8 +152,8 @@ impl<'a> Exprs<'a> {
                 .ok_or_else(|| unsupported("row expressions")),
             Expr::Between { expr, low, high, negated } => {
                 let expr = self.bind(expr)?;
-                let low = self.bind(low)?;
-                let high = self.bind(high)?;
+                let low = input::implicit(self.bind_as(low, expr.ty())?, expr.ty(), low)?;
+                let high = input::implicit(self.bind_as(high, expr.ty())?, expr.ty(), high)?;
                 let ty = unify("BETWEEN", expr.ty(), low.ty())?;
                 let ty = unify("BETWEEN", ty, high.ty())?;
                 if ty == LType::Json {
@@ -99,12 +166,23 @@ impl<'a> Exprs<'a> {
                 };
                 Ok(if *negated { LExpr::Not(Box::new(between)) } else { between })
             }
+            Expr::Value(v) if matches!(v.value, Value::Placeholder(_)) => {
+                super::parameters::resolve(&v.value, None)
+            }
             Expr::Value(v) => literal(&v.value).map(LExpr::Lit),
             Expr::BinaryOp { left, op, right } => self.binary(left, op, right),
             Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
                 let e = self.bind(expr)?;
                 boolean("NOT", &e)?;
                 Ok(LExpr::Not(Box::new(e)))
+            }
+            Expr::UnaryOp { op: UnaryOperator::PGAbs, expr } => absolute(self.bind(expr)?),
+            Expr::UnaryOp { op: UnaryOperator::Plus, expr } => {
+                let operand = self.bind(expr)?;
+                if is_numeric(operand.ty()) || operand.ty() == LType::Unknown {
+                    return Ok(operand);
+                }
+                Err(SqlError::MissingUnary { op: '+', ty: operand.ty() }.at(expr.span().start))
             }
             // Bind the sign with the digits so the minimum bigint never
             // needs to be represented as a positive signed magnitude.
@@ -128,15 +206,13 @@ impl<'a> Exprs<'a> {
             Expr::Cast {
                 kind: CastKind::DoubleColon | CastKind::Cast,
                 expr,
-                data_type: DataType::BigInt(None) | DataType::Int8(None),
+                data_type,
                 format: None,
-            } => match self.bind(expr)? {
-                e if e.ty() == LType::Text || is_numeric(e.ty()) => Ok(LExpr::CastInt(Box::new(e))),
-                e => Err(unsupported(format!("casting {} to bigint", e.ty()))),
-            },
+            } => self.cast(expr, data_type),
             Expr::Extract { field, syntax: ExtractSyntax::From, expr } => self.extract(field, expr),
-            Expr::TypedString(typed) => temporal::bind_epoch(typed),
+            Expr::TypedString(typed) => input::typed(typed),
             Expr::Interval(interval) => temporal::bind_interval(interval),
+            Expr::AtTimeZone { timestamp, time_zone } => self.timezone(time_zone, timestamp),
             Expr::Function(func) => self.function(func),
             Expr::Like { expr, pattern, negated, any: false, escape_char: None } => {
                 let expr = self.bind(expr)?;
@@ -169,11 +245,29 @@ impl<'a> Exprs<'a> {
         op: &BinaryOperator,
         right: &Expr,
     ) -> Result<LExpr, SqlError> {
+        if let Some(op) = self.pg_operator(left, op, right)? {
+            return Ok(op);
+        }
+        if matches!(op, BinaryOperator::Overlaps) {
+            return self.overlaps(left, right);
+        }
         if let BinaryOperator::Arrow | BinaryOperator::LongArrow = op {
             return self.get(left, *op == BinaryOperator::LongArrow, right);
         }
-        let (l, r) = (self.bind(left)?, self.bind(right)?);
-        let cmp = |op| cmp(op, l.clone(), r.clone());
+        let (l, r) = if matches!(left, Expr::Value(v) if matches!(v.value, Value::Placeholder(_))) {
+            let r = self.bind(right)?;
+            (self.bind_as(left, r.ty())?, r)
+        } else {
+            let l = self.bind(left)?;
+            let r = self.bind_as(right, l.ty())?;
+            (l, r)
+        };
+        temporal::check_clock_operator(op, l.ty(), r.ty()).map_err(|e| e.at(left.span().end))?;
+        let cmp = |op| {
+            let lhs = input::implicit(l.clone(), r.ty(), left)?;
+            let rhs = input::implicit(r.clone(), l.ty(), right)?;
+            cmp(op, lhs, rhs)
+        };
         let arith = match op {
             BinaryOperator::Eq => return cmp(CmpOp::Eq),
             BinaryOperator::NotEq => return cmp(CmpOp::Ne),
@@ -183,11 +277,24 @@ impl<'a> Exprs<'a> {
             BinaryOperator::GtEq => return cmp(CmpOp::Ge),
             BinaryOperator::And => return logic("AND", l, r, LExpr::And),
             BinaryOperator::Or => return logic("OR", l, r, LExpr::Or),
+            BinaryOperator::Modulo if l.ty().is_integer() && r.ty().is_integer() => {
+                let ty = unify("%", l.ty(), r.ty())?;
+                return Ok(LExpr::Call {
+                    function: crate::logical::Function::Modulo(ty),
+                    args: vec![l, r],
+                });
+            }
+            BinaryOperator::PGExp => return builtin::power((l, left), (r, right)),
             BinaryOperator::Plus => ArithOp::Add,
             BinaryOperator::Minus => ArithOp::Sub,
             BinaryOperator::Multiply => ArithOp::Mul,
             BinaryOperator::Divide => ArithOp::Div,
             other => return Err(unsupported(format!("the operator {other}"))),
+        };
+        let (l, r) = match (l.ty(), r.ty()) {
+            (ty, LType::Text) if ty.is_float() => (l, input::implicit(r, ty, right)?),
+            (LType::Text, ty) if ty.is_float() => (input::implicit(l, ty, left)?, r),
+            _ => temporal::factors(arith, (l, left), (r, right))?,
         };
         let ty = arith_type(arith, l.ty(), r.ty()).ok_or_else(|| {
             unsupported(format!("the operator {op} on {} and {}", l.ty(), r.ty()))
@@ -238,154 +345,46 @@ impl<'a> Exprs<'a> {
             ty = unify("CASE", ty, then.ty())?;
             arms.push((when, then));
         }
-        let otherwise = otherwise.map(|e| self.bind(e)).transpose()?;
+        let mut otherwise = otherwise
+            .map(|e| {
+                let value = self.bind(e)?;
+                if matches!(ty, LType::Array(_)) {
+                    input::implicit(value, ty, e)
+                } else {
+                    Ok(value)
+                }
+            })
+            .transpose()?;
         if let Some(e) = &otherwise {
             ty = unify("CASE", ty, e.ty())?;
+        }
+        for then in arms.iter_mut().map(|(_, value)| value).chain(&mut otherwise) {
+            coerce(then, ty);
         }
         Ok(LExpr::Case { operand, arms, otherwise: otherwise.map(Box::new), ty })
     }
 
     fn extract(&mut self, field: &DateTimeField, expr: &Expr) -> Result<LExpr, SqlError> {
         let expr = self.bind(expr)?;
+        if matches!(
+            expr.ty().base(),
+            LType::Time(_) | LType::Timetz(_) | LType::Date | LType::Timestamp
+        ) || (expr.ty() == LType::Interval && !matches!(expr, LExpr::Arith { .. }))
+            || (expr.ty().base() == LType::Timestamptz
+                && !matches!(expr, LExpr::ToTimestamp(_) | LExpr::Arith { .. } | LExpr::Get { .. }))
+        {
+            return Ok(LExpr::DatePart {
+                expr: Box::new(expr),
+                unit: field.to_string(),
+                ty: LType::Numeric,
+            });
+        }
         let field = match (field, expr.ty()) {
             (DateTimeField::Hour, LType::Timestamptz) => DateField::Hour,
             (DateTimeField::Epoch, LType::Timestamptz | LType::Interval) => DateField::Epoch,
             (field, ty) => return Err(unsupported(format!("EXTRACT({field} FROM {ty})"))),
         };
         Ok(LExpr::Extract { field, expr: Box::new(expr) })
-    }
-
-    fn in_list(&mut self, expr: &Expr, items: &[Expr]) -> Result<LExpr, SqlError> {
-        // SQL row equality is a conjunction. Lowering a list of rows to
-        // OR-of-AND keeps each pair together and preserves NULL under NOT IN.
-        if let Expr::Tuple(fields) = expr {
-            if !fields.iter().all(|field| matches!(field, Expr::Identifier(_))) {
-                return Err(unsupported("row IN over non-column expressions"));
-            }
-            let mut rows = Vec::with_capacity(items.len());
-            for item in items {
-                let Expr::Tuple(values) = item else {
-                    return Err(unsupported("a scalar in a row IN list"));
-                };
-                if fields.len() != values.len() {
-                    return Err(SqlError::Syntax("Unequal row lengths in IN.".into()));
-                }
-                let mut tests = Vec::with_capacity(fields.len());
-                for (field, value) in fields.iter().zip(values) {
-                    let left = self.bind(field)?;
-                    let right = self.bind(value)?;
-                    tests.push(cmp(CmpOp::Eq, left, right)?);
-                }
-                rows.push(LExpr::And(tests));
-            }
-            return Ok(LExpr::Or(rows));
-        }
-        let expr = self.bind(expr)?;
-        let list = items
-            .iter()
-            .map(|item| match self.bind(item)? {
-                LExpr::Lit(lit) => Ok(lit),
-                other => Err(unsupported(format!("IN with the item {other}"))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(lit) = list.iter().find(|lit| !is_compatible(lit.ty(), expr.ty())) {
-            return Err(SqlError::Operator {
-                operator: "IN".into(),
-                operands: format!("{} and {}", expr.ty(), lit.ty()),
-            });
-        }
-        Ok(LExpr::In(Box::new(expr), list))
-    }
-
-    fn function(&mut self, func: &Function) -> Result<LExpr, SqlError> {
-        let Function {
-            name,
-            uses_odbc_syntax,
-            parameters,
-            args,
-            within_group,
-            filter,
-            null_treatment,
-            over,
-        } = func;
-        reject(&[
-            (over.is_some(), "window functions"),
-            (*uses_odbc_syntax, "ODBC function syntax"),
-            (!matches!(parameters, FunctionArguments::None), "parametric functions"),
-            (!within_group.is_empty(), "WITHIN GROUP"),
-            (filter.is_some(), "FILTER"),
-            (null_treatment.is_some(), "IGNORE NULLS and RESPECT NULLS"),
-        ])?;
-        let FunctionArguments::List(FunctionArgumentList { duplicate_treatment, args, clauses }) =
-            args
-        else {
-            return Err(unsupported(format!("the function call {func}")));
-        };
-        let args = args
-            .iter()
-            .map(|arg| match arg {
-                FunctionArg::Unnamed(arg) => Ok(arg),
-                _ => Err(unsupported("named function arguments")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let distinct = matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct));
-        let name = object_name(name)?;
-        if !clauses.is_empty() {
-            return Err(unsupported(format!("the function call {func}")));
-        }
-        if duplicate_treatment.is_none() {
-            match (name.as_str(), args.as_slice()) {
-                ("abs", [FunctionArgExpr::Expr(arg)]) => {
-                    let expr = self.bind(arg)?;
-                    if !expr.ty().is_integer() && expr.ty() != LType::Unknown {
-                        return Err(unsupported("ABS over a non-integer"));
-                    }
-                    return Ok(LExpr::Abs(Box::new(expr)));
-                }
-                ("now", []) => {
-                    return Ok(LExpr::Lit(Literal::Timestamp(super::START.get())));
-                }
-                ("coalesce", items) if !items.is_empty() => {
-                    let mut ty = LType::Unknown;
-                    let mut bound = Vec::with_capacity(items.len());
-                    for arg in items {
-                        let FunctionArgExpr::Expr(expr) = arg else {
-                            return Err(unsupported("COALESCE with wildcard"));
-                        };
-                        let value = self.bind(expr)?;
-                        ty = unify("COALESCE", ty, value.ty())?;
-                        bound.push(value);
-                    }
-                    return Ok(LExpr::Coalesce { items: bound, ty });
-                }
-                _ => {}
-            }
-        }
-        let columns = self.columns;
-        let arg = |e: &Expr| Exprs::row(columns, "aggregate function arguments").bind(e);
-        let agg = match (name.as_str(), distinct, args.as_slice()) {
-            ("count", false, [FunctionArgExpr::Wildcard]) => LAgg::CountStar,
-            ("count", false, [FunctionArgExpr::Expr(e)]) => LAgg::Count(arg(e)?),
-            ("count", true, [FunctionArgExpr::Expr(e)]) => LAgg::CountDistinct(arg(e)?),
-            ("avg", false, [FunctionArgExpr::Expr(e)]) => match arg(e)? {
-                e if e.ty().is_integer() => LAgg::Avg(e),
-                e => return Err(unsupported(format!("avg({})", e.ty()))),
-            },
-            ("sum", false, [FunctionArgExpr::Expr(e)]) => match arg(e)? {
-                e if e.ty().is_integer() => LAgg::Sum(e),
-                e => return Err(unsupported(format!("sum({})", e.ty()))),
-            },
-            ("min", false, [FunctionArgExpr::Expr(e)]) => LAgg::Min(arg(e)?),
-            ("max", false, [FunctionArgExpr::Expr(e)]) => LAgg::Max(arg(e)?),
-            ("to_timestamp", false, [FunctionArgExpr::Expr(e)]) => {
-                return match self.bind(e)? {
-                    e if is_numeric(e.ty()) => Ok(LExpr::ToTimestamp(Box::new(e))),
-                    e => Err(unsupported(format!("to_timestamp({})", e.ty()))),
-                };
-            }
-            _ => return Err(unsupported(format!("the function call {func}"))),
-        };
-        self.aggregate(agg)
     }
 
     fn aggregate(&mut self, agg: LAgg) -> Result<LExpr, SqlError> {
@@ -402,6 +401,24 @@ impl<'a> Exprs<'a> {
     }
 }
 
+/// A common output slot must have the same representation on every path.
+pub(super) fn coerce(expr: &mut LExpr, ty: LType) {
+    if (ty.is_float() || matches!(ty, LType::Numeric | LType::Oid))
+        && expr.ty() != ty
+        && expr.ty() != LType::Unknown
+    {
+        let input = std::mem::replace(expr, LExpr::Lit(Literal::Null));
+        *expr = LExpr::Cast { expr: Box::new(input), ty };
+    }
+}
+
+fn absolute(expr: LExpr) -> Result<LExpr, SqlError> {
+    if !expr.ty().is_integer() && !expr.ty().is_float() && expr.ty() != LType::Unknown {
+        return Err(unsupported(format!("abs({})", expr.ty())));
+    }
+    Ok(LExpr::Abs(Box::new(expr)))
+}
+
 /// A minus sign on a number literal is part of the literal, as Postgres reads it.
 fn negate(e: LExpr) -> Result<LExpr, SqlError> {
     match e {
@@ -409,7 +426,9 @@ fn negate(e: LExpr) -> Result<LExpr, SqlError> {
             .checked_neg()
             .map(|n| LExpr::Lit(Literal::Int(n)))
             .ok_or_else(|| unsupported(format!("the number -{n}"))),
-        e if is_numeric(e.ty()) || e.ty() == LType::Unknown => Ok(LExpr::Neg(Box::new(e))),
+        e if is_numeric(e.ty()) || matches!(e.ty(), LType::Interval | LType::Unknown) => {
+            Ok(LExpr::Neg(Box::new(e)))
+        }
         e => Err(SqlError::Operator { operator: "-".into(), operands: e.ty().to_string() }),
     }
 }
@@ -460,13 +479,15 @@ fn single_type(query: &crate::logical::Logical) -> Result<LType, SqlError> {
 
 fn literal(value: &Value) -> Result<Literal, SqlError> {
     match value {
-        Value::SingleQuotedString(s) => Ok(Literal::Text(s.clone())),
+        Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) => {
+            Ok(Literal::Text(s.clone()))
+        }
         Value::Number(n, false)
             if n.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) =>
         {
             n.parse().map(Literal::Int).map_err(|_| SqlError::IntegerRange(LType::Int))
         }
-        Value::Number(n, false) => Err(unsupported(format!("the number {n}"))),
+        Value::Number(n, false) => crate::input::parse(n, LType::Numeric),
         Value::Boolean(b) => Ok(Literal::Bool(*b)),
         Value::Null => Ok(Literal::Null),
         other => Err(unsupported(format!("the literal {other}"))),

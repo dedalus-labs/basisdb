@@ -12,8 +12,13 @@
 //! that plan.
 
 mod display;
+mod function;
+mod window;
+pub use function::Function;
+pub use window::{Element, OrderTerm, Window, WindowFunction};
 
-use serde::{Deserialize, Serialize};
+mod types;
+pub use types::{ArithOp, CmpOp, DateField, LType, Literal};
 
 use crate::catalog::TableDesc;
 
@@ -21,15 +26,20 @@ use crate::catalog::TableDesc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Query(Logical),
-    CreateTable(TableDesc),
+    /// Inspect the statement without executing its reads or writes.
+    Explain(Logical),
+    CreateTable {
+        table: TableDesc,
+        unique: Vec<Vec<String>>,
+    },
     DropTable {
-        name: String,
+        names: Vec<String>,
+        if_exists: bool,
     },
     /// Each row is full width, in the table's column order.
     Insert {
         table: String,
-        /// An omitted value takes its column default at execution.
-        rows: Vec<Vec<Option<LExpr>>>,
+        source: InsertSource,
         /// Column positions in output order.
         returning: Vec<usize>,
         /// The single assignment to apply on a primary key conflict.
@@ -45,6 +55,16 @@ pub enum Command {
         table: String,
         filter: Option<LExpr>,
     },
+}
+
+/// Each insert row is in destination-column order. An absent slot requests
+/// the column default, while an explicit SQL NULL is a present expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// VALUES or a single all-default row.
+    Values(Vec<Vec<Option<LExpr>>>),
+    /// The assignment expressions read the query's projected slots.
+    Query { input: Box<Logical>, assignments: Vec<Option<LExpr>> },
 }
 
 /// Null extension happens after ON and before the enclosing filter.
@@ -74,9 +94,24 @@ pub enum Logical {
     /// The table's columns, in catalog order.
     /// A single empty row supplies the input for a table-free projection.
     Unit,
+    /// References to the same WITH binding share one materialization.
+    Common(std::sync::Arc<Logical>),
+    /// A recursive term reads the preceding frontier by the seed's identity.
+    Recursive {
+        seed: std::sync::Arc<Logical>,
+        step: Box<Logical>,
+        all: bool,
+    },
     Scan {
         table: String,
+        alias: Option<String>,
         width: usize,
+    },
+    /// A function returning named rows in FROM.
+    Expand {
+        op: crate::catalog::pg::Builtin,
+        args: Vec<LExpr>,
+        columns: Vec<(String, LExpr)>,
     },
     /// Slots in ON follow the left input, then the right input.
     Join {
@@ -112,6 +147,11 @@ pub enum Logical {
         input: Box<Logical>,
         exprs: Vec<(String, LExpr)>,
     },
+    /// Each window appends one output slot in original input order.
+    Window {
+        input: Box<Logical>,
+        windows: Vec<Window>,
+    },
     Sort {
         input: Box<Logical>,
         keys: Vec<SortKey>,
@@ -128,7 +168,14 @@ impl Logical {
     /// The single base relation required by the columnar engine.
     pub fn table(&self) -> Option<&str> {
         match self {
-            Self::Unit | Self::Join { .. } | Self::Set { .. } | Self::Values { .. } => None,
+            Self::Unit
+            | Self::Expand { .. }
+            | Self::Recursive { .. }
+            | Self::Common(_)
+            | Self::Window { .. }
+            | Self::Join { .. }
+            | Self::Set { .. }
+            | Self::Values { .. } => None,
             Self::Scan { table, .. } => Some(table),
             Self::Filter { input, .. }
             | Self::Aggregate { input, .. }
@@ -142,9 +189,13 @@ impl Logical {
     pub fn width(&self) -> usize {
         match self {
             Self::Unit => 0,
+            Self::Common(plan) | Self::Recursive { seed: plan, .. } => plan.width(),
+            Self::Window { input, windows } => input.width() + windows.len(),
             Self::Scan { width, .. } => *width,
             Self::Join { left, right, .. } => left.width() + right.width(),
-            Self::Set { columns, .. } | Self::Values { columns, .. } => columns.len(),
+            Self::Expand { columns, .. }
+            | Self::Set { columns, .. }
+            | Self::Values { columns, .. } => columns.len(),
             Self::Filter { input, .. } | Self::Sort { input, .. } | Self::Limit { input, .. } => {
                 input.width()
             }
@@ -158,6 +209,10 @@ impl Logical {
         match self {
             Self::Filter { input, pred } if matches!(**input, Self::Scan { .. }) => Some(pred),
             Self::Unit
+            | Self::Expand { .. }
+            | Self::Recursive { .. }
+            | Self::Common(_)
+            | Self::Window { .. }
             | Self::Join { .. }
             | Self::Set { .. }
             | Self::Values { .. }
@@ -175,11 +230,15 @@ impl Logical {
         match self {
             Self::Limit { input, .. } | Self::Sort { input, .. } => input.columns(),
             Self::Project { exprs, .. } => exprs,
-            Self::Set { columns, .. } | Self::Values { columns, .. } => columns,
+            Self::Common(plan) | Self::Recursive { seed: plan, .. } => plan.columns(),
+            Self::Expand { columns, .. }
+            | Self::Set { columns, .. }
+            | Self::Values { columns, .. } => columns,
             Self::Join { .. }
             | Self::Unit
             | Self::Scan { .. }
             | Self::Filter { .. }
+            | Self::Window { .. }
             | Self::Aggregate { .. } => &[],
         }
     }
@@ -192,70 +251,6 @@ pub struct SortKey {
     pub column: usize,
     pub desc: bool,
     pub nulls_first: bool,
-}
-
-/// A Postgres type of a scalar expression. `Unknown` is the type of a bare
-/// `NULL`, which takes the type of whatever it meets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LType {
-    Json,
-    Text,
-    Int,
-    Numeric,
-    Bool,
-    Timestamptz,
-    Interval,
-    Unknown,
-    /// An uninterpreted byte string.
-    Bytea,
-    /// A timestamp without a time zone.
-    Timestamp,
-    /// A signed 16-bit integer.
-    Int2,
-    /// A signed 32-bit integer.
-    Int4,
-}
-
-impl LType {
-    pub(crate) fn is_integer(self) -> bool {
-        matches!(self, Self::Int2 | Self::Int4 | Self::Int)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Literal {
-    Text(String),
-    /// A UTC instant in microseconds since the Unix epoch.
-    Timestamp(i64),
-    /// The bytes decoded from a hexadecimal literal.
-    Bytes(Vec<u8>),
-    Int(i64),
-    Bool(bool),
-    Null,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArithOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CmpOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DateField {
-    Hour,
-    Epoch,
 }
 
 /// A typed scalar expression over the columns of the operator's input.
@@ -277,7 +272,7 @@ pub enum LExpr {
     /// Membership keeps the distinction between an empty set and a NULL record.
     Member {
         expr: Box<LExpr>,
-        query: Box<Logical>,
+        query: std::sync::Arc<Logical>,
     },
     Column {
         index: usize,
@@ -290,6 +285,34 @@ pub enum LExpr {
         text: bool,
     },
     Lit(Literal),
+    Call {
+        function: Function,
+        args: Vec<LExpr>,
+    },
+    Bit {
+        op: crate::bits::BitOp,
+        args: Vec<LExpr>,
+    },
+    /// A parameter or constant with an explicit type.
+    Typed {
+        value: Literal,
+        ty: LType,
+    },
+    /// Runtime conversions preserve short circuiting.
+    Cast {
+        expr: Box<LExpr>,
+        ty: LType,
+    },
+    InputValid {
+        expr: Box<LExpr>,
+        target: crate::input::InputType,
+    },
+    /// EXTRACT returns a decimal, `date_part` returns a double.
+    DatePart {
+        expr: Box<LExpr>,
+        unit: String,
+        ty: LType,
+    },
     /// `TIMESTAMP WITH TIME ZONE 'epoch'`.
     Epoch,
     /// `INTERVAL 'n microseconds'`.
@@ -323,7 +346,7 @@ pub enum LExpr {
         expr: Box<LExpr>,
         negated: bool,
     },
-    In(Box<LExpr>, Vec<Literal>),
+    In(Box<LExpr>, Vec<LExpr>),
     /// A text match against a literal pattern.
     Like {
         expr: Box<LExpr>,
@@ -354,7 +377,14 @@ pub enum LExpr {
 pub enum LAgg {
     CountStar,
     Count(LExpr),
-    CountDistinct(LExpr),
+    Distinct(Box<LAgg>),
+    /// Concatenate non-NULL text inputs in arrival order.
+    StringAgg(LExpr, String),
+    Array {
+        value: LExpr,
+        order: Vec<OrderTerm>,
+        element: Element,
+    },
     Sum(LExpr),
     /// Mean of non-null integer values, returned as NUMERIC.
     Avg(LExpr),
@@ -362,24 +392,13 @@ pub enum LAgg {
     Max(LExpr),
 }
 
-impl Literal {
-    pub fn ty(&self) -> LType {
-        match self {
-            Self::Text(_) => LType::Text,
-            Self::Bytes(_) => LType::Bytea,
-            Self::Timestamp(_) => LType::Timestamptz,
-            Self::Int(n) if i32::try_from(*n).is_ok() => LType::Int4,
-            Self::Int(_) => LType::Int,
-            Self::Bool(_) => LType::Bool,
-            Self::Null => LType::Unknown,
-        }
-    }
-}
-
 impl LExpr {
     pub fn ty(&self) -> LType {
         match self {
-            Self::Capture { ty, .. }
+            Self::Typed { ty, .. }
+            | Self::Cast { ty, .. }
+            | Self::DatePart { ty, .. }
+            | Self::Capture { ty, .. }
             | Self::Scalar { ty, .. }
             | Self::Column { ty, .. }
             | Self::Arith { ty, .. }
@@ -388,12 +407,15 @@ impl LExpr {
             Self::Get { text: false, .. } => LType::Json,
             Self::Get { text: true, .. } => LType::Text,
             Self::Lit(lit) => lit.ty(),
-            Self::Abs(e) if e.ty().is_integer() => e.ty(),
+            Self::Call { function, .. } => function.ty(),
+            Self::Bit { op, .. } => op.ty(),
+            Self::Abs(e) if e.ty().is_integer() || e.ty().is_float() => e.ty(),
             Self::CastInt(_) | Self::Abs(_) => LType::Int,
             Self::Neg(e) => e.ty(),
             Self::Epoch | Self::ToTimestamp(_) => LType::Timestamptz,
             Self::IntervalMicros(_) => LType::Interval,
-            Self::Cmp { .. }
+            Self::InputValid { .. }
+            | Self::Cmp { .. }
             | Self::And(_)
             | Self::Or(_)
             | Self::Not(_)
@@ -414,15 +436,30 @@ impl LExpr {
     ) -> Result<Self, E> {
         let child = |e: Box<Self>, f: &mut dyn FnMut(Self) -> Result<Self, E>| f(*e).map(Box::new);
         Ok(match self {
+            Self::Call { function, args } => Self::Call {
+                function,
+                args: args.into_iter().map(&mut f).collect::<Result<_, _>>()?,
+            },
+            Self::Bit { op, args } => {
+                Self::Bit { op, args: args.into_iter().map(&mut f).collect::<Result<_, _>>()? }
+            }
             Self::Member { expr, query } => Self::Member { expr: child(expr, &mut f)?, query },
             leaf @ (Self::Capture { .. }
             | Self::Scalar { .. }
             | Self::Exists(_)
             | Self::Column { .. }
+            | Self::Typed { .. }
             | Self::Lit(_)
             | Self::Epoch
             | Self::IntervalMicros(_)) => leaf,
             Self::Get { base, key, text } => Self::Get { base: child(base, &mut f)?, key, text },
+            Self::Cast { expr, ty } => Self::Cast { expr: child(expr, &mut f)?, ty },
+            Self::InputValid { expr, target } => {
+                Self::InputValid { expr: child(expr, &mut f)?, target }
+            }
+            Self::DatePart { expr, unit, ty } => {
+                Self::DatePart { expr: child(expr, &mut f)?, unit, ty }
+            }
             Self::CastInt(e) => Self::CastInt(child(e, &mut f)?),
             Self::Abs(e) => Self::Abs(child(e, &mut f)?),
             Self::Between { expr, low, high } => Self::Between {
@@ -440,7 +477,9 @@ impl LExpr {
                 Self::Cmp { op, left: child(left, &mut f)?, right: child(right, &mut f)? }
             }
             Self::Like { expr, pattern } => Self::Like { expr: child(expr, &mut f)?, pattern },
-            Self::In(e, list) => Self::In(child(e, &mut f)?, list),
+            Self::In(e, list) => {
+                Self::In(child(e, &mut f)?, list.into_iter().map(&mut f).collect::<Result<_, _>>()?)
+            }
             Self::ToTimestamp(e) => Self::ToTimestamp(child(e, &mut f)?),
             Self::Extract { field, expr } => Self::Extract { field, expr: child(expr, &mut f)? },
             Self::And(items) => Self::And(items.into_iter().map(&mut f).collect::<Result<_, _>>()?),
@@ -465,7 +504,13 @@ impl LExpr {
 impl LAgg {
     pub fn ty(&self) -> LType {
         match self {
-            Self::CountStar | Self::Count(_) | Self::CountDistinct(_) => LType::Int,
+            Self::Distinct(inner) => inner.ty(),
+            Self::CountStar | Self::Count(_) => LType::Int,
+            Self::StringAgg(..) => LType::Text,
+            Self::Array { element, .. } => LType::Array(*element),
+            Self::Sum(e) | Self::Avg(e) if e.ty() == LType::Interval => LType::Interval,
+            Self::Sum(e) if e.ty().is_float() => e.ty(),
+            Self::Avg(e) if e.ty().is_float() => LType::Double,
             Self::Sum(e) if matches!(e.ty(), LType::Int2 | LType::Int4) => LType::Int,
             Self::Sum(_) | Self::Avg(_) => LType::Numeric,
             Self::Min(e) | Self::Max(e) => e.ty(),

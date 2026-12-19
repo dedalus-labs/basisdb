@@ -108,8 +108,38 @@ fn scan(
     lookup: Lookup<'_>,
     multiple: bool,
     sibling: Option<&Scope<'_>>,
+    outer: Option<&Scope<'_>>,
 ) -> Result<(Logical, Vec<Field>), SqlError> {
-    if let TableFactor::Derived { lateral, subquery, alias: Some(alias), sample: None } = relation {
+    if let TableFactor::UNNEST {
+        alias,
+        array_exprs,
+        with_offset: false,
+        with_offset_alias: None,
+        with_ordinality: false,
+    } = relation
+    {
+        let [item] = array_exprs.as_slice() else {
+            return Err(unsupported("multiple UNNEST arguments"));
+        };
+        let scope = Scope { lookup: Some(lookup), outer, ..Scope::default() };
+        let array = Exprs::row(&scope, "UNNEST").bind(item)?;
+        let expr = super::expr::unnest(array)?;
+        let label = alias.as_ref().map_or_else(|| "unnest".into(), |a| ident_name(&a.name));
+        let plan = Logical::Project { input: Box::new(Logical::Unit), exprs: vec![(label, expr)] };
+        return named_plan(plan, alias.as_ref(), "unnest");
+    }
+    if let TableFactor::NestedJoin { table_with_joins, alias } = relation {
+        let (plan, mut scope) =
+            bind(std::slice::from_ref(table_with_joins.as_ref()), lookup, outer)?;
+        if let Some(alias) = alias {
+            rename(alias, &mut scope.fields)?;
+            for field in &mut scope.fields {
+                field.relation = ident_name(&alias.name);
+            }
+        }
+        return Ok((plan, scope.fields));
+    }
+    if let TableFactor::Derived { lateral, subquery, alias, sample: None } = relation {
         let captures = if *lateral {
             Some(sibling.ok_or_else(|| unsupported("LATERAL without a left input"))?)
         } else {
@@ -119,12 +149,17 @@ fn scan(
         if plan.table().is_some_and(|name| matches!(lookup(name), Some(TableSchema::Documents))) {
             return Err(unsupported("FROM items other than a table"));
         }
-        let name = ident_name(&alias.name);
-        let mut fields =
-            Scope::table(&name, plan.columns().iter().map(|(n, e)| (n.clone(), e.ty()))).fields;
-        rename(alias, &mut fields)?;
-        return Ok((plan, fields));
+        return named_plan(plan, alias.as_ref(), "");
     }
+    base(relation, lookup, multiple, outer)
+}
+
+fn base(
+    relation: &TableFactor,
+    lookup: Lookup<'_>,
+    multiple: bool,
+    outer: Option<&Scope<'_>>,
+) -> Result<(Logical, Vec<Field>), SqlError> {
     let TableFactor::Table {
         name,
         alias,
@@ -142,7 +177,6 @@ fn scan(
         return Err(unsupported("FROM items other than a table"));
     };
     reject(&[
-        (args.is_some(), "table functions"),
         (!with_hints.is_empty(), "table hints"),
         (version.is_some(), "time travel"),
         (*with_ordinality, "WITH ORDINALITY"),
@@ -152,7 +186,32 @@ fn scan(
         (!index_directives.is_empty(), "index hints"),
         (inheritance.is_some(), "ONLY"),
     ])?;
+    if let Some(args) = args {
+        let scope = Scope { lookup: Some(lookup), outer, ..Scope::default() };
+        return table_function(name, args, alias.as_ref(), &scope);
+    }
+    if let Some((name, columns)) = crate::catalog::pg::relation(name) {
+        let label = alias.as_ref().map_or_else(
+            || name.rsplit('.').next().unwrap_or(&name).to_owned(),
+            |a| ident_name(&a.name),
+        );
+        let mut fields = Scope::table(&label, columns.iter().map(|&(n, ty)| (n.into(), ty))).fields;
+        if let Some(alias) = alias {
+            rename(alias, &mut fields)?;
+        }
+        return Ok((
+            Logical::Scan {
+                table: name,
+                alias: alias.as_ref().map(|a| ident_name(&a.name)),
+                width: fields.len(),
+            },
+            fields,
+        ));
+    }
     let (table, schema) = table(name, lookup)?;
+    if let TableSchema::Common(binding) = schema {
+        return named_plan(Logical::Common(binding), alias.as_ref(), &table);
+    }
     if multiple && matches!(schema, TableSchema::Documents) {
         return Err(unsupported("joins"));
     }
@@ -161,15 +220,96 @@ fn scan(
     if let Some(alias) = alias {
         rename(alias, &mut fields)?;
     }
-    Ok((Logical::Scan { table, width: fields.len() }, fields))
+    Ok((
+        Logical::Scan {
+            table,
+            alias: alias.as_ref().map(|a| ident_name(&a.name)),
+            width: fields.len(),
+        },
+        fields,
+    ))
 }
 
-fn rename(alias: &sqlparser::ast::TableAlias, fields: &mut [Field]) -> Result<(), SqlError> {
+fn named_plan(
+    plan: Logical,
+    alias: Option<&sqlparser::ast::TableAlias>,
+    default_name: &str,
+) -> Result<(Logical, Vec<Field>), SqlError> {
+    let label = alias.map_or_else(|| default_name.to_owned(), |a| ident_name(&a.name));
+    let mut fields =
+        Scope::table(&label, plan.columns().iter().map(|(n, e)| (n.clone(), e.ty()))).fields;
+    if let Some(alias) = alias {
+        rename(alias, &mut fields)?;
+    }
+    Ok((plan, fields))
+}
+
+fn table_function(
+    name: &sqlparser::ast::ObjectName,
+    args: &sqlparser::ast::TableFunctionArgs,
+    alias: Option<&sqlparser::ast::TableAlias>,
+    scope: &Scope<'_>,
+) -> Result<(Logical, Vec<Field>), SqlError> {
+    if args.settings.is_some() {
+        return Err(unsupported("table function settings"));
+    }
+    let name =
+        crate::catalog::pg::name(name).ok_or_else(|| unsupported("qualified table function"))?;
+    if name == "pg_input_error_info" {
+        return named_plan(super::validation::error_info(&args.args)?, alias, &name);
+    }
+    let args = args
+        .args
+        .iter()
+        .map(|arg| match arg {
+            sqlparser::ast::FunctionArg::Unnamed(arg) => Ok(arg),
+            _ => Err(unsupported("named arguments in FROM")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut binder = Exprs::row(scope, "FROM");
+    if let ("pg_options_to_table", [sqlparser::ast::FunctionArgExpr::Expr(input)]) =
+        (name.as_str(), args.as_slice())
+    {
+        let input = binder.bind(input)?;
+        if !matches!(input.ty(), LType::Array(crate::logical::Element::Text) | LType::Unknown) {
+            return Err(unsupported("options require text[]"));
+        }
+        let columns = ["option_name", "option_value"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.into(), LExpr::Column { index, ty: LType::Text }))
+            .collect();
+        let plan = Logical::Expand {
+            op: crate::catalog::pg::Builtin::Options,
+            args: vec![input],
+            columns,
+        };
+        return named_plan(plan, alias, &name);
+    }
+    let expr = match binder.pg_function(&name, &args)? {
+        Some(expr) => expr,
+        None => binder
+            .builtin(&name, &args)?
+            .ok_or_else(|| unsupported(format!("the table function {name}")))?,
+    };
+    let label = alias.map_or_else(|| name.clone(), |a| ident_name(&a.name));
+    let plan = Logical::Project { input: Box::new(Logical::Unit), exprs: vec![(label, expr)] };
+    named_plan(plan, alias, &name)
+}
+
+pub(super) fn rename(
+    alias: &sqlparser::ast::TableAlias,
+    fields: &mut [Field],
+) -> Result<(), SqlError> {
     if alias.at.is_some() || alias.columns.iter().any(|c| c.data_type.is_some()) {
         return Err(unsupported("typed column aliases"));
     }
     if alias.columns.len() > fields.len() {
-        return Err(SqlError::Syntax("Too many column aliases".into()));
+        return Err(SqlError::AliasWidth {
+            name: ident_name(&alias.name),
+            available: fields.len(),
+            specified: alias.columns.len(),
+        });
     }
     for (field, alias) in fields.iter_mut().zip(&alias.columns) {
         field.name = ident_name(&alias.name);
@@ -190,13 +330,14 @@ pub(super) fn bind<'a>(
     let mut all = Scope { lookup: Some(lookup), outer, ..Scope::default() };
     let mut input = None;
     for TableWithJoins { relation, joins } in from {
-        let (mut left, fields) = scan(relation, lookup, from.len() > 1 || !joins.is_empty(), None)?;
+        let (mut left, fields) =
+            scan(relation, lookup, from.len() > 1 || !joins.is_empty(), None, outer)?;
         let mut local = Scope { fields, lookup: Some(lookup), outer };
         for clause in joins {
             if clause.global {
                 return Err(unsupported("GLOBAL JOIN"));
             }
-            let (right, fields) = scan(&clause.relation, lookup, true, Some(&local))?;
+            let (right, fields) = scan(&clause.relation, lookup, true, Some(&local), outer)?;
             local.append(fields)?;
             let (kind, constraint) = match &clause.join_operator {
                 JoinOperator::Inner(c)

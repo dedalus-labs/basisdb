@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod pg;
 mod width;
 
 use crate::error::SqlError;
@@ -32,6 +33,15 @@ impl LType {
 /// Parse the unsigned magnitude before applying the sign, so `i64::MIN`
 /// and malformed digits at the signed boundary remain distinguishable.
 pub(crate) fn integer_text(text: &str, ty: LType) -> Result<i64, SqlError> {
+    let value = parse_integer(text, ty).and_then(|n| ty.check_integer(n).map(|()| n));
+    value.map_err(|err| match err {
+        SqlError::IntegerRange(_) => SqlError::IntegerInput { text: text.into(), ty },
+        SqlError::InvalidText(_) => SqlError::Input { text: text.into(), ty },
+        err => err,
+    })
+}
+
+fn parse_integer(text: &str, ty: LType) -> Result<i64, SqlError> {
     let text = text.trim_ascii();
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     let (radix, digits) = match digits.as_bytes() {
@@ -87,20 +97,26 @@ pub struct ColumnDesc {
 /// A stored default that is evaluated on each insert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColumnDefault {
+    /// A stored expression that can only refer to non-generated columns.
+    Generated(String),
     /// Allocate a sequence value before writing the row.
     Identity,
     /// Use the transaction start time.
     Now,
     /// Copy the declared string.
     Text(String),
+    /// Decoded B/X literal. Its declared input type survives VARBIT coercion.
+    Bit(String),
 }
 
 /// How the binder sees a table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TableSchema {
     /// One `data` column holding each ingested JSON document.
     Documents,
     Rows(TableDesc),
+    /// One lexically scoped, read-only query result.
+    Common(std::sync::Arc<crate::logical::Logical>),
 }
 
 const DOCUMENT_COLUMNS: &[(&str, LType)] = &[("data", LType::Json)];
@@ -109,10 +125,15 @@ impl TableSchema {
     /// Each column's name and type, in table order.
     pub fn columns(&self) -> Vec<(String, LType)> {
         match self {
+            Self::Common(plan) => {
+                plan.columns().iter().map(|(name, e)| (name.clone(), e.ty())).collect()
+            }
             Self::Documents => {
                 DOCUMENT_COLUMNS.iter().map(|(name, ty)| ((*name).to_owned(), *ty)).collect()
             }
-            Self::Rows(desc) => desc.columns.iter().map(|c| (c.name.clone(), c.ty)).collect(),
+            Self::Rows(desc) => {
+                desc.columns.iter().map(|c| (c.name.clone(), c.ty.base())).collect()
+            }
         }
     }
 }

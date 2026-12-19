@@ -81,6 +81,16 @@ before it.
 
 ## Types
 
+The table below describes the target core representation. The SQL row
+codec currently stores dates as days from 2000-01-01 and preserves
+infinities. Timestamps use Unix microseconds with a reserved encoding
+for the final part of the PostgreSQL range. The [epoch codec](../basisdb-sql/src/temporal/epoch.rs)
+owns comparison, range splitting and wire conversion. An interval uses
+the PostgreSQL 16-byte tuple of microseconds, days and months. An index
+compares its 30-day-month projection and retains the original fields for
+an index-only read. Thus equal spans can still have different calendar
+effects.
+
 | SQL type | Core value | Catalog type |
 |---|---|---|
 | `BIGINT`, `INTEGER`, `SMALLINT`, `SERIAL`, `BIGSERIAL` | `Int`, range checked for the narrower types | `int` |
@@ -102,17 +112,17 @@ before it.
 The column's `dialect` map records the exact SQL type and its modifiers. A
 row is a `Map` from each column's field to its value. SQL `NULL` is a field
 the map lacks, so a JSON `null` inside `JSONB` stays distinct from SQL
-`NULL`. `NUMERIC` `NaN` and infinities, timestamp and date infinities,
+`NULL`. `NUMERIC` `NaN` and infinities,
 arrays of `JSONB`, and arrays of more than one dimension return `0A000`, and
 a timestamp outside the `i64` range returns `22008`. Invalid input returns
-`22P02`. Intervals, `JSON`, `JSONB` and arrays cannot be key or index
+`22P02`. `JSON`, `JSONB` and arrays cannot be key or index
 columns of a `table` dataset, and a range filter on an enum key stays in SQL's logical level,
 since labels sort as text there. SQL never compares values of two different
 SQL types through a core compare.
 
 ### UUID
 
-SQL stores each `UUID` as 16 bytes. Its byte order matches Postgres `uuid`
+The target representation stores each `UUID` as 16 bytes. Its byte order matches Postgres `uuid`
 order and lowercase text order. A value uses 16 bytes instead of 36. Key
 encoding adds a tag, a terminator, and one escape byte per zero byte. A key
 uses 19 bytes plus any escape bytes instead of 39.
@@ -121,12 +131,16 @@ Every UUID version uses the same 16-byte layout. RFC 9562 encodes the version
 inside those 16 bytes. A later UUID version needs nothing beyond a new
 generator.
 
-`uuid_v7()` returns a version 7 UUID. Its first 48 bits hold creation time in
+`uuidv7()` returns a version 7 UUID. Its first 48 bits hold creation time in
 milliseconds. Its byte order follows creation time to the millisecond, up to
-clock skew between nodes. `uuid_v4()` returns a random version 4 UUID.
+clock skew between nodes. `uuidv4()` returns a random version 4 UUID.
 
-A table without a primary key uses a version 4 UUID as its random row id. Keys
-that grow with time land on the table's last range. Load-based splits move
+The current row codec uses canonical lowercase text for UUID columns
+and converts it to 16 bytes for binary clients. New hidden row keys use
+a version 7 UUID assigned once by the writer. Existing keys remain opaque.
+Only `ORDER BY` promises an output order.
+
+Time-ordered keys land on the table's last range. Load-based splits move
 older keys off that range and leave new writes on it
 ([06-sharding-partitioning.md](06-sharding-partitioning.md#hotspots)).
 
@@ -267,10 +281,22 @@ order including the null sentinel. Seek bounds reverse with it. The
 index description records descending fields explicitly. Older readers
 cannot bind these descriptions. Avoid mixed-version use of such indexes.
 
+A hash index accepts one equality key. Its bucket includes the complete
+encoded value so a collision cannot change membership. A B-tree can use
+both equality and range conditions. Only comparison-compatible keys can
+narrow the scan. For example, decimal text cannot probe integer bytes.
+A build-time row count informs the cost of multiple secondary probes.
+That estimate never determines whether a row exists.
+
 A bounded list of constants can yield several probes. Preserve the column
 pairings in row-valued IN. Stop extending a prefix before its Cartesian
 product would exceed 1,000 probes. Never truncate the row set.
 The residual predicate runs on every candidate with SQL NULL semantics.
+
+An independent `IN (SELECT ...)` over a scan, projection and local filters
+can share a set within one statement. The set preserves the distinction
+between no rows and a NULL element. A correlated or volatile expression
+cannot enter this cache. The same equality check guards hash joins.
 
 A nonunique entry stores its missing primary-key components in the suffix.
 Reassemble the base address from the encoded components, fetch that row at
@@ -336,6 +362,34 @@ mode on loopback needs neither. The session accepts the `SET`, `SHOW` and
 `DISCARD` commands drivers and `pg_dump` send, `COPY ... FROM STDIN` for
 loading, and the parts of `pg_catalog` and `information_schema` that ORMs
 and migration tools read, and nothing more.
+
+### Current protocol limits
+
+A simple-query message shares one transaction up to each explicit commit
+or rollback. COPY resolves the visible table before accepting input and
+uses that store until the load ends. Temporary relations are connection
+local and cannot participate in a transaction with the permanent store.
+
+Prepared statements and default text COPY have regression coverage.
+The catalog derives table, column, index and dependency rows from the
+transaction's pinned descriptors. A read-only transaction rejects mutations
+before any identity reservation or COPY input. An ACCESS SHARE lock checks
+the requested relations at the pinned revision. Concurrent DDL can proceed
+while the reader continues to see the older revision.
+
+The [qualification suite](../tests/sql/README.md) restores a plain table
+dump and a whole custom archive into fresh PostgreSQL databases. Both
+omit owners and ACLs. This coverage excludes general schema migration.
+SERIAL and identity columns expose owned sequences over the actual
+reservation keys. A dump reads the counter at the pinned revision.
+A fresh sequence exports its start with `is_called = false`. A used one
+exports the last reservation, including gaps left by rolled-back inserts.
+Computing it from the maximum row value would lose gaps and confuse an
+explicit ID with a reservation. Binary support and catalogs are partial.
+
+The scalar routine subset supports bounded expressions
+and has no access to the session command dispatcher. General PL/pgSQL
+remains outside this contract.
 
 ## Out of Scope
 

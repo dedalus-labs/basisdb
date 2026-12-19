@@ -10,88 +10,33 @@
 //! without suspending writes for a separate backfill phase.
 
 mod access;
+mod cover;
+mod entry;
+pub(crate) use cover::ordered;
+pub(crate) mod metadata;
 
-pub(crate) use access::candidates;
+pub(crate) use access::{candidates, explain};
 
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included};
 
-use basisdb_mvcc::txn::prefix_range;
-use basisdb_mvcc::{KeyValue, Value};
-use sqlparser::ast::{
-    BinaryOperator, CreateIndex, Expr, IndexColumn, ObjectName, ObjectType, OrderBySort, Statement,
-    Value as SqlValue,
-};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
-
-use crate::SqlError;
 use crate::bind::{ident_name, object_name};
 use crate::catalog::TableDesc;
 use crate::kv::keys;
 use crate::logical::LType;
 use crate::rows::RowError;
 use crate::write::Plan;
+use basisdb_mvcc::txn::prefix_range;
+use basisdb_mvcc::{KeyValue, Value};
+use sqlparser::ast::{
+    BinaryOperator, CreateIndex, Expr, IndexColumn, ObjectName, ObjectType, OrderBySort, Statement,
+    Value as SqlValue,
+};
 
 const CATALOG: &[u8] = b"sql/i/";
 const ENTRIES: &[u8] = b"sql/x/";
 
-pub(crate) fn parse(sql: &str) -> Result<Vec<Statement>, SqlError> {
-    parse_sql(sql).map(|(statements, _)| statements)
-}
-
-/// Concurrent indexes must run alone, outside explicit or implicit blocks.
-pub(crate) fn parse_wire(sql: &str, in_transaction: bool) -> Result<Vec<Statement>, SqlError> {
-    let (statements, concurrent_drop) = parse_sql(sql)?;
-    if (in_transaction || statements.len() > 1)
-        && (concurrent_drop
-            || statements
-                .iter()
-                .any(|s| matches!(s, Statement::CreateIndex(index) if index.concurrently)))
-    {
-        return Err(crate::error::unsupported("concurrent index DDL inside a transaction"));
-    }
-    Ok(statements)
-}
-
-/// sqlparser recognizes CONCURRENTLY on CREATE INDEX but lacks it on DROP.
-/// Normalize only the three opening keywords, preserving literals, quoted
-/// identifiers, comments and source positions.
-fn parse_sql(sql: &str) -> Result<(Vec<Statement>, bool), SqlError> {
-    let dialect = PostgreSqlDialect {};
-    let mut tokens = Tokenizer::new(&dialect, sql)
-        .tokenize_with_location()
-        .map_err(|e| SqlError::Syntax(e.to_string()))?;
-    let mut concurrent_drop = false;
-    let mut expected = Keyword::DROP;
-    tokens.retain(|t| {
-        expected = match &t.token {
-            Token::Whitespace(_) => return true,
-            Token::SemiColon => Keyword::DROP,
-            Token::Word(word) if word.keyword == expected => match expected {
-                Keyword::DROP => Keyword::INDEX,
-                Keyword::INDEX => Keyword::CONCURRENTLY,
-                Keyword::CONCURRENTLY => {
-                    concurrent_drop = true;
-                    expected = Keyword::NoKeyword;
-                    return false;
-                }
-                _ => Keyword::NoKeyword,
-            },
-            _ => Keyword::NoKeyword,
-        };
-        true
-    });
-    Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
-        .map(|statements| (statements, concurrent_drop))
-        .map_err(|e| SqlError::Syntax(e.to_string()))
-}
-
-fn metadata_key(name: &str) -> Vec<u8> {
+pub(crate) fn metadata_key(name: &str) -> Vec<u8> {
     [CATALOG, name.as_bytes()].concat()
 }
 
@@ -125,8 +70,13 @@ pub(crate) fn ddl(plan: &mut Plan<'_>, statement: &Statement) -> Result<(), RowE
             let [name] = names.as_slice() else {
                 return Err(RowError::Unsupported("dropping multiple indexes".into()));
             };
-            let name = identifier(name)?;
+            let name = crate::bind::relation_name(name)?;
             match plan.get(metadata_key(&name))? {
+                Some(record) if matches!(&record.record.value,Value::Map(map) if map.get("constraint")==Some(&Value::Bool(true))) => {
+                    Err(RowError::Unsupported(format!(
+                        "cannot drop index {name} required by a constraint"
+                    )))
+                }
                 Some(record) => remove(plan, &record),
                 None if *if_exists => Ok(()),
                 None => Err(RowError::UndefinedTable(name)),
@@ -136,11 +86,30 @@ pub(crate) fn ddl(plan: &mut Plan<'_>, statement: &Statement) -> Result<(), RowE
     }
 }
 
+fn implicit_name(table: &TableDesc, fields: &[Value], suffix: &str) -> Result<String, RowError> {
+    let names = fields
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => Ok(s.as_str()),
+            Value::List(pair) => match pair.first() {
+                Some(Value::Str(s)) => Ok(s.as_str()),
+                _ => Err(RowError::Corrupt("invalid index key".into())),
+            },
+            _ => Err(RowError::Corrupt("invalid index key".into())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let name = format!("{}_{}_{suffix}", table.name, names.join("_"));
+    if name.len() > 63 {
+        return Err(RowError::Unsupported("index name longer than 63 bytes".into()));
+    }
+    Ok(name)
+}
+
 fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
     let CreateIndex {
-        name: Some(name),
+        name,
         table_name,
-        using: None,
+        using,
         columns,
         unique,
         concurrently: _,
@@ -165,50 +134,98 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
         return Err(RowError::Unsupported(create.to_string()));
     }
 
-    let name = identifier(name)?;
-    let table = plan.require_table(&identifier(table_name)?)?;
-    if exists(plan, &name)? || plan.describe(&name)?.is_some() {
+    let table = plan.require_table(&crate::bind::relation_name(table_name)?)?;
+    let mut fields =
+        columns.iter().map(|field| bind_key(field, &table)).collect::<Result<Vec<_>, _>>()?;
+    let name = match name {
+        Some(name) => identifier(name)?,
+        None => implicit_name(&table, &fields, "idx")?,
+    };
+    match using {
+        None | Some(sqlparser::ast::IndexType::BTree) => {}
+        Some(sqlparser::ast::IndexType::Hash)
+            if !unique && fields.len() == 1 && columns[0].column.options.sort.is_none() =>
+        {
+            fields[0] = Value::List(vec![fields[0].clone(), Value::Str("hash".into())]);
+        }
+        _ => return Err(RowError::Unsupported(create.to_string())),
+    }
+    if exists(plan, &name)? || plan.describe(&name)?.is_some() || crate::view::exists(plan, &name)?
+    {
         if *if_not_exists {
             return Ok(());
         }
         return Err(RowError::DuplicateTable(name));
     }
-    let fields = columns.iter().map(|field| bind_key(field, &table)).collect::<Result<_, _>>()?;
-    let filter = if let Some(expr) = predicate {
-        let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = expr else {
-            return Err(RowError::Unsupported(expr.to_string()));
-        };
-        let (Expr::Identifier(id), Expr::Value(lit)) = (&**left, &**right) else {
-            return Err(RowError::Unsupported(expr.to_string()));
-        };
-        let SqlValue::SingleQuotedString(value) = &lit.value else {
-            return Err(RowError::Unsupported(expr.to_string()));
-        };
-        Value::List(vec![Value::Str(ident_name(id)), Value::Str(value.clone())])
-    } else {
-        Value::Null
-    };
-    let metadata = Value::Map(BTreeMap::from([
-        ("table".into(), Value::Str(table.name.clone())),
-        ("columns".into(), Value::List(fields)),
-        ("unique".into(), Value::Bool(*unique)),
-        ("filter".into(), filter),
-    ]));
+    let filter = predicate.as_ref().map(bind_predicate).transpose()?.unwrap_or(Value::Null);
+    let rows = plan.read(&table, None)?;
+    let kind = if *unique { Kind::Unique } else { Kind::Secondary };
+    let mut fields = definition(&table, fields, kind, filter);
+    // A stale size estimate can affect cost, never visibility.
+    let count = i64::try_from(rows.len()).map_err(|_| RowError::Limit("index cardinality"))?;
+    fields.insert("rows".into(), Value::Int(count));
+    let metadata = Value::Map(fields);
     let index = Index::bind(&name, &table, &metadata)?;
     // A free name owns no entries. This scan's range compare also covers
     // every entry the build writes, so the build pays one compare per row.
     if !plan.scan(prefix_range(index.prefix()))?.is_empty() {
         return Err(RowError::Corrupt(format!("entries without an index {name}")));
     }
-    for (kv, row) in plan.read(&table, None)? {
+    for (kv, row) in rows {
         // Deletions are invisible to the range's "nothing newer" check.
         plan.observe(&kv);
         if let Some((entry, value)) = index.entry(&kv.key, Some(&row))?
             && !plan.put_scanned(entry, value)
         {
-            return Err(RowError::UniqueIndex(name));
+            return Err(index.duplicate(&row));
         }
     }
+    plan.put(metadata_key(&name), metadata, None);
+    Ok(())
+}
+
+fn bind_predicate(expr: &Expr) -> Result<Value, RowError> {
+    let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = expr else {
+        return Err(RowError::Unsupported(expr.to_string()));
+    };
+    let (Expr::Identifier(id), Expr::Value(lit)) = (&**left, &**right) else {
+        return Err(RowError::Unsupported(expr.to_string()));
+    };
+    let SqlValue::SingleQuotedString(value) = &lit.value else {
+        return Err(RowError::Unsupported(expr.to_string()));
+    };
+    Ok(Value::List(vec![Value::Str(ident_name(id)), Value::Str(value.clone())]))
+}
+
+fn definition(
+    table: &TableDesc,
+    fields: Vec<Value>,
+    kind: Kind,
+    filter: Value,
+) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("constraint".into(), Value::Bool(kind.is_constraint())),
+        ("table".into(), Value::Str(table.name.clone())),
+        ("columns".into(), Value::List(fields)),
+        ("unique".into(), Value::Bool(kind.is_unique())),
+        ("filter".into(), filter),
+    ])
+}
+
+/// CREATE TABLE has no pre-existing rows to backfill.
+pub(crate) fn declare_unique(
+    plan: &mut Plan<'_>,
+    table: &TableDesc,
+    columns: Vec<String>,
+) -> Result<(), RowError> {
+    let fields = columns.into_iter().map(Value::Str).collect::<Vec<_>>();
+    let name = implicit_name(table, &fields, "key")?;
+    if exists(plan, &name)? || plan.describe(&name)?.is_some() || crate::view::exists(plan, &name)?
+    {
+        return Err(RowError::DuplicateTable(name));
+    }
+    let metadata = Value::Map(definition(table, fields, Kind::UniqueConstraint, Value::Null));
+    Index::bind(&name, table, &metadata)?;
     plan.put(metadata_key(&name), metadata, None);
     Ok(())
 }
@@ -250,12 +267,23 @@ fn index_name(record: &KeyValue) -> Result<&str, RowError> {
 }
 
 fn remove(plan: &mut Plan<'_>, record: &KeyValue) -> Result<(), RowError> {
-    let name = index_name(record)?;
-    let start = [ENTRIES, name.as_bytes(), &[0]].concat();
-    let end = [ENTRIES, name.as_bytes(), &[1]].concat();
-    plan.delete_range((Included(start), Excluded(end)))?;
+    clear(plan, index_name(record)?)?;
     plan.delete(record);
     Ok(())
+}
+
+fn clear(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
+    let start = [ENTRIES, name.as_bytes(), &[0]].concat();
+    let end = [ENTRIES, name.as_bytes(), &[1]].concat();
+    plan.delete_range((Included(start), Excluded(end)))
+}
+
+/// Keep all index definitions while deleting their entries atomically with the heap.
+pub(crate) fn truncate(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
+    for index in catalog(plan, name)? {
+        clear(plan, index_name(&index)?)?;
+    }
+    plan.delete_range(keys::rows(name))
 }
 
 pub(crate) fn drop_table(plan: &mut Plan<'_>, name: &str) -> Result<(), RowError> {
@@ -279,7 +307,7 @@ fn owner(record: &KeyValue) -> Result<&str, RowError> {
 /// protect each descriptor from a concurrent DROP.
 fn catalog(plan: &mut Plan<'_>, table: &str) -> Result<Vec<KeyValue>, RowError> {
     let mut records = Vec::new();
-    for record in plan.scan((Included(CATALOG.to_vec()), Excluded(b"sql/i0".to_vec())))? {
+    for record in metadata::scan(plan)? {
         if owner(&record)? == table {
             plan.observe(&record);
             records.push(record);
@@ -313,17 +341,95 @@ impl Indexes {
     }
 }
 
-struct Index {
-    name: String,
-    unique: bool,
-    columns: Vec<usize>,
-    descending: Vec<bool>,
+/// The catalog and the writer must agree about the source of uniqueness.
+/// A standalone unique index cannot be restored as a table constraint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Primary,
+    UniqueConstraint,
+    Unique,
+    Secondary,
+}
+
+impl Kind {
+    pub(crate) fn is_constraint(self) -> bool {
+        matches!(self, Self::Primary | Self::UniqueConstraint)
+    }
+    pub(crate) fn is_unique(self) -> bool {
+        self != Self::Secondary
+    }
+}
+
+pub(crate) struct Index {
+    pub(crate) hashed: bool,
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+    pub(crate) columns: Vec<usize>,
+    pub(crate) descending: Vec<bool>,
+    // Non-injective order keys need their original fields for projection.
+    include: Vec<usize>,
+    build_rows: Option<usize>,
+    labels: Vec<String>,
     suffix: Vec<usize>,
     hidden: bool,
-    filter: Option<(usize, Value)>,
+    pub(crate) filter: Option<(usize, Value)>,
 }
 
 impl Index {
+    fn components(
+        name: &str,
+        table: &TableDesc,
+        columns: &[Value],
+        unique: bool,
+        column: impl Fn(&Value) -> Result<usize, RowError>,
+    ) -> Result<(Vec<usize>, Vec<bool>, bool), RowError> {
+        let invalid = || RowError::Corrupt(format!("invalid index {name}"));
+        let mut descending = Vec::with_capacity(columns.len());
+        let mut hashed = false;
+        let columns = columns
+            .iter()
+            .map(|key| {
+                let (name, desc) = match key {
+                    Value::Str(_) => (key, false),
+                    Value::List(parts) => match parts.as_slice() {
+                        [name, Value::Str(order)] if order == "desc" => (name, true),
+                        [name, Value::Str(method)]
+                            if method == "hash" && columns.len() == 1 && !unique =>
+                        {
+                            hashed = true;
+                            (name, false)
+                        }
+                        _ => return Err(invalid()),
+                    },
+                    _ => return Err(invalid()),
+                };
+                descending.push(desc);
+                column(name)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for &pos in &columns {
+            if !matches!(
+                table.columns[pos].ty.base(),
+                LType::Text
+                    | LType::Interval
+                    | LType::Oid
+                    | LType::Real
+                    | LType::Double
+                    | LType::Uuid
+                    | LType::Date
+                    | LType::Time(_)
+                    | LType::Timestamp
+                    | LType::Timestamptz
+                    | LType::Bit(_)
+                    | LType::VarBit(_)
+            ) && !table.columns[pos].ty.is_integer()
+            {
+                return Err(RowError::Unsupported(format!("index on {}", table.columns[pos].ty)));
+            }
+        }
+        Ok((columns, descending, hashed))
+    }
+
     fn bind(name: &str, table: &TableDesc, metadata: &Value) -> Result<Self, RowError> {
         let invalid = || RowError::Corrupt(format!("invalid index {name}"));
         let Value::Map(fields) = metadata else { return Err(invalid()) };
@@ -341,27 +447,8 @@ impl Index {
         if columns.is_empty() {
             return Err(invalid());
         }
-        let mut descending = Vec::with_capacity(columns.len());
-        let columns = columns
-            .iter()
-            .map(|key| {
-                let (name, desc) = match key {
-                    Value::Str(_) => (key, false),
-                    Value::List(parts) => match parts.as_slice() {
-                        [name, Value::Str(order)] if order == "desc" => (name, true),
-                        _ => return Err(invalid()),
-                    },
-                    _ => return Err(invalid()),
-                };
-                descending.push(desc);
-                column(name)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for &pos in &columns {
-            if table.columns[pos].ty != LType::Text && !table.columns[pos].ty.is_integer() {
-                return Err(RowError::Unsupported(format!("index on {}", table.columns[pos].ty)));
-            }
-        }
+        let (columns, descending, hashed) =
+            Self::components(name, table, columns, *unique, column)?;
         let filter = match filter {
             Value::Null => None,
             Value::List(pair) => {
@@ -380,97 +467,30 @@ impl Index {
         // in its suffix. This matters for a wide key indexed in reverse order.
         let suffix = table.primary_key.iter().copied().filter(|i| !columns.contains(i)).collect();
         Ok(Self {
+            include: columns
+                .iter()
+                .copied()
+                .filter(|&i| !*unique && !hashed && table.columns[i].ty == LType::Interval)
+                .collect(),
+            build_rows: match fields.get("rows") {
+                None => None,
+                Some(Value::Int(n)) => Some(usize::try_from(*n).map_err(|_| invalid())?),
+                _ => return Err(invalid()),
+            },
+            labels: columns.iter().map(|&i| table.columns[i].name.clone()).collect(),
             name: name.to_owned(),
-            unique: *unique,
+            hashed,
+            kind: match (unique, fields.get("constraint")) {
+                (true, Some(Value::Bool(true))) => Kind::UniqueConstraint,
+                (true, None | Some(Value::Bool(false))) => Kind::Unique,
+                (false, None | Some(Value::Bool(false))) => Kind::Secondary,
+                _ => return Err(invalid()),
+            },
             columns,
             descending,
             suffix,
             filter,
             hidden: table.primary_key.is_empty(),
         })
-    }
-
-    fn prefix(&self) -> Vec<u8> {
-        [ENTRIES, self.name.as_bytes(), &[0]].concat()
-    }
-
-    /// An enforced unique key stores the row key. Other entries include
-    /// any remaining primary-key fields so equal values can coexist, including NULLs.
-    fn entry(
-        &self,
-        key: &[u8],
-        row: Option<&[Value]>,
-    ) -> Result<Option<(Vec<u8>, Value)>, RowError> {
-        let Some(row) = row else { return Ok(None) };
-        if let Some((i, expected)) = &self.filter
-            && row[*i] != *expected
-        {
-            return Ok(None);
-        }
-        let mut out = self.prefix();
-        let mut enforce = self.unique;
-        for (&i, &desc) in self.columns.iter().zip(&self.descending) {
-            enforce &= row[i] != Value::Null;
-            keys::append_ordered(&mut out, &row[i], desc)?;
-        }
-        let value = if enforce {
-            Value::Bytes(key.to_vec())
-        } else {
-            if self.hidden {
-                out.extend_from_slice(key);
-            }
-            for &i in &self.suffix {
-                keys::append_key(&mut out, &row[i])?;
-            }
-            Value::Null
-        };
-        Ok(Some((out, value)))
-    }
-
-    fn replace(
-        &self,
-        plan: &mut Plan<'_>,
-        key: &[u8],
-        old: Option<&[Value]>,
-        new: Option<&[Value]>,
-    ) -> Result<(), RowError> {
-        let before = self.entry(key, old)?;
-        let after = self.entry(key, new)?;
-        if before == after {
-            return Ok(());
-        }
-        if let Some((old, owner)) = before {
-            let found =
-                plan.get(old)?.filter(|seen| seen.record.value == owner).ok_or_else(|| {
-                    RowError::Corrupt(format!("missing or misowned key in {}", self.name))
-                })?;
-            plan.delete(&found);
-        }
-        if let Some((next, value)) = after {
-            if plan.get(next.clone())?.is_some() {
-                return Err(RowError::UniqueIndex(self.name.clone()));
-            }
-            plan.put(next, value, None);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_wire;
-
-    #[test]
-    fn require_autocommit_for_concurrent_ddl() {
-        for sql in [
-            "DROP /* retained */ INDEX CONCURRENTLY IF EXISTS rev",
-            "CREATE INDEX CONCURRENTLY rev ON t (id)",
-        ] {
-            assert!(parse_wire(sql, false).is_ok());
-            assert!(parse_wire(sql, true).is_err());
-            assert!(parse_wire(&format!("BEGIN; {sql}"), false).is_err());
-        }
-        assert!(parse_wire(r#"DROP INDEX "concurrently""#, true).is_ok());
-        assert!(parse_wire("SELECT 'DROP INDEX CONCURRENTLY a;'", true).is_ok());
     }
 }

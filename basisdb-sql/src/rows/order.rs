@@ -72,12 +72,25 @@ pub(super) fn sort(
     let keys = keys
         .iter()
         .map(|&spec| {
-            let decimals = if columns[spec.column].1.ty() == LType::Numeric {
+            let ty = columns[spec.column].1.ty().base();
+            let decimals = if matches!(
+                ty,
+                LType::Numeric | LType::Interval | LType::Timestamp | LType::Timestamptz
+            ) {
                 Some(
                     rows.iter()
                         .map(|row| {
                             let v = &row[spec.column];
-                            (v != &Value::Null).then(|| numeric::decimal(v)).transpose()
+                            match (ty, v) {
+                                (_, Value::Null) => Ok(None),
+                                (LType::Timestamp | LType::Timestamptz, Value::Int(n)) => {
+                                    Ok(Some(BigDecimal::from(crate::temporal::timestamp_key(*n))))
+                                }
+                                (LType::Interval, Value::Bytes(b)) => Ok(Some(BigDecimal::from(
+                                    crate::interval::Interval::decode(b)?.key(),
+                                ))),
+                                _ => numeric::decimal(v).map(Some),
+                            }
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 )

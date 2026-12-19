@@ -9,14 +9,14 @@
 # any directory. --strict checks the five required SELECT files instead of
 # regenerating the report and fails on any missing coverage.
 #
-#   $1                 Optional --strict selects the required checks.
+#   $1                 Use --strict for the gate or --all to print every file.
 #   SLT_CACHE          Verified archive cache, under HOME by default.
 #   SQLCHECK           Path to a built checker, otherwise build it here.
 #   CARGO_TARGET_DIR   Cargo build output directory.
 set -euo pipefail
 
-if (( $# > 1 )) || [[ $# == 1 && $1 != --strict ]]; then
-  printf 'Usage: %s [--strict]\n' "$0" >&2
+if (( $# > 1 )) || [[ $# == 1 && $1 != --strict && $1 != --all ]]; then
+  printf 'Usage: %s [--strict|--all]\n' "$0" >&2
   exit 2
 fi
 
@@ -51,11 +51,29 @@ printf '%s  %s\n' "$SHA256" "$archive" | shasum -a 256 -c >/dev/null
 if [[ $archive != "$ARCHIVE" ]]; then
   mv "$archive" "$ARCHIVE"
 fi
-tar -xzf "$ARCHIVE" -C "$WORK" "${FILES[@]/#/sqllogictest-$COMMIT/test/}"
+if [[ ${1:-} == --all ]]; then
+  tar -xzf "$ARCHIVE" -C "$WORK" "sqllogictest-$COMMIT/test"
+else
+  tar -xzf "$ARCHIVE" -C "$WORK" "${FILES[@]/#/sqllogictest-$COMMIT/test/}"
+fi
 
 if [[ -z ${SQLCHECK:-} ]]; then
   cargo build --release --locked -p basisdb-sqltest --bin bdb-sqlcheck --manifest-path "$ROOT/Cargo.toml"
   SQLCHECK="${CARGO_TARGET_DIR:-$ROOT/target}/release/bdb-sqlcheck"
+fi
+if [[ ${1:-} == --all ]]; then
+  cd "$CORPUS"
+  find . -type f -name '*.test' | LC_ALL=C sort > "$WORK/paths"
+  files=()
+  while IFS= read -r path; do
+    files+=("${path#./}")
+  done < "$WORK/paths"
+  if (( ${#files[@]} != 622 )); then
+    printf 'Expected 622 files in the pinned archive, found %s\n' "${#files[@]}" >&2
+    exit 1
+  fi
+  "$SQLCHECK" slt --target in-process "${files[@]}"
+  exit 0
 fi
 if (( $# )); then
   (cd "$CORPUS" && "$SQLCHECK" slt --strict "${REQUIRED[@]}")

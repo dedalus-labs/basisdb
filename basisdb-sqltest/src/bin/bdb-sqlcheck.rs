@@ -19,6 +19,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use miette::{IntoDiagnostic, Result};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rayon::prelude::*;
 
 #[derive(Parser)]
 #[command(name = "bdb-sqlcheck", about = "Check BasisDB's SQL against SQLite or Postgres")]
@@ -112,10 +113,22 @@ fn main() -> Result<()> {
 }
 
 fn run_slt(files: &[PathBuf], top: usize, strict: bool) -> Result<()> {
+    // Only files are independent. Preserve record order and collect in
+    // input order so diagnostics are deterministic across worker counts.
+    let results: Vec<_> = files
+        .par_iter()
+        .map(|path| {
+            let mut reasons = Reasons::new();
+            let report = slt::run_file(path, &mut reasons).into_diagnostic()?;
+            Ok((report, reasons))
+        })
+        .collect::<Result<_>>()?;
     let mut reasons = Reasons::new();
     let mut reports = Vec::with_capacity(files.len());
-    for path in files {
-        let report = slt::run_file(path, &mut reasons).into_diagnostic()?;
+    for (path, (report, counts)) in files.iter().zip(results) {
+        for (reason, count) in counts {
+            *reasons.entry(reason).or_default() += count;
+        }
         reports.push((path.display().to_string(), report));
     }
     print!("{}", Summary { files: &reports, reasons: &reasons, top });

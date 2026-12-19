@@ -9,19 +9,30 @@
 //! engine, writes as one transaction each.
 
 mod bind;
+pub mod bits;
 pub mod catalog;
 mod error;
+mod explain;
+mod float;
 mod index;
+mod input;
+pub use input::InputType;
+pub mod interval;
 pub mod kv;
 pub mod logical;
 mod lower;
+mod parse;
 mod planner;
+pub mod temporal;
 pub use planner::Planner;
+mod routine;
 pub mod rows;
 mod schema;
 pub mod serve;
 pub mod session;
+mod settings;
 mod time;
+mod view;
 mod write;
 
 use basisdb_columnar::plan::Plan;
@@ -51,7 +62,7 @@ impl Error {
 }
 
 pub fn parse(sql: &str) -> Result<Vec<Statement>, SqlError> {
-    index::parse(sql)
+    parse::parse(sql)
 }
 
 /// The table the benchmark queries in `tests/queries.sql` read.
