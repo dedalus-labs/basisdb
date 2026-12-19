@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use basisdb_columnar::segment::Segment;
 use basisdb_columnar::store::read_table;
-use basisdb_mvcc::Txn;
 use basisdb_sql::JSONBENCH_TABLE;
+use basisdb_sql::kv::WriteBatch;
 use basisdb_sql::kv::{Kv, KvError, Memory, Pinned};
 use basisdb_sql::serve::{Catalog, CatalogError, Login, serve};
 use clap::{Parser, Subcommand};
@@ -54,7 +54,7 @@ impl Kv for Directory {
         self.tables.snapshot()
     }
 
-    fn commit(&self, txn: Txn) -> impl Future<Output = Result<bool, KvError>> + Send {
+    fn commit(&self, txn: WriteBatch) -> impl Future<Output = Result<bool, KvError>> + Send {
         self.tables.commit(txn)
     }
 }

@@ -79,7 +79,7 @@ pub(crate) fn ddl(plan: &mut Plan<'_>, statement: &Statement) -> Result<(), RowE
                 }
                 Some(record) => remove(plan, &record),
                 None if *if_exists => Ok(()),
-                None => Err(RowError::UndefinedTable(name)),
+                None => Err(RowError::UndefinedIndex(name)),
             }
         }
         _ => Err(RowError::Unsupported(statement.to_string())),

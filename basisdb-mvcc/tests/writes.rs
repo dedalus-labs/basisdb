@@ -169,3 +169,77 @@ fn large_branch_conflict_detection_is_exact(tc: TestCase) {
         assert!(actual.is_ok(), "unique 1024-op branch was refused: {actual:?}");
     }
 }
+
+/// Exercise the Rust adapter around the verified merge decision. The
+/// standard range predicate is independent of cut ordering and binary search.
+#[test]
+fn delete_index_matches_raw_bounds() {
+    let keys: &[&[u8]] = &[b"", b"\0", b"a", b"a\0", b"a\0\0", b"b", b"\xff", b"\xff\0"];
+    let mut bounds = vec![Bound::Unbounded];
+    for key in keys {
+        bounds.extend([Bound::Included(key.to_vec()), Bound::Excluded(key.to_vec())]);
+    }
+    let spans: Vec<_> = bounds
+        .iter()
+        .flat_map(|start| bounds.iter().map(move |end| (start.clone(), end.clone())))
+        .collect();
+    for a in &spans {
+        for b in &spans {
+            let mut ops = [
+                Op::DeleteRange { keys: a.clone() },
+                Op::DeleteRange { keys: b.clone() },
+                Op::Put { key: Vec::new(), value: Value::Null },
+            ];
+            for key in keys {
+                let key = key.to_vec();
+                ops[2] = Op::Put { key: key.clone(), value: Value::Null };
+                let expected = if a.contains(&key) || b.contains(&key) {
+                    Err(Conflict::DuplicateKey { key })
+                } else {
+                    Ok(())
+                };
+                assert_eq!(basisdb_mvcc::txn::check_writes(&ops), expected, "{ops:?}");
+            }
+        }
+    }
+}
+
+/// Only the conflict index may merge deletes. Each operation reports the
+/// rows still visible when its turn arrives, even in reverse key order.
+#[test]
+fn overlapping_deletes_keep_individual_counts() -> Result<(), Conflict> {
+    use basisdb_mvcc::Response::DeleteRange;
+    let store = Store::new();
+    let success = (0..5).map(|i| Op::Put { key: key(i), value: Value::Null }).collect();
+    store.apply(1, Txn { success, ..Txn::default() }, Events::Skip)?;
+
+    let delete =
+        |lo, hi| Op::DeleteRange { keys: (Bound::Included(key(lo)), Bound::Excluded(key(hi))) };
+    let success = vec![delete(2, 5), delete(0, 4), delete(1, 3)];
+    let applied = store.apply(2, Txn { success, ..Txn::default() }, Events::Collect)?;
+    assert_eq!(applied.responses, [3, 2, 0].map(|deleted| DeleteRange { deleted }));
+    assert_eq!(applied.events.len(), 5);
+    Ok(())
+}
+
+/// A shorter nested delete cannot shorten an earlier delete. Even with
+/// overlapping bounds, conflicts are reported in the original write order.
+#[test]
+fn nested_deletes_keep_the_longest_covering_span() {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let put = |key: &[u8]| Op::Put { key: key.to_vec(), value: Value::Null };
+    let mut ops = vec![
+        Op::DeleteRange { keys: (Unbounded, Excluded(b"a".to_vec())) },
+        Op::DeleteRange { keys: (Excluded(b"a".to_vec()), Included(b"y".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"b".to_vec()), Excluded(b"c".to_vec())) },
+        Op::DeleteRange { keys: (Excluded(b"z".to_vec()), Unbounded) },
+        put(b"a"),
+        put(b"z"),
+    ];
+    assert_eq!(basisdb_mvcc::txn::check_writes(&ops), Ok(()));
+    ops.extend([put(b"y"), put(b"a\0"), put(b"z\0")]);
+    assert_eq!(
+        basisdb_mvcc::txn::check_writes(&ops),
+        Err(Conflict::DuplicateKey { key: b"y".to_vec() })
+    );
+}

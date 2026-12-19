@@ -326,6 +326,19 @@ interactive transaction
 ([08-transactions.md](08-transactions.md#interactive-transactions)) and
 returns `40001` to the client.
 
+Each write transaction reduces to snapshot predicates and the final
+edits to rows, indexes and descriptors. Both storage backends accept the
+same validated batch. All its changes become visible at one revision.
+A failed predicate publishes none of them. An unknown commit outcome
+(`40003`) must be reconciled before retrying.
+
+A write statement buffers up to 32,768 affected rows. The
+[physical limits](14-storage.md#limits) apply to the entire transaction,
+including earlier statements and index entries. Exceeding either budget
+returns `54000` before proposal. Splitting a write would expose a prefix
+and invalidate the snapshot checks. Identity reservations on published
+tables commit separately and can leave gaps after an abort.
+
 Every transaction is serializable
 ([08-transactions.md](08-transactions.md#guarantees)). A request for a weaker
 level runs serializable, which the SQL standard allows. `SELECT ... FOR

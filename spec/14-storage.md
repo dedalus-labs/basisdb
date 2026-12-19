@@ -483,8 +483,17 @@ typed errors. The leader checks each limit before a request enters the log.
 Applied entries always apply, so replicas whose configuration differs never
 diverge.
 
-- A transaction carries at most 1,024 operations and 256 KiB of keys and
-  inline values. A range delete counts as one operation whatever its span. Blob pointers count by their size, not their blob's.
+- The KV transaction RPC accepts up to 1,024 comparisons, 1,024 operations
+  across both branches and 256 KiB of keys and inline values. A range
+  delete counts as one operation regardless of span.
+- A [native SQL batch](16-sql.md#transactions) fits in one log entry.
+  Its encoded limit is 8 MiB, including up to 65,536 comparisons and
+  65,536 edits. Both paths share the 1,280-byte stored key limit and the
+  64 KiB typed value budget, including field names and 8 bytes per node.
+- The live watch feed budgets 8 MiB of event payloads per range. When a
+  revision does not fit, the feed records its span and revision so readers
+  can retrieve the same events from history. Each watch response still
+  carries one complete revision. Size the client's receive limit accordingly.
 - The leader checks `[storage] max_store_bytes` against each range's stored
   bytes and proposed writes. Disk accounts for active and frozen memtables
   and live run files. Memory accounts for the versions it holds. The limit

@@ -5,6 +5,8 @@
 
 //! SQL tables on three nodes, through the session the SQL listener runs.
 
+mod large;
+
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -21,8 +23,8 @@ use super::cluster::Cluster;
 use super::versioned::ALL;
 use super::{WAIT_LIMIT, until};
 use crate::service::KvApi;
-use crate::sql::request_of;
-use crate::txn::admit;
+use crate::txn::TxnCommand;
+use basisdb_sql::kv::WriteBatch;
 
 /// How often a statement follows leadership before the test gives up.
 const MOVES: usize = 20;
@@ -93,7 +95,7 @@ async fn invariant_sql_tables_survive_leader_loss() -> Result<()> {
 /// Invariant: every transaction SQL commits reaches the store as written, so
 /// the compares that validate a statement's reads are the ones applied.
 /// Witness: a whole-table read compare, an absent-key compare, a put and a
-/// range delete, carried through the Txn request and the node's admission.
+/// range delete, carried through write admission and the Raft command.
 #[test]
 fn invariant_sql_transactions_survive_admission() -> Result<()> {
     let key = b"sql/r/t\x00k".to_vec();
@@ -112,8 +114,19 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         ],
         failure: Vec::new(),
     };
-    let (admitted, _) = admit(&request_of(&txn)?)?;
+    let admitted = TxnCommand::write(WriteBatch::try_from(txn.clone())?);
+    assert_eq!(admitted.success.len(), 0);
+    assert_eq!(admitted.failure.len(), 0);
     assert_eq!(txn, admitted.txn);
+
+    // Even at the largest timestamp, a full native batch leaves enough
+    // room for the command tag, client metadata and empty reports.
+    let entry = crate::command::KvEntry {
+        at_ms: u64::MAX,
+        command: crate::command::KvCommand::Txn { client_id: 0, sequence: 0, txn: admitted },
+    };
+    let overhead = postcard::to_stdvec(&entry)?.len() - postcard::to_stdvec(&txn)?.len();
+    assert!(basisdb_sql::kv::MAX_BATCH_BYTES + overhead <= crate::transport::MAX_COMMAND_BYTES);
     let unbounded = Txn {
         compares: vec![Compare {
             keys: (Bound::Included(b"sql/".to_vec()), Bound::Unbounded),
@@ -122,7 +135,7 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         }],
         ..txn
     };
-    assert!(matches!(request_of(&unbounded), Err(KvError::Internal(_))));
+    assert!(matches!(WriteBatch::try_from(unbounded), Err(KvError::Internal(_))));
     Ok(())
 }
 
@@ -152,7 +165,7 @@ impl Kv for Racing {
         pin
     }
 
-    async fn commit(&self, txn: Txn) -> Result<bool, KvError> {
+    async fn commit(&self, txn: WriteBatch) -> Result<bool, KvError> {
         if let Some(after) = &self.after {
             after.notified().await;
         }

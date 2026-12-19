@@ -55,6 +55,12 @@ pub(crate) struct TxnCommand {
 }
 
 impl TxnCommand {
+    /// SQL reads only the commit decision. Empty report vectors suppress
+    /// per-operation response construction without changing the applied ops.
+    pub(crate) fn write(batch: basisdb_sql::kv::WriteBatch) -> Self {
+        Self { txn: batch.into_txn(), success: Vec::new(), failure: Vec::new() }
+    }
+
     /// Every key the transaction compares, reads or writes, as ranges.
     fn key_ranges(&self) -> Vec<KeyRange> {
         let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {

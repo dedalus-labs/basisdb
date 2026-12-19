@@ -187,9 +187,13 @@ impl Kv for Counting {
         self.db.snapshot().await
     }
 
-    async fn commit(&self, txn: basisdb_mvcc::Txn) -> Result<bool, basisdb_sql::kv::KvError> {
+    async fn commit(
+        &self,
+        batch: basisdb_sql::kv::WriteBatch,
+    ) -> Result<bool, basisdb_sql::kv::KvError> {
+        let txn = batch.into_txn();
         *self.last.lock().expect("unpoisoned") = (txn.compares.len(), txn.success.len());
-        self.db.commit(txn).await
+        self.db.commit(txn.try_into()?).await
     }
 }
 

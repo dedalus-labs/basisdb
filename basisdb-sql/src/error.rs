@@ -89,6 +89,8 @@ pub enum SqlError {
     NotBoolean { clause: &'static str, ty: LType },
     #[error("Column {0} is named more than once.")]
     DuplicateColumn(String),
+    #[error(r#"multiple assignments to same column "{0}""#)]
+    MultipleAssignments(String),
     #[error("{0}")]
     InvalidTableDefinition(String),
     #[error(
@@ -120,7 +122,7 @@ impl SqlError {
             Self::InvalidCast { .. } => "42846",
             Self::Located { source, .. } => source.sqlstate(),
             Self::Generated(_) => "428C9",
-            Self::Syntax(_) => "42601",
+            Self::Syntax(_) | Self::MultipleAssignments(_) => "42601",
 
             Self::VarcharLength(_) => "22001",
             Self::IntegerInput { .. }

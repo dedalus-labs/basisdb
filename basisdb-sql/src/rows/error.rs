@@ -52,6 +52,8 @@ pub enum RowError {
     DependentViews { name: String, kind: &'static str },
     #[error("Table {0} does not exist.")]
     UndefinedTable(String),
+    #[error(r#"index "{0}" does not exist"#)]
+    UndefinedIndex(String),
     #[error("The statement changes {rows} rows. The limit is {limit}.")]
     TooManyRows { rows: usize, limit: usize },
     #[error("Another statement changed what this one read. Retry it.")]
@@ -66,7 +68,7 @@ impl RowError {
     /// The Postgres error code a client sees.
     pub fn sqlstate(&self) -> &'static str {
         match self {
-            Self::UnknownSetting(_) => "42704",
+            Self::UnknownSetting(_) | Self::UndefinedIndex(_) => "42704",
             Self::InvalidSetting { .. } => "22023",
             Self::Interval(e) => e.sqlstate(),
             Self::Bit(e) => e.sqlstate(),

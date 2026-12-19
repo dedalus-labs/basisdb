@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,6 +16,8 @@ use crate::json_update::JsonUpdate;
 use crate::mutation::Mutation;
 use crate::store::{Event, Page, Record, Version};
 use crate::value::Value;
+
+mod union;
 
 /// The keys an operation or compare covers.
 pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
@@ -34,6 +36,9 @@ pub fn prefix_range(prefix: Vec<u8>) -> KeyRange {
     let end = prefix_end(&prefix).map_or(Bound::Unbounded, Bound::Excluded);
     (Bound::Included(prefix), end)
 }
+
+/// Maximum encoded native write batch, before command and replication framing.
+pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// If every compare holds, `success` runs, otherwise `failure`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,17 +288,75 @@ fn order_numbers(int: i64, float: f64) -> Ordering {
     int.cmp(&truncated).then_with(|| whole.total_cmp(&float))
 }
 
+/// A boundary in byte order. Both sides of a key precede every proper
+/// extension of that key, including one with a trailing NUL.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut<'a> {
+    First,
+    Key { key: &'a [u8], after: bool },
+    Last,
+}
+
+/// Sorted, disjoint spans for conflict checks. Execution keeps the original
+/// deletes because each one reports its own count.
+struct Deletes<'a>(Vec<Range<Cut<'a>>>);
+
+impl<'a> Deletes<'a> {
+    fn new(ops: &'a [Op]) -> Self {
+        use Cut::{First, Key, Last};
+        use union::{Merge, merge};
+
+        // Half-open spans let us merge touching boundaries without losing a
+        // gap when both deletes exclude the same key.
+        let mut spans = Vec::new();
+        for op in ops {
+            let Op::DeleteRange { keys: (start, end) } = op else { continue };
+            let lo = match start {
+                Bound::Included(key) => Key { key, after: false },
+                Bound::Excluded(key) => Key { key, after: true },
+                Bound::Unbounded => First,
+            };
+            let hi = match end {
+                Bound::Included(key) => Key { key, after: true },
+                Bound::Excluded(key) => Key { key, after: false },
+                Bound::Unbounded => Last,
+            };
+            if lo < hi {
+                spans.push(lo..hi);
+            }
+        }
+
+        // In start order only the last retained span can overlap the next.
+        // dedup_by drops its first argument, so extend the second in place.
+        spans.sort_unstable_by_key(|span| span.start);
+        spans.dedup_by(|next, kept| {
+            match merge(next.start.cmp(&kept.end), next.end.cmp(&kept.end)) {
+                Merge::Separate => false,
+                Merge::Contained => true,
+                Merge::Extend => {
+                    kept.end = next.end;
+                    true
+                }
+            }
+        });
+        Self(spans)
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let point = Cut::Key { key, after: false };
+        // Disjoint spans also have sorted ends. Only the first span ending
+        // past the key can contain it.
+        let i = self.0.partition_point(|span| span.end <= point);
+        self.0.get(i).is_some_and(|span| span.start <= point)
+    }
+}
+
 /// etcd's rule: a branch writes each key at most once, so one version holds
 /// at most one entry per key and the branch's order cannot matter to writes.
 pub fn check_writes(ops: &[Op]) -> Result<(), Conflict> {
-    let deletes: Vec<&KeyRange> = ops
-        .iter()
-        .filter_map(|op| match op {
-            Op::DeleteRange { keys } => Some(keys),
-            _ => None,
-        })
-        .collect();
+    let deletes = Deletes::new(ops);
     let mut puts = HashSet::with_capacity(ops.len());
+    // Preserve write order so we report the first conflicting key.
     for op in ops {
         let (Op::Put { key, .. }
         | Op::Atomic { key, .. }
@@ -302,8 +365,7 @@ pub fn check_writes(ops: &[Op]) -> Result<(), Conflict> {
         else {
             continue;
         };
-        let deleted = deletes.iter().any(|keys| keys.contains(key));
-        if deleted || !puts.insert(key.as_slice()) {
+        if deletes.contains(key) || !puts.insert(key.as_slice()) {
             return Err(Conflict::DuplicateKey { key: key.clone() });
         }
     }
@@ -413,4 +475,25 @@ pub fn needs_resolution(ops: &[Op]) -> bool {
                 | Op::PutRefPatched { .. }
         )
     })
+}
+
+/// Overlap and contact form one span, but two open ends leave a key uncovered.
+#[test]
+fn delete_union_preserves_excluded_boundaries() {
+    use Bound::{Excluded, Included, Unbounded};
+
+    let ops = [
+        Op::DeleteRange { keys: (Excluded(b"m".to_vec()), Unbounded) },
+        Op::DeleteRange { keys: (Included(b"b".to_vec()), Excluded(b"h".to_vec())) },
+        Op::DeleteRange { keys: (Unbounded, Excluded(b"b".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"c".to_vec()), Included(b"d".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"g".to_vec()), Excluded(b"m".to_vec())) },
+        Op::DeleteRange { keys: (Included(b"m".to_vec()), Excluded(b"m".to_vec())) },
+    ];
+    let deletes = Deletes::new(&ops);
+    assert_eq!(deletes.0.len(), 2);
+    assert!(deletes.contains(b"b"));
+    assert!(deletes.contains(b"f"));
+    assert!(!deletes.contains(b"m"));
+    assert!(deletes.contains(b"m\0"));
 }

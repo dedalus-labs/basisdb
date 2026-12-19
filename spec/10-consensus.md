@@ -99,6 +99,18 @@ Raft log commands and snapshots are versioned. A mixed-version group may
 commit only encodings understood by every replica required for the active
 configuration.
 
+The transport coalesces small messages up to 2 MiB. One larger append
+travels alone. Its envelope allows for base64 expansion of the
+[write batch](14-storage.md#limits), command metadata and Raft fields.
+Each peer queues at most 32 MiB of command payloads. Votes and other
+control messages use a separate stream. Large messages are encoded and
+verified off the async workers, in stream order.
+
+Upgrade every replica before issuing larger writes. Earlier receivers
+reject envelopes over 2 MiB even when they recognize the command. There
+is no automatic negotiation of that limit. A group must retain readers
+capable of replaying its largest retained entry.
+
 An old node never skips an unknown command. Skipping would make replicas apply
 different state.
 
