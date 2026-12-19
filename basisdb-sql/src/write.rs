@@ -353,13 +353,15 @@ pub(crate) fn insert(
         let seen = plan.get(key.clone())?;
         let repeated = !inserted.insert(key.clone());
         if repeated || (seen.is_some() && conflict.is_none()) {
-            let pk =
-                desc.primary_key.iter().map(|&i| render(&row[i])).collect::<Vec<_>>().join(", ");
             // Postgres refuses a second proposal for one key before choosing an action.
             if repeated && conflict.is_some() {
-                return Err(RowError::ConflictTwice(pk));
+                let pk = desc
+                    .primary_key
+                    .iter()
+                    .map(|&i| crate::routine::text(&row[i], desc.columns[i].ty));
+                return Err(RowError::ConflictTwice(pk.collect::<Result<Vec<_>, _>>()?.join(", ")));
             }
-            return Err(RowError::Unique { table: desc.name.clone(), key: pk });
+            return Err(RowError::unique(desc, desc.primary_index_name(), &desc.primary_key, &row));
         }
         let original = if let (Some(previous), Some((idx, expr))) = (&seen, conflict) {
             let old = keys::decode_row(desc, &previous.record.value)?;
@@ -371,7 +373,7 @@ pub(crate) fn insert(
         } else {
             None
         };
-        indexes.replace(plan, &key, original.as_deref(), Some(&row))?;
+        indexes.replace(plan, desc, &key, original.as_deref(), Some(&row))?;
         plan.put(key, keys::encode_row(desc, &row), seen.as_ref());
         if !returning.is_empty() {
             output.push(returning.iter().map(|&i| row[i].clone()).collect());
@@ -402,7 +404,7 @@ pub(crate) fn update(
         }
         generated.apply(&mut new)?;
         check_row(&desc, &mut new)?;
-        indexes.replace(plan, &seen.key, Some(old), Some(&new))?;
+        indexes.replace(plan, &desc, &seen.key, Some(old), Some(&new))?;
         plan.put(seen.key.clone(), keys::encode_row(&desc, &new), Some(seen));
     }
     Ok(matched.len() as u64)
@@ -417,7 +419,7 @@ pub(crate) fn delete(
     let indexes = index::load(plan, &desc)?;
     let matched = plan.select_matching(&desc, &indexes, filter)?;
     for (seen, old) in &matched {
-        indexes.replace(plan, &seen.key, Some(old), None)?;
+        indexes.replace(plan, &desc, &seen.key, Some(old), None)?;
         plan.delete(seen);
     }
     Ok(matched.len() as u64)
@@ -445,15 +447,6 @@ pub(crate) fn check_row(desc: &TableDesc, row: &mut [Value]) -> Result<(), RowEr
         }
     }
     Ok(())
-}
-
-/// A key value as SQL writes it, for error messages.
-fn render(value: &Value) -> String {
-    match value {
-        Value::Int(n) => n.to_string(),
-        Value::Str(s) => format!("'{s}'"),
-        other => format!("{other:?}"),
-    }
 }
 
 #[cfg(test)]

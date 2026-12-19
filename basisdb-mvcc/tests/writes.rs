@@ -243,3 +243,40 @@ fn nested_deletes_keep_the_longest_covering_span() {
         Err(Conflict::DuplicateKey { key: b"y".to_vec() })
     );
 }
+
+/// Packing keeps every predicate, including contradictions. The order of
+/// operations is observable, while the order of the checks is immaterial.
+#[hegel::test]
+fn packed_writes_preserve_predicates_and_edit_order(tc: TestCase) {
+    use Bound::Included;
+    use basisdb_mvcc::txn::WriteSet;
+    let point = |k: u8| (Included(key(k)), Included(key(k)));
+    let guard = |k: u8, revision| Compare {
+        keys: point(k),
+        target: Target::Mod(revision),
+        result: CompareResult::Equal,
+    };
+    let mut checks = vec![guard(1, 9), guard(1, 0), guard(2, 0), guard(3, 1)];
+    let mut edits =
+        vec![Op::DeleteRange { keys: point(2) }, Op::Put { key: key(1), value: Value::Null }];
+    for _ in 0..draw_u8(&tc, 24) {
+        let k = draw_u8(&tc, KEYS);
+        let mut check = guard(k, u64::from(draw_u8(&tc, 3)));
+        match draw_u8(&tc, 4) {
+            0 => check.keys = draw_range(&tc),
+            1 => check.result = CompareResult::Less,
+            2 => check.target = Target::Create(7),
+            _ => {}
+        }
+        checks.push(check);
+        edits.push(draw_op(&tc));
+    }
+    let txn = WriteSet::new(checks.clone(), edits.clone()).into_txn();
+    assert_eq!(txn.success, edits);
+    assert_eq!(txn.failure, Vec::<Op>::new());
+    for check in txn.compares {
+        let i = checks.iter().position(|other| *other == check).expect("original predicate");
+        checks.swap_remove(i);
+    }
+    assert_eq!(checks, Vec::<Compare>::new());
+}

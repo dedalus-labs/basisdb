@@ -290,7 +290,7 @@ fn operation(
             format!("{} BETWEEN {} AND {}", render(expr)?, render(low)?, render(high)?)
         }
         LExpr::Like { expr, pattern } => {
-            format!("{} LIKE {}", render(expr)?, Literal::Text(pattern.clone()))
+            format!("{} LIKE {}", render(expr)?, Literal::from(pattern.clone()))
         }
         _ => return Err(unsupported("this view expression").into()),
     };

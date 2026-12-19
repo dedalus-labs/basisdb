@@ -347,10 +347,10 @@ pub enum LExpr {
         negated: bool,
     },
     In(Box<LExpr>, Vec<LExpr>),
-    /// A text match against a literal pattern.
+    /// A text match against a nullable text literal or bound parameter.
     Like {
         expr: Box<LExpr>,
-        pattern: String,
+        pattern: Option<String>,
     },
     /// Evaluate alternatives only until the first non-null result.
     Coalesce {

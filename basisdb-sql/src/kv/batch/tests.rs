@@ -80,3 +80,29 @@ fn revision_predicates_count_toward_the_encoded_limit() {
     };
     assert!(matches!(WriteBatch::try_from(txn), Err(KvError::Limit(_))));
 }
+
+/// A compact entry could fit even when the proposed Txn exceeds the limit.
+#[test]
+fn guarded_edits_are_charged_for_the_replicated_transaction() -> Result<(), KvError> {
+    let mut txn = Txn::default();
+    for n in 0..4096usize {
+        let mut key = [keys::PREFIX, &n.to_be_bytes()].concat();
+        key.resize(1024, 1);
+        txn.compares.push(Compare {
+            keys: keys::single(key.clone()),
+            target: Target::Mod(if n.is_multiple_of(2) { 0 } else { 14 }),
+            result: CompareResult::Equal,
+        });
+        let change = if n.is_multiple_of(2) {
+            put(&key, Value::Null)
+        } else {
+            Op::DeleteRange { keys: keys::single(key) }
+        };
+        txn.success.push(change);
+    }
+    let size = postcard::experimental::serialized_size(&txn)
+        .map_err(|e| KvError::Internal(e.to_string()))?;
+    assert!(size > MAX_BATCH_BYTES);
+    assert!(matches!(WriteBatch::try_from(txn), Err(KvError::Limit(_))));
+    Ok(())
+}

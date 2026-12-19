@@ -5,6 +5,7 @@
 
 //! Binds a query using one lexical scope per SELECT.
 
+mod clauses;
 mod constant;
 
 use sqlparser::ast::{
@@ -19,27 +20,14 @@ use super::sets;
 use super::{Lookup, column_name, ident_name, object_name, reject};
 use crate::error::{SqlError, unsupported};
 use crate::logical::{LAgg, LExpr, LType, Logical, SortKey};
+
 pub(super) fn check_query(query: &Query) -> Result<(), SqlError> {
-    let Query {
-        with: _,
-        body: _,
-        order_by: _,
-        limit_clause: _,
-        fetch,
-        locks,
-        for_clause,
-        settings,
-        format_clause,
-        pipe_operators,
-    } = query;
-    reject(&[
-        (fetch.is_some(), "FETCH"),
-        (!locks.is_empty(), "row locking clauses"),
-        (for_clause.is_some(), "FOR clauses"),
-        (settings.is_some(), "SETTINGS"),
-        (format_clause.is_some(), "FORMAT"),
-        (!pipe_operators.is_empty(), "pipe operators"),
-    ])
+    clauses::Position::Nested.check(query)
+}
+
+pub(super) fn statement(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
+    clauses::Position::Statement.check(query)?;
+    bind_checked(query, lookup, None)
 }
 
 pub(crate) fn bind(query: &Query, lookup: Lookup<'_>) -> Result<Logical, SqlError> {
@@ -52,6 +40,14 @@ pub(super) fn bind_in<'a>(
     outer: Option<&'a Scope<'a>>,
 ) -> Result<Logical, SqlError> {
     check_query(query)?;
+    bind_checked(query, lookup, outer)
+}
+
+fn bind_checked<'a>(
+    query: &Query,
+    lookup: Lookup<'a>,
+    outer: Option<&'a Scope<'a>>,
+) -> Result<Logical, SqlError> {
     let mut plan = if let Some(with) = &query.with {
         let bindings = super::common::bind(with, lookup)?;
         let visible = |name: &str| match bindings.get(name) {

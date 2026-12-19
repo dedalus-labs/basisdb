@@ -81,6 +81,13 @@ pub struct TableDesc {
     pub primary_key: Vec<usize>,
 }
 
+impl TableDesc {
+    /// The primary index has the same name in the catalog and on a conflict.
+    pub(crate) fn primary_index_name(&self) -> String {
+        format!("{}_pkey", self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnDesc {
     pub name: String,

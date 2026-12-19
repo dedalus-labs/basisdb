@@ -131,6 +131,12 @@ pub enum DateField {
     Epoch,
 }
 
+impl From<Option<String>> for Literal {
+    fn from(text: Option<String>) -> Self {
+        text.map_or(Self::Null, Self::Text)
+    }
+}
+
 impl Literal {
     pub fn ty(&self) -> LType {
         match self {

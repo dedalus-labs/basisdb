@@ -117,6 +117,34 @@ async fn validate_locking_reads_at_commit() -> Result<()> {
     Ok(())
 }
 
+/// Each execution validates both absent and present keys against its own
+/// snapshot. A read-only execution must still see the original lock request.
+#[tokio::test]
+async fn validate_prepared_locking_reads_at_commit() -> Result<()> {
+    let (_, first, second) = setup().await?;
+    first.batch_execute(CREATE).await?;
+    let read = first.prepare("SELECT label FROM items WHERE id = $1 FOR UPDATE").await?;
+    assert_eq!(read.params(), &[tokio_postgres::types::Type::INT8]);
+    assert_eq!(read.columns()[0].name(), "label");
+    first.batch_execute("BEGIN").await?;
+    assert_eq!(first.query(&read, &[&1_i64]).await?.len(), 0);
+    second.batch_execute("INSERT INTO items VALUES (1, 'other')").await?;
+    first.batch_execute("INSERT INTO items VALUES (2, 'stale')").await?;
+    refused(&first, "COMMIT", "40001").await;
+    first.batch_execute("BEGIN").await?;
+    let row = first.query_one(&read, &[&1_i64]).await?;
+    assert_eq!(row.try_get::<_, &str>(0)?, "other");
+    second.batch_execute("DELETE FROM items WHERE id=1").await?;
+    first.batch_execute("INSERT INTO items VALUES (2, 'stale')").await?;
+    refused(&first, "COMMIT", "40001").await;
+    first.batch_execute("BEGIN READ ONLY").await?;
+    let error = first.query(&read, &[&1_i64]).await.expect_err("read-only locking read");
+    assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("25006"));
+    first.batch_execute("ROLLBACK").await?;
+    assert_eq!(labels(&second).await?, Vec::<String>::new());
+    Ok(())
+}
+
 /// Invariant: a deletion after a scan invalidates a decision made using
 /// that scan. Witness: an independent client commits a delete.
 #[tokio::test]

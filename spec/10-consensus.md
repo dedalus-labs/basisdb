@@ -111,8 +111,11 @@ reject envelopes over 2 MiB even when they recognize the command. There
 is no automatic negotiation of that limit. A group must retain readers
 capable of replaying its largest retained entry.
 
-An old node never skips an unknown command. Skipping would make replicas apply
-different state.
+SQL writes use the existing `Txn` command. Current replicas can still replay
+compact `Write` entries. Every replica must understand all retained entries.
+Older replicas can skip an unknown command while advancing their applied
+index, causing silent divergence. Current replicas stop before advancing
+the applied index if they cannot decode a committed command.
 
 Upgrade gates verify:
 

@@ -60,6 +60,8 @@ pub(crate) enum RuntimeError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+    #[error("cannot decode committed command at log index {index}")]
+    InvalidCommand { index: LogIndex, source: postcard::Error },
     #[error("applying a committed command to the store failed")]
     ApplyStorage(#[source] connectrpc::ConnectError),
     #[error(transparent)]

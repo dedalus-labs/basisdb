@@ -10,7 +10,7 @@ use crate::rows::RowError;
 use crate::{SqlError, settings, temporal};
 use basisdb_mvcc::Value;
 
-pub(super) fn text(value: &Value, ty: LType) -> Result<String, RowError> {
+pub(crate) fn text(value: &Value, ty: LType) -> Result<String, RowError> {
     let session = settings::current();
     let ty = ty.base();
     Ok(match (value, ty) {

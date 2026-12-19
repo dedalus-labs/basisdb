@@ -100,6 +100,35 @@ async fn invariant_prepared_writes_obey_the_open_transaction() -> TestResult<()>
     Ok(())
 }
 
+/// An optimistic read cannot emulate blocking policies or nested row locks.
+#[tokio::test]
+async fn invariant_refuse_unsupported_row_locks_on_both_protocols() -> TestResult<()> {
+    let client = connect().await?;
+    client.batch_execute("CREATE TABLE items (id INTEGER PRIMARY KEY)").await?;
+    for sql in [
+        "SELECT id FROM items FOR SHARE",
+        "SELECT id FROM items FOR UPDATE OF items",
+        "SELECT id FROM items FOR UPDATE NOWAIT",
+        "SELECT id FROM items FOR UPDATE SKIP LOCKED",
+        "SELECT id FROM (SELECT id FROM items FOR UPDATE) AS locked",
+    ] {
+        let Err(parse) = client.prepare(sql).await else {
+            return Err(format!("prepared unsupported query {sql}").into());
+        };
+        let Err(simple) = client.batch_execute(sql).await else {
+            return Err(format!("executed unsupported query {sql}").into());
+        };
+        for error in [parse, simple] {
+            assert_eq!(
+                error.code(),
+                Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A changed result contract must be refused before an autocommit writes.
 #[tokio::test]
 async fn invariant_stale_returning_type_cannot_commit() -> TestResult<()> {
@@ -328,5 +357,90 @@ async fn invariant_float_send_matches_postgres_network_bytes() -> TestResult<()>
     assert_eq!(row.try_get::<_, Vec<u8>>(1)?, 8.25_f64.to_be_bytes());
     assert_eq!(row.try_get::<_, f32>(2)?.to_bits(), 3_f32.to_bits());
     assert_eq!(row.try_get::<_, f64>(3)?.to_bits(), 9_f64.to_bits());
+    Ok(())
+}
+
+/// Describing a LIKE expression must infer both input types without
+/// capturing the pattern. Each execution uses its own values and escapes.
+#[tokio::test]
+async fn invariant_prepared_patterns_preserve_text_and_nulls() -> TestResult<()> {
+    let client = connect().await?;
+    let sql = "SELECT $1 LIKE $2, $1 NOT LIKE $2";
+    let read = client.prepare(sql).await?;
+    assert_eq!(read.params(), &[Type::TEXT, Type::TEXT]);
+    for (value, pattern, expected) in [
+        (Some("ä_"), Some(r"_\_"), Some(true)),
+        (Some("ä%"), Some(r"_\_"), Some(false)),
+        (Some("a%b"), Some(r"a\%b"), Some(true)),
+        (Some("a'b"), Some("a'%"), Some(true)),
+        (Some("abc"), None, None),
+        (None, Some("%"), None),
+        (Some("abc"), Some(r"x\"), Some(false)),
+        (Some("a"), Some(r"a\"), Some(false)),
+        (Some(""), Some(r"%\"), Some(false)),
+        (Some("ab"), Some(r"%___\"), Some(false)),
+        (Some(r"a\"), Some(r"a\\"), Some(true)),
+        (None, Some(r"\"), None),
+    ] {
+        let row = client.query_one(&read, &[&value, &pattern]).await?;
+        assert_eq!(row.try_get::<_, Option<bool>>(0)?, expected);
+        assert_eq!(row.try_get::<_, Option<bool>>(1)?, expected.map(|b| !b));
+    }
+    for pattern in [r"a\", r"%\", r"%___\", r"%___%\"] {
+        let Err(error) = client.query(&read, &[&"abc", &pattern]).await else {
+            return Err(format!("accepted a dangling escape in {pattern}").into());
+        };
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_ESCAPE_SEQUENCE));
+    }
+    let Err(error) = client.prepare_typed(sql, &[Type::TEXT, Type::INT4]).await else {
+        return Err("accepted an integer pattern".into());
+    };
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION));
+    Ok(())
+}
+
+/// A failed statement must identify the missing capability on either
+/// protocol. In particular, refusing DDL must not leave a partial schema.
+#[tokio::test]
+async fn invariant_unsupported_features_are_named_and_have_no_effect() -> TestResult<()> {
+    let db = connect().await?;
+    db.batch_execute(
+        "CREATE TABLE items (id integer PRIMARY KEY, n integer);
+         INSERT INTO items VALUES (1, 10);
+         CREATE VIEW visible AS SELECT id,n FROM items",
+    )
+    .await?;
+    for (sql, feature) in [
+        (
+            "CREATE TRIGGER touch BEFORE UPDATE ON items FOR EACH ROW
+             EXECUTE FUNCTION pg_catalog.suppress_redundant_updates_trigger()",
+            "CREATE TRIGGER",
+        ),
+        ("DROP TRIGGER touch ON items", "DROP TRIGGER"),
+        ("CREATE TABLE child (id integer REFERENCES items(id))", "foreign key"),
+        ("CREATE TABLE child (id integer, FOREIGN KEY (id) REFERENCES items(id))", "foreign key"),
+        ("UPDATE visible SET n = 11 WHERE id = 1 RETURNING n", "view"),
+        ("INSERT INTO visible VALUES (2, 20)", "view"),
+        ("DELETE FROM visible", "view"),
+        ("SELECT pg_try_advisory_xact_lock(7)", "pg_try_advisory_xact_lock"),
+        ("SELECT id FROM items ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "SKIP LOCKED"),
+        ("SELECT id FROM items FOR UPDATE NOWAIT", "NOWAIT"),
+    ] {
+        for result in [db.batch_execute(sql).await.err(), db.execute(sql, &[]).await.err()] {
+            let error = result
+                .as_ref()
+                .and_then(tokio_postgres::Error::as_db_error)
+                .ok_or_else(|| format!("expected a database error for {sql}"))?;
+            assert_eq!(
+                error.code(),
+                &tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED,
+                "{sql}: {error}"
+            );
+            assert!(error.message().contains(feature), "{sql}: {error}");
+        }
+    }
+    db.batch_execute("CREATE TABLE child (id integer)").await?;
+    let item = db.query_one("SELECT n FROM items", &[]).await?;
+    assert_eq!(item.try_get::<_, i32>(0)?, 10);
     Ok(())
 }

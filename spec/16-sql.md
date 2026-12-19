@@ -326,6 +326,12 @@ interactive transaction
 ([08-transactions.md](08-transactions.md#interactive-transactions)) and
 returns `40001` to the client.
 
+Prepared and simple queries validate the same top-level `FOR UPDATE`
+clause. Describing a statement preserves the clause so a read-only
+transaction can still reject it at execution. A prepared `LIKE` pattern
+takes a nullable text parameter. A unique violation reports the table,
+index name and conflicting key under SQLSTATE `23505`.
+
 Each write transaction reduces to snapshot predicates and the final
 edits to rows, indexes and descriptors. Both storage backends accept the
 same validated batch. All its changes become visible at one revision.
@@ -344,6 +350,11 @@ Every transaction is serializable
 level runs serializable, which the SQL standard allows. `SELECT ... FOR
 UPDATE` is validated at `COMMIT` like any read and never blocks, and `SKIP
 LOCKED` and `NOWAIT` return `0A000`.
+
+Foreign keys, triggers, writes through views and advisory locks also
+return `0A000` with a feature-specific message. Both the simple and extended
+protocols reject these operations before changing rows or schema. View
+writes previously returned `55000`.
 
 After an error inside `BEGIN`, every statement returns `25P02` until
 `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. Rolling back to a savepoint discards

@@ -113,9 +113,9 @@ impl Execution<'_> {
             LExpr::IsNull { expr, negated } => {
                 Ok(Value::Bool((self.eval(expr, row)? == Value::Null) != *negated))
             }
-            LExpr::Like { expr, pattern } => match self.eval(expr, row)? {
-                Value::Str(s) => Ok(Value::Bool(like(&s, pattern))),
-                Value::Null => Ok(Value::Null),
+            LExpr::Like { expr, pattern } => match (self.eval(expr, row)?, pattern) {
+                (Value::Str(s), Some(p)) => Ok(Value::Bool(like(&s, p)?)),
+                (Value::Null, _) | (_, None) => Ok(Value::Null),
                 _ => Err(RowError::Corrupt("LIKE expected text".into())),
             },
             LExpr::In(e, list) => membership(
@@ -318,28 +318,48 @@ pub(crate) fn to_value(lit: &Literal) -> Value {
 
 /// Match by Unicode scalar. On mismatch the last % can consume one
 /// more character, so this needs neither recursion nor a dynamic regex.
-fn like(text: &str, pattern: &str) -> bool {
+fn like(text: &str, pattern: &str) -> Result<bool, RowError> {
     let mut input = text.chars();
     let mut tokens = pattern.chars();
     let mut wildcard = None;
     loop {
         let token = tokens.next();
         if token == Some('%') {
+            if input.as_str().is_empty() {
+                return Ok(tokens.all(|c| c == '%'));
+            }
+            // PostgreSQL's MatchText consumes adjacent wildcards before
+            // inspecting the next escaped literal, even if _ used the last
+            // character. A missing literal is an error only if reached.
+            while tokens.as_str().starts_with(['%', '_']) {
+                if tokens.next() == Some('_') && input.next().is_none() {
+                    return Ok(false);
+                }
+            }
+            match tokens.as_str() {
+                "" => return Ok(true),
+                "\\" => return Err(crate::SqlError::InvalidLikeEscape.into()),
+                _ => {}
+            }
             wildcard = Some((input.clone(), tokens.clone()));
             continue;
         }
         match (token, input.next()) {
-            (None, None) => return true,
+            (None, None) => return Ok(true),
             (Some('_'), Some(_)) => continue,
-            (Some('\\'), Some(c)) if tokens.next() == Some(c) => continue,
-            (Some(t), Some(c)) if t != '\\' && t == c => continue,
+            (Some('\\'), Some(c)) => {
+                if tokens.next().ok_or(crate::SqlError::InvalidLikeEscape)? == c {
+                    continue;
+                }
+            }
+            (Some(t), Some(c)) if t == c => continue,
             _ => {}
         }
         let Some((start, rest)) = &mut wildcard else {
-            return false;
+            return Ok(false);
         };
         if start.next().is_none() {
-            return false;
+            return Ok(false);
         }
         input = start.clone();
         tokens = rest.clone();

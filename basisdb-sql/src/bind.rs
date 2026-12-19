@@ -50,7 +50,7 @@ pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<C
         None => None,
     };
     match statement {
-        Statement::Query(query) => query::bind(query, lookup).map(Command::Query),
+        Statement::Query(query) => query::statement(query, lookup).map(Command::Query),
         Statement::Explain { .. } => crate::explain::bind(statement, lookup),
         Statement::CreateTable(create) => ddl::create(create),
         Statement::Drop { .. } => ddl::drop(statement),
@@ -67,6 +67,8 @@ pub(crate) fn bind_scoped(statement: &Statement, lookup: Lookup<'_>) -> Result<C
         Statement::DropTrigger(trigger) if trigger.table_name.is_none() => {
             Err(SqlError::Syntax("expected ON and a table name after the trigger name".into()))
         }
+        Statement::CreateTrigger(_) => Err(unsupported("CREATE TRIGGER")),
+        Statement::DropTrigger(_) => Err(unsupported("DROP TRIGGER")),
         Statement::Insert(insert) => dml::insert(insert, lookup),
         Statement::Update(update) => dml::update(update, lookup),
         Statement::Delete(delete) => dml::delete(delete, lookup),

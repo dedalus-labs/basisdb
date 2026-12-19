@@ -5,6 +5,10 @@
 
 //! Transactions in etcd's shape: compares choose a branch of operations.
 
+mod writes;
+
+pub use writes::WriteSet;
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::{Bound, Range};

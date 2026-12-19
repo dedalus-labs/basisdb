@@ -38,6 +38,8 @@ pub enum SqlError {
     Temporal(#[from] crate::temporal::TemporalError),
     #[error(transparent)]
     Bit(#[from] crate::bits::BitError),
+    #[error("LIKE pattern must not end with escape character")]
+    InvalidLikeEscape,
     #[error("operator is not unique: {0}")]
     AmbiguousOperator(String),
     #[error("operator does not exist: {0}")]
@@ -69,7 +71,7 @@ pub enum SqlError {
     /// Valid SQL that BasisDB refuses rather than approximates.
     #[error("BasisDB does not support {construct}.")]
     Unsupported { construct: String },
-    #[error(r#"cannot modify read-only view "{0}""#)]
+    #[error(r#"BasisDB does not support writes through view "{0}"."#)]
     ReadOnlyView(String),
     #[error("Relation {0} does not exist.")]
     UnknownTable(String),
@@ -118,6 +120,7 @@ impl SqlError {
             Self::Temporal(error) => error.sqlstate(),
             Self::Interval(e) => e.sqlstate(),
             Self::Bit(error) => error.sqlstate(),
+            Self::InvalidLikeEscape => "22025",
             Self::AmbiguousOperator(_) => "42725",
             Self::InvalidCast { .. } => "42846",
             Self::Located { source, .. } => source.sqlstate(),
@@ -130,8 +133,7 @@ impl SqlError {
             | Self::IntegerRange(_)
             | Self::FloatInput { .. }
             | Self::FloatRange(_) => "22003",
-            Self::Unsupported { .. } => "0A000",
-            Self::ReadOnlyView(_) => "55000",
+            Self::Unsupported { .. } | Self::ReadOnlyView(_) => "0A000",
             Self::MissingSchema => "3F000",
             Self::UnknownTable(_) => "42P01",
             Self::Ambiguous(_) => "42702",

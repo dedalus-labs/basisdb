@@ -177,7 +177,7 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
         if let Some((entry, value)) = index.entry(&kv.key, Some(&row))?
             && !plan.put_scanned(entry, value)
         {
-            return Err(index.duplicate(&row));
+            return Err(RowError::unique(&table, index.name.clone(), &index.columns, &row));
         }
     }
     plan.put(metadata_key(&name), metadata, None);
@@ -330,12 +330,13 @@ impl Indexes {
     pub(crate) fn replace(
         &self,
         plan: &mut Plan<'_>,
+        table: &TableDesc,
         key: &[u8],
         old: Option<&[Value]>,
         new: Option<&[Value]>,
     ) -> Result<(), RowError> {
         for index in &self.0 {
-            index.replace(plan, key, old, new)?;
+            index.replace(plan, table, key, old, new)?;
         }
         Ok(())
     }
@@ -369,7 +370,6 @@ pub(crate) struct Index {
     // Non-injective order keys need their original fields for projection.
     include: Vec<usize>,
     build_rows: Option<usize>,
-    labels: Vec<String>,
     suffix: Vec<usize>,
     hidden: bool,
     pub(crate) filter: Option<(usize, Value)>,
@@ -477,7 +477,6 @@ impl Index {
                 Some(Value::Int(n)) => Some(usize::try_from(*n).map_err(|_| invalid())?),
                 _ => return Err(invalid()),
             },
-            labels: columns.iter().map(|&i| table.columns[i].name.clone()).collect(),
             name: name.to_owned(),
             hashed,
             kind: match (unique, fields.get("constraint")) {
