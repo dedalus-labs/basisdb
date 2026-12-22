@@ -18,11 +18,13 @@ use sha2::{Digest, Sha256};
 
 use crate::engine::{Engine, RUNS, Shared, join_path};
 use crate::error::{Corruption, Error};
-use crate::manifest::{FileRef, Manifest};
+use crate::manifest::{CheckpointFile, FileRef, Manifest};
 use crate::read::View;
 use crate::run::Run;
 
 const SNAPSHOTS: &str = "snapshots";
+const PAYLOADS: &str = "payloads";
+const PAYLOAD_CHUNK: usize = 64 * 1024;
 
 /// A durable manifest and the run handles it needs while publishing.
 #[derive(Debug)]
@@ -57,6 +59,20 @@ impl Engine {
         let bytes = got.bytes().await.map_err(|error| Error::store(&path, error))?;
         let mut next = RunCheckpoint::decode(&bytes, &digest)
             .map_err(|reason| Error::corrupt(&path, reason))?;
+        if let Some(file) = next.checkpoint_file.take() {
+            let mut digest = file.sha256;
+            let mut remaining = file.bytes;
+            let mut payload = Vec::new();
+            while remaining > 0 {
+                let path = join_path(shared_root, &RunCheckpoint::payload_path(&digest));
+                let got = store.get(&path).await.map_err(|error| Error::store(&path, error))?;
+                let bytes = got.bytes().await.map_err(|error| Error::store(&path, error))?;
+                digest = RunCheckpoint::next_payload(&bytes, &digest, &mut remaining)
+                    .map_err(|reason| Error::corrupt(&path, reason))?;
+                payload.extend_from_slice(&bytes[32..]);
+            }
+            next.checkpoint = payload.into();
+        }
         if next.applied < self.reader().applied() || next.watermark < self.reader().watermark() {
             return Err(Error::StaleCheckpoint);
         }
@@ -101,6 +117,28 @@ impl RunCheckpoint {
         format!("{RUNS}/{}", hex(digest))
     }
 
+    pub fn payload_path(digest: &[u8; 32]) -> String {
+        format!("{PAYLOADS}/{}", hex(digest))
+    }
+
+    pub fn next_payload(
+        bytes: &[u8],
+        digest: &[u8; 32],
+        remaining: &mut u64,
+    ) -> Result<[u8; 32], Corruption> {
+        let length = (*remaining).min(PAYLOAD_CHUNK as u64);
+        if bytes.len() as u64 != length + 32 || Sha256::digest(bytes).as_slice() != digest {
+            return Err(Corruption::FileDigest);
+        }
+        let mut next = [0; 32];
+        next.copy_from_slice(&bytes[..32]);
+        *remaining -= length;
+        if (*remaining == 0) != (next == [0; 32]) {
+            return Err(Corruption::FileDigest);
+        }
+        Ok(next)
+    }
+
     /// Verify the snapshot reference before decoding its manifest.
     pub fn decode(bytes: &[u8], digest: &[u8; 32]) -> Result<Manifest, Corruption> {
         if Sha256::digest(bytes).as_slice() != digest {
@@ -125,6 +163,18 @@ impl RunCheckpoint {
             let manifest =
                 Self::decode(&bytes, digest).map_err(|reason| Error::corrupt(&path, reason))?;
             live.insert(path);
+            if let Some(file) = &manifest.checkpoint_file {
+                let mut digest = file.sha256;
+                let mut remaining = file.bytes;
+                while remaining > 0 {
+                    let path = join_path(shared_root, &Self::payload_path(&digest));
+                    let got = store.get(&path).await.map_err(|error| Error::store(&path, error))?;
+                    let bytes = got.bytes().await.map_err(|error| Error::store(&path, error))?;
+                    digest = Self::next_payload(&bytes, &digest, &mut remaining)
+                        .map_err(|reason| Error::corrupt(&path, reason))?;
+                    live.insert(path);
+                }
+            }
             live.extend(
                 manifest
                     .runs
@@ -132,7 +182,7 @@ impl RunCheckpoint {
                     .map(|file| join_path(shared_root, &RunCheckpoint::run_path(&file.sha256))),
             );
         }
-        for directory in [SNAPSHOTS, RUNS] {
+        for directory in [SNAPSHOTS, RUNS, PAYLOADS] {
             let prefix = shared_root.clone().join(directory);
             let objects: Vec<_> = store
                 .list(Some(&prefix))
@@ -169,6 +219,38 @@ impl RunCheckpoint {
                 Err(error) => return Err(Error::store(&target, error)),
             }
             transfer(&*self.shared.store, run.location(), store, &target, file).await?;
+        }
+        let bytes = manifest.encode();
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let path = join_path(shared_root, &RunCheckpoint::manifest_path(&digest));
+        let options = PutOptions { mode: PutMode::Create, ..PutOptions::default() };
+        match store.put_opts(&path, bytes.into(), options).await {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(digest),
+            Err(error) => Err(Error::store(&path, error)),
+        }
+    }
+
+    pub async fn publish_manifest(
+        store: &dyn ObjectStore,
+        shared_root: &Path,
+        mut manifest: Manifest,
+    ) -> Result<[u8; 32], Error> {
+        if !manifest.checkpoint.is_empty() {
+            let mut sha256 = [0; 32];
+            for part in manifest.checkpoint.chunks(PAYLOAD_CHUNK).rev() {
+                let mut bytes = sha256.to_vec();
+                bytes.extend_from_slice(part);
+                sha256 = Sha256::digest(&bytes).into();
+                let path = join_path(shared_root, &Self::payload_path(&sha256));
+                let options = PutOptions { mode: PutMode::Create, ..PutOptions::default() };
+                match store.put_opts(&path, bytes.into(), options).await {
+                    Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+                    Err(error) => return Err(Error::store(&path, error)),
+                }
+            }
+            manifest.checkpoint_file =
+                Some(CheckpointFile { bytes: manifest.checkpoint.len() as u64, sha256 });
+            manifest.checkpoint = Arc::default();
         }
         let bytes = manifest.encode();
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
