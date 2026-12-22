@@ -27,9 +27,7 @@ struct Disk {
 }
 
 impl Disk {
-    /// Reads the device's line of /proc/diskstats. Counting from 1, field 3 is
-    /// its name, and 4, 6, 8 and 10 are reads, sectors read, writes and
-    /// sectors written.
+    /// Reads the device's line of /proc/diskstats, whose third field is its name.
     fn read(device: &str) -> Result<Self> {
         let stats = fs::read_to_string("/proc/diskstats")?;
         let line = stats
@@ -51,8 +49,7 @@ impl Disk {
     }
 }
 
-/// The counters at one instant. `busy` is the CPU time of every thread of
-/// this process, user and system.
+/// The counters at one instant, with the CPU time of all this process's threads.
 pub struct Snapshot {
     at: Instant,
     disk: Disk,

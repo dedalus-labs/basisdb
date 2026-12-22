@@ -34,8 +34,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Reads a results file. It refuses one that holds a failed run, or a
-    /// workload that ran in one mode only.
+    /// Reads a results file, refusing a failed run or a workload with one mode.
     pub fn read(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)?;
         let runs: Vec<Outcome> =
@@ -92,8 +91,7 @@ impl fmt::Display for Summary {
     }
 }
 
-/// One workload and durability in both modes. It prints as a row of the
-/// second table.
+/// One workload and durability in both modes, a row of the second table.
 struct Comparison {
     workload: String,
     rmw: Runs,
@@ -137,8 +135,7 @@ impl fmt::Display for Comparison {
     }
 }
 
-/// The runs of one cell, at least one, slowest first. They print as the
-/// measured columns of the first table.
+/// The runs of one cell, at least one, slowest first.
 struct Runs(Vec<Outcome>);
 
 impl Runs {

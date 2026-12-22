@@ -104,12 +104,14 @@ Before each run the script takes the lock that benchmarks sharing a host
 hold through their measured runs, then syncs and drops the page cache. Each run warms
 up for 30 seconds and measures for 120. Within the window it records:
 
-- operations per second;
+- operations per second
 - p50 and p99 latency, from the start of an operation to the end of the write
-  that commits it, so a batched operation waits for its batch;
-- read and write IOPS and MB/s of the NVMe device, from `/proc/diskstats`;
-- the process's CPU time as a percentage of one core;
-- RocksDB's cumulative compaction line, read after the window.
+  that commits it, so a batched operation waits for its batch
+- read and write IOPS and MB/s of the NVMe device, from `/proc/diskstats`
+- the process's CPU time as a percentage of one core
+
+After the correctness check below, it records RocksDB's cumulative compaction
+line, so those totals include work that continued past the window.
 
 Every cell runs 3 times. The tables give the median with the lowest and
 highest run in parentheses. The rmw and blind runs of a cell run back to
@@ -249,15 +251,16 @@ gain only when the read costs I/O.
 
 **Small values gain when the read misses memory.** At ten times the memory cap,
 each batched read-modify-write of a uniform counter costs about one device
-read, 25,332 a second for 26,550 operations. The blind write costs none and
-runs 12.6x faster. Zipf keys hit the cache more often, so their gain is about
+read, 25,332 a second for 26,550 operations. The blind write costs almost
+none, 0.4 a second, and runs 12.6x faster. Zipf keys hit the cache more often, so their gain is about
 half that.
 
 **A sync on every write hides most of it.** Every blind cell in that mode lands
-near 20,000 operations a second, because each writer waits about 230 us for the
-device. Group commit is what lets the rest of the gain through.
+near 20,000 operations a second, because each of the four writers takes about
+230 us per operation, sync included. Group commit is what lets the rest of the gain through.
 
-**It does not help small values in memory.** For Zipf counters that fit, the
+**It does little for small values in memory.** Uniform counters that fit gain
+1.5x batched and 1.4x without a log. Zipf counters that fit gain nothing. The
 batched cells are level, 0.98x with overlapping runs, though the blind one uses
 less than half the CPU. Without a log the blind write is slower in every run,
 0.95x. Median latency can also rise: batched, it goes from 649 to 973 us for
@@ -272,7 +275,8 @@ numbers show the gain without the whole price.
 Finish the blind deltas the spec already describes
 ([01-mvcc.md](../../spec/01-mvcc.md#blind-deltas),
 [14-storage.md](../../spec/14-storage.md#blind-deltas)), for add, max and min
-on byte keys. No new operation or format is needed.
+on keys whose schema fixes the value as bytes. No new operation or format is
+needed.
 
 The atomic mutations of [#33](https://github.com/dedalus-labs/basisdb/pull/33)
 removed the client's read, its compare and its retries. The entry carries the
@@ -289,18 +293,20 @@ The spec needs neither. A key whose schema fixes its value as bytes has no type
 to check, and the change stream folds deltas itself. Until BasisDB can fix a
 key's type that way, the first read has to stay.
 
-In the typed IR the change touches one class, Mutate, whose lowering is
-`C = []`, `S = [atomic(k, op, param)]` on raw bytes
+The typed IR does not change. The Mutate class keeps its lowering, `C = []`,
+`S = [atomic(k, op, param)]` on raw bytes
 ([07-sql-kv-unification.md](../../spec/07-sql-kv-unification.md#classification)).
+A write is blind only when no compare or read in its transaction covers the
+key, whether it names the key or a range that holds it.
 
 | Operation | Blind | Why |
 |---|---|---|
-| Add, max, min | Yes | Associative at one width. The counter rows are the closest match. |
-| Put | Already | It reads its key only while a watch is open. |
+| Add, max, min | Yes, on a key the schema fixes as bytes | Associative at one width. The counter rows are the closest match. |
+| Put | Already, if it does not ask for the previous value | Applying it reads the key only while a watch is open. |
 | Append if it fits | No | Its size check depends on the value below it. |
 | Checked add, JSON update | No | The value decides the reply, and whether the write is refused. |
 | Row writes with a guard | No | The compare on the key reads it. |
-| Index postings | Yes, once they exist | The spec stores a posting as a delta whose count folds by addition. The posting rows show why. |
+| Index postings | Yes, once they exist | The spec stores a posting as a delta whose count folds by addition. This experiment merges growing id lists instead, so its posting rows do not measure that format. |
 
 Three differences keep these numbers from predicting BasisDB's gain. It applies
 a range's log on one serial path, where a read that misses the cache delays

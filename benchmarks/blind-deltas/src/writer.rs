@@ -68,13 +68,13 @@ impl Tally {
     }
 }
 
-/// The operations staged but not yet committed. `values` holds each staged
-/// read-modify-write result, so a second update to a key in the same group
-/// reads the first instead of the stale committed value.
+/// The operations staged but not yet committed.
 #[derive(Default)]
 struct Pending {
     batch: WriteBatch,
     started: Vec<Instant>,
+    /// Read-modify-write results, which a later update in the group reads
+    /// instead of the stale committed value.
     values: HashMap<Key, Vec<u8>>,
 }
 
@@ -110,7 +110,10 @@ impl<'a> Writer<'a> {
         loop {
             let phase = signal.phase();
             if phase == Phase::Stop {
-                self.commit(&options, phase)?;
+                // A synced write of an empty batch would still sync the log.
+                if !self.pending.started.is_empty() {
+                    self.commit(&options, phase)?;
+                }
                 return Ok(self.tally);
             }
             let key = self.keys.pick(&mut self.rng);
@@ -151,8 +154,7 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Commits the staged group. Only a group committed in the measured
-    /// window counts towards the results.
+    /// Commits the staged group, which counts only inside the measured window.
     fn commit(&mut self, options: &WriteOptions, phase: Phase) -> Result<()> {
         self.db.write_opt(mem::take(&mut self.pending.batch), options)?;
         let done = Instant::now();

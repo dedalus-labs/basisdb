@@ -36,11 +36,13 @@ fn refusal(output: &Output) -> Result<String> {
 struct Loaded {
     dir: TempDir,
     dataset: &'static str,
+    /// The keys a run picks from.
+    key_count: &'static str,
 }
 
 impl Loaded {
     fn new(dataset: &'static str) -> Result<Self> {
-        let loaded = Self { dir: TempDir::new()?, dataset };
+        let loaded = Self { dir: TempDir::new()?, dataset, key_count: "8192" };
         let dir = loaded.path("pristine");
         let args = ["load", "--dir", text(&dir)?, "--dataset", dataset];
         stdout(blind_deltas(&[&args[..], &["--key-count", "8192", "--files", "4"]].concat())?)?;
@@ -67,7 +69,7 @@ impl Loaded {
         let (pristine, dir) = (self.path(from), self.path(to));
         let paths = ["run", "--pristine", text(&pristine)?, "--dir", text(&dir)?];
         let window = ["--prewarm", "true", "--warmup-seconds", "0", "--measure-seconds", "1"];
-        let workload = ["--dataset", self.dataset, "--keys", "zipf", "--key-count", "8192"];
+        let workload = ["--dataset", self.dataset, "--keys", "zipf", "--key-count", self.key_count];
         let cell = ["--size", "test", "--durability", durability, "--mode", mode, "--run", "1"];
         blind_deltas(&[&paths[..], &window, &workload, &cell, &["--device", device]].concat())
     }
@@ -85,7 +87,8 @@ fn readme_tables_match_the_results() -> Result<()> {
     let tables: Vec<&str> = summary.split("\n\n").filter(|block| block.starts_with('|')).collect();
     ensure!(tables.len() == 2, "expected two tables, found {}", tables.len());
     for table in tables {
-        ensure!(README.contains(table), "the README lacks this table:\n{table}");
+        let published = README.split("\n\n").any(|block| block.trim_end() == table.trim_end());
+        ensure!(published, "the README lacks this table:\n{table}");
     }
     Ok(())
 }
@@ -111,6 +114,19 @@ fn both_modes_leave_the_expected_values() -> Result<()> {
     Ok(())
 }
 
+/// Invariant: only a read-modify-write reads the key it writes.
+/// Witness: when the load wrote half the keys a run picks from, the
+/// read-modify-write stops at a missing key and the blind write does not.
+#[test]
+fn a_blind_write_reads_no_key() -> Result<()> {
+    let mut loaded = Loaded::new("counters")?;
+    loaded.key_count = "16384";
+    let rmw = loaded.run(["pristine", "rmw"], ["no-wal", "rmw"])?;
+    ensure!(refusal(&rmw)?.contains("is missing"));
+    stdout(loaded.run(["pristine", "blind"], ["no-wal", "blind"])?)?;
+    Ok(())
+}
+
 /// Invariant: a run whose values differ from the model fails.
 /// Witness: a run on a database an earlier run wrote to holds that run's
 /// adds as well, so it reports mismatches and exits with an error.
@@ -126,13 +142,13 @@ fn a_wrong_value_fails_the_run() -> Result<()> {
 }
 
 /// Invariant: a device the kernel does not know fails the run at once.
-/// Witness: the run exits with the device's name. Reading the counters only
-/// after the writers start would hang it, since nothing stops them.
+/// Witness: the run names the device and leaves no copy of the database.
 #[test]
 fn an_unknown_device_fails_the_run() -> Result<()> {
     let loaded = Loaded::new("counters")?;
     let output = loaded.run_on("no-such-disk", ["pristine", "run"], ["sync", "rmw"])?;
     ensure!(refusal(&output)?.contains("no device no-such-disk"));
+    ensure!(!loaded.path("run").exists(), "the run copied the database first");
     Ok(())
 }
 

@@ -27,7 +27,7 @@ pub struct Load {
     dataset: Dataset,
     #[arg(long)]
     key_count: u64,
-    /// SST files to write. More files mean smaller ones.
+    /// SST files to write.
     #[arg(long)]
     files: u64,
     #[arg(long, default_value_t = 8)]
@@ -44,9 +44,8 @@ pub struct Loaded {
 }
 
 impl Load {
-    /// Writes the keys into sorted SST files and ingests them. Ingested files
-    /// go straight to the bottom level, so every run starts from the same
-    /// fully compacted state.
+    /// Writes the keys into sorted SST files and ingests them at the bottom
+    /// level, so every run starts fully compacted.
     pub fn run(&self) -> Result<Loaded> {
         let started = Instant::now();
         let staging = self.dir.join("staging");

@@ -20,8 +20,7 @@ use crate::error::Result;
 use crate::keys::Key;
 use crate::value::{Counter, Postings};
 
-/// The ids each term's posting list holds after the load. 64 ids of 8 bytes
-/// make a 512-byte value.
+/// The ids each term's posting list holds after the load, 512 bytes in all.
 const BASE_POSTINGS: usize = 64;
 
 /// Loaded document ids lie below this bound and new ones above it, so a new
@@ -60,8 +59,8 @@ impl Dataset {
         }
     }
 
-    /// The value `key` must hold after the load and then every argument. It
-    /// uses neither the merge operator nor `apply`, so the check tests both.
+    /// The value `key` must hold after every argument, computed without the
+    /// merge operator or `apply`, so the check tests both.
     pub fn expected(self, key: Key, arguments: &[u64]) -> Result<Vec<u8>> {
         let base = self.base_value(key);
         match self {

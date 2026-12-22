@@ -31,6 +31,9 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn collect(cell: &Cell, window: &Window, tallies: &[Tally], db: &DB) -> Result<Self> {
+        let speed = Speed::measure(window, tallies)?;
+        // Compaction outlives the window, so its totals follow the check, as in the recorded runs.
+        let check = Check::read(db, cell.dataset(), tallies)?;
         let stats = db.property_value("rocksdb.stats")?.unwrap_or_default();
         let compaction = stats
             .lines()
@@ -38,11 +41,11 @@ impl Outcome {
             .ok_or(Error::NoCompactionLine)?;
         Ok(Self {
             cell: cell.clone(),
-            speed: Speed::measure(window, tallies)?,
+            speed,
             usage: window.usage(),
-            check: Check::read(db, cell.dataset(), tallies)?,
             compaction: compaction.to_owned(),
             live_sst_bytes: store::live_sst_bytes(db)?,
+            check,
         })
     }
 

@@ -19,9 +19,8 @@ const ZIPF_EXPONENT: f64 = 0.99;
 /// One key in this many is in the model the check compares against.
 const SAMPLE_ONE_IN: u64 = 64;
 
-/// A prime larger than any shard's key count, so multiplying by it modulo
-/// the count is a bijection. It scatters the hot ranks of a Zipf shard
-/// across the key space instead of packing them into adjacent blocks.
+/// A prime above any shard's key count, so multiplying by it modulo the count
+/// scatters the hot Zipf ranks without collisions.
 const SCRAMBLE: u128 = 2_654_435_761;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,8 +40,7 @@ impl Key {
         self.0.to_be_bytes()
     }
 
-    /// Whether the key is in the model. A 64-bit finalizer hashes the id, so
-    /// the sample covers every shard and every rank.
+    /// Whether the key is in the model, by a hash that covers every shard and rank.
     pub fn is_sampled(self) -> bool {
         let mut hash = self.0;
         hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -52,7 +50,7 @@ impl Key {
 }
 
 /// One writer's share of the keys: the ids congruent to `index` modulo
-/// `count`. No two writers touch a key, so a read-modify-write needs no lock.
+/// `count`, so no two writers touch a key and none needs a lock.
 #[derive(Clone, Copy)]
 pub struct Shard {
     index: u64,

@@ -7,6 +7,8 @@
 
 use std::cmp::Ordering;
 
+use rocksdb::MergeOperands;
+
 use crate::error::{Error, Result};
 
 const WORD: usize = 8;
@@ -20,6 +22,15 @@ impl Counter {
         let bytes: [u8; WORD] =
             value.try_into().map_err(|_| Error::CounterLength { found: value.len() })?;
         Ok(Self(u64::from_le_bytes(bytes)))
+    }
+
+    /// Adds the operands to the base, or to zero when there is none.
+    pub fn merge(base: Option<&[u8]>, operands: &MergeOperands) -> Result<Vec<u8>> {
+        let mut sum = base.map(Self::decode).transpose()?.unwrap_or_default();
+        for operand in operands {
+            sum = sum.add(Self::decode(operand)?.get());
+        }
+        Ok(sum.encode())
     }
 
     pub fn encode(self) -> Vec<u8> {
@@ -54,6 +65,16 @@ impl Postings {
             return Err(Error::PostingsLength { found: value.len() });
         }
         Ok(Self(words.iter().map(|word| u64::from_le_bytes(*word)).collect()))
+    }
+
+    /// Adds the operands' ids to the base, or to an empty list when there is none.
+    pub fn merge(base: Option<&[u8]>, operands: &MergeOperands) -> Result<Vec<u8>> {
+        let mut added = Vec::new();
+        for operand in operands {
+            added.extend_from_slice(Self::decode(operand)?.ids());
+        }
+        let base = base.map(Self::decode).transpose()?.unwrap_or_default();
+        Ok(base.union(&Self::new(added)).encode())
     }
 
     pub fn encode(&self) -> Vec<u8> {

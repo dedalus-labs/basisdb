@@ -18,7 +18,6 @@ mod error;
 mod host;
 mod keys;
 mod load;
-mod merge;
 mod outcome;
 mod run;
 mod store;
