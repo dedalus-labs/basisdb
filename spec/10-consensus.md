@@ -66,14 +66,22 @@ Raft orders operations within a range. It does not provide atomicity across
 ranges. The transaction protocol owns that boundary.
 
 Local mode uses a one-replica Raft group. It may commit without network I/O but
-still uses the durable log and application order.
+still uses the durable log and application order. Before recovery, the process
+acquires an exclusive lock on its data directory and holds it until shutdown,
+refusing startup when another process holds it. Without the rollback durability
+mode of [14-storage.md](14-storage.md#machines-that-roll-back), local mode
+requires a disk that does not roll back. With that mode enabled, a rolled-back
+one-replica group restarts its sole voter without proof and refuses service
+until explicitly recovered.
 
 ## Linearizable Reads
 
 A leader may serve a current read only after proving its authority. Valid
 mechanisms include Raft ReadIndex or a lease protocol with a proven fence.
 
-A follower requires an applied-index and safe-time proof. Being caught up at
+A follower serves a read at a timestamp only after it has applied an entry
+that closes that timestamp
+([02-timestamps.md](02-timestamps.md#closed-timestamps)). Being caught up at
 some earlier instant is insufficient.
 
 ## Membership Changes
@@ -91,8 +99,23 @@ Raft log commands and snapshots are versioned. A mixed-version group may
 commit only encodings understood by every replica required for the active
 configuration.
 
-An old node never skips an unknown command. Skipping would make replicas apply
-different state.
+The transport coalesces small messages up to 2 MiB. One larger append
+travels alone. Its envelope allows for base64 expansion of the
+[write batch](14-storage.md#limits), command metadata and Raft fields.
+Each peer queues at most 32 MiB of command payloads. Votes and other
+control messages use a separate stream. Large messages are encoded and
+verified off the async workers, in stream order.
+
+Upgrade every replica before issuing larger writes. Earlier receivers
+reject envelopes over 2 MiB even when they recognize the command. There
+is no automatic negotiation of that limit. A group must retain readers
+capable of replaying its largest retained entry.
+
+SQL writes use the existing `Txn` command. Current replicas can still replay
+compact `Write` entries. Every replica must understand all retained entries.
+Older replicas can skip an unknown command while advancing their applied
+index, causing silent divergence. Current replicas stop before advancing
+the applied index if they cannot decode a committed command.
 
 Upgrade gates verify:
 
@@ -110,6 +133,15 @@ proposal.
 Disk corruption, impossible log state, and snapshot checksum failure are fatal
 to that replica. Recovery uses another identical replica or a verified backup,
 not a different storage implementation.
+
+Replication tolerates a minority of replicas that crash, stall, lose their
+disk or, in the rollback durability mode, return to an older disk image. It does not tolerate replicas that lie: every replica
+runs BasisDB's code on hosts the operator controls, and Byzantine tolerance
+would cost `3f + 1` replicas and extra rounds on every write. The faults that
+resemble lying each have their own defense: a checksum on every record for
+corruption, the rollback durability mode for an older disk image
+([14-storage.md](14-storage.md#machines-that-roll-back)), and terms and
+fencing for a leader cut off by a partition.
 
 ## Observability
 

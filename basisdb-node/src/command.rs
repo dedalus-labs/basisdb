@@ -7,16 +7,19 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use basisdb_mvcc::{Conflict, Store, VersionError};
+use basisdb_mvcc::{Conflict, Txn, TxnOutcome, VersionError};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactResponse, DeleteResponse, PutResponse, RegisterSessionResponse, TxnResponse,
 };
+use basisdb_storage::{Engine, Span};
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::incarnation::{MemberId, Slot};
+use crate::read_store::{ReadStore, WriteStore};
 use crate::session::SessionState;
 use crate::txn::TxnCommand;
 use crate::watch::Changes;
@@ -76,6 +79,16 @@ pub(crate) enum KvCommand {
     Compact {
         below: LogIndex,
     },
+    /// Expire the time-ordered prefix within this range's bounds.
+    ExpirePrefix {
+        prefix: Vec<u8>,
+        start: Vec<u8>,
+        end: Option<Vec<u8>>,
+        retain_ms: u64,
+    },
+    /// Replay compact SQL entries already in the log. New proposals use
+    /// Txn so replicas predating this tag can apply them.
+    Write(basisdb_mvcc::txn::WriteSet),
 }
 
 pub(crate) enum KvApplyResult {
@@ -86,14 +99,21 @@ pub(crate) enum KvApplyResult {
     Ingest { index: LogIndex, rows: usize },
     Txn(TxnResponse),
     Compact(CompactResponse),
+    Expired,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// A clone shares the store, which a snapshot image reads while the applier goes on.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct KvState {
     next_client_id: u64,
-    /// Every version of every key, at the index of the entry that wrote it.
-    #[serde(with = "crate::snapshot::store")]
-    pub(crate) store: Store,
+    /// A snapshot encodes memory versions separately or names a run checkpoint.
+    #[serde(skip)]
+    pub(crate) store: ReadStore,
+    /// A received snapshot references the checkpoint by its digest.
+    #[serde(skip)]
+    pub(crate) snapshot_runs: Option<[u8; 32]>,
+    #[serde(skip)]
+    pub(crate) snapshot_hold: Option<Arc<fs_err::File>>,
     /// The index of the last applied entry. Entries that write no key leave
     /// the store's version behind it.
     pub(crate) applied: LogIndex,
@@ -111,19 +131,42 @@ pub(crate) struct KvState {
     /// What each applied entry wrote, for watchers.
     #[serde(skip)]
     pub(crate) changes: Changes,
+    /// Snapshots this node installed from a leader since it started.
+    #[serde(skip)]
+    pub(crate) snapshots_installed: u64,
 }
 
 impl KvState {
+    pub(crate) fn read_store(&self) -> ReadStore {
+        self.store.clone()
+    }
+
     pub(crate) fn new() -> Self {
         Self { next_client_id: 1, ..Self::default() }
     }
 
+    /// An empty state whose watch feed holds `watch_buffer` entries.
+    pub(crate) fn with_feed(watch_buffer: usize) -> Self {
+        Self { changes: Changes::new(watch_buffer), ..Self::new() }
+    }
+
     /// Apply the entry at `index`, which every key it writes takes as its revision.
-    pub(crate) fn apply(
+    #[cfg(test)]
+    pub(crate) async fn apply(
         &mut self,
         index: LogIndex,
         entry: KvEntry,
     ) -> Result<KvApplyResult, ConnectError> {
+        self.apply_command(index, entry, None).await
+    }
+
+    pub(crate) async fn apply_command(
+        &mut self,
+        index: LogIndex,
+        entry: KvEntry,
+        engine: Option<&mut Engine>,
+    ) -> Result<KvApplyResult, ConnectError> {
+        let writer = self.store.writer(engine).map_err(storage_error)?;
         self.applied = index;
         // Log time only moves forward, even when a new leader's clock lags the old one's.
         self.clock_ms = self.clock_ms.max(entry.at_ms);
@@ -145,18 +188,23 @@ impl KvState {
                 body,
                 if_match,
                 if_none_match,
-            } => self.apply_put(
-                index,
-                client_id,
-                sequence,
-                &namespace,
-                &key,
-                body,
-                &if_match,
-                if_none_match,
-            ),
+            } => {
+                self.apply_put(
+                    index,
+                    client_id,
+                    sequence,
+                    &namespace,
+                    &key,
+                    body,
+                    &if_match,
+                    if_none_match,
+                    writer,
+                )
+                .await
+            }
             KvCommand::Delete { client_id, sequence, namespace, key, if_match } => {
-                self.apply_delete(index, client_id, sequence, &namespace, &key, &if_match)
+                self.apply_delete(index, client_id, sequence, &namespace, &key, &if_match, writer)
+                    .await
             }
             KvCommand::SetPeer { slot, raft_addr, client_addr, member } => {
                 self.set_peer(slot, raft_addr, client_addr, member)
@@ -165,9 +213,56 @@ impl KvState {
                 self.apply_ingest(index, client_id, sequence, table, lines)
             }
             KvCommand::Txn { client_id, sequence, txn } => {
-                self.apply_txn(index, client_id, sequence, txn)
+                self.apply_txn(index, client_id, sequence, txn, writer).await
             }
-            KvCommand::Compact { below } => self.apply_compact(below),
+            KvCommand::Write(writes) => {
+                let txn = TxnCommand::write(writes.into_txn());
+                self.apply_txn(index, 0, 0, txn, writer).await
+            }
+            KvCommand::Compact { below } => self.apply_compact(below, writer),
+            KvCommand::ExpirePrefix { prefix, start, end, retain_ms } => {
+                self.apply_expiration(index, prefix, Span { start, end }, retain_ms, writer)
+            }
+        }
+    }
+
+    fn apply_expiration(
+        &self,
+        index: LogIndex,
+        mut prefix: Vec<u8>,
+        mut span: Span,
+        retain_ms: u64,
+        writer: WriteStore<'_>,
+    ) -> Result<KvApplyResult, ConnectError> {
+        let Some(cutoff) = self.clock_ms.checked_sub(retain_ms) else {
+            return Ok(KvApplyResult::Expired);
+        };
+        let WriteStore::Runs(engine) = writer else {
+            return Err(ConnectError::failed_precondition("prefix retention requires sorted runs"));
+        };
+        prefix.extend_from_slice(&cutoff.to_be_bytes());
+        span.end = span.end.filter(|end| end < &prefix).or(Some(prefix));
+        if !span.is_empty() {
+            engine.apply_range_tombstone(index, span.clone()).map_err(storage_error)?;
+            self.changes.replay_deletes(index, span);
+        }
+        Ok(KvApplyResult::Expired)
+    }
+
+    pub(crate) async fn apply_operations(
+        &self,
+        index: LogIndex,
+        txn: Txn,
+        writer: WriteStore<'_>,
+    ) -> Result<TxnOutcome, ConnectError> {
+        let events = self.changes.events();
+        match writer {
+            WriteStore::Runs(engine) => {
+                engine.apply(index, txn, events).await.map_err(storage_error)
+            }
+            WriteStore::Memory(store) => {
+                store.apply(index, txn, events).map_err(|error| conflict_error(&error))
+            }
         }
     }
 
@@ -229,11 +324,99 @@ pub(crate) fn version_error(error: VersionError) -> ConnectError {
     ConnectError::out_of_range(message)
 }
 
+pub(crate) fn storage_error(error: basisdb_storage::Error) -> ConnectError {
+    match error {
+        basisdb_storage::Error::Version(error) => version_error(error),
+        basisdb_storage::Error::Conflict(conflict) => conflict_error(&conflict),
+        error => ConnectError::internal("versioned storage failed").with_source(error),
+    }
+}
+
 /// A transaction the store refuses before writing anything.
 pub(crate) fn conflict_error(conflict: &Conflict) -> ConnectError {
     match conflict {
-        Conflict::DuplicateKey { .. } => ConnectError::invalid_argument(conflict.to_string()),
-        Conflict::NotBytes { .. } => ConnectError::failed_precondition(conflict.to_string()),
+        Conflict::DuplicateKey { .. }
+        | Conflict::Unordered { .. }
+        | Conflict::InvalidReference { .. }
+        | Conflict::InvalidPatch { .. }
+        | Conflict::JsonTooLarge { .. } => ConnectError::invalid_argument(conflict.to_string()),
+        Conflict::NotBytes { .. }
+        | Conflict::InvalidCounter { .. }
+        | Conflict::InvalidJson { .. } => ConnectError::failed_precondition(conflict.to_string()),
+        Conflict::JsonGuardFailed { .. } => {
+            let detail = basisdb_proto::generated::basisdb::kv::v1::JsonGuardFailed::default();
+            ConnectError::failed_precondition(conflict.to_string()).with_detail(
+                connectrpc::ErrorDetail::from_message("basisdb.kv.v1.JsonGuardFailed", &detail),
+            )
+        }
+        Conflict::CounterOverflow { .. } | Conflict::ReferenceOverflow { .. } => {
+            ConnectError::out_of_range(conflict.to_string())
+        }
         Conflict::VersionNotIncreasing { .. } => ConnectError::internal(conflict.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use basisdb_storage::EngineOptions;
+    use object_store::memory::InMemory;
+
+    use super::*;
+    use crate::v1::KvName;
+
+    #[tokio::test]
+    async fn reject_a_mismatched_writer_before_advancing_the_log() -> Result<()> {
+        let objects = Arc::new(InMemory::new());
+        let mut first = Engine::open(objects.clone(), "a".into(), EngineOptions::default()).await?;
+        let mut second = Engine::open(objects, "b".into(), EngineOptions::default()).await?;
+        let mut state = KvState::new();
+        let entry = KvEntry { at_ms: 10, command: KvCommand::RegisterSession };
+        assert!(state.apply_command(1, entry.clone(), Some(&mut first)).await.is_err());
+        state.store = ReadStore::Runs(first.reader().clone());
+        for writer in [None, Some(&mut second)] {
+            let Err(error) = state.apply_command(1, entry.clone(), writer).await else {
+                anyhow::bail!("accepted a writer from another store");
+            };
+            assert!(matches!(
+                error
+                    .source_arc()
+                    .as_ref()
+                    .and_then(|source| source.downcast_ref::<basisdb_storage::Error>()),
+                Some(basisdb_storage::Error::WriterMismatch)
+            ));
+        }
+        assert_eq!(state.applied, 0);
+        assert_eq!(state.clock_ms, 0);
+        assert!(state.sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_applies_keep_sessions_and_use_only_the_disk_engine() -> Result<()> {
+        let mut engine =
+            Engine::open(Arc::new(InMemory::new()), "replica".into(), EngineOptions::default())
+                .await?;
+        let mut state = KvState::new();
+        state.store = ReadStore::Runs(engine.reader().clone());
+        let entry = |command| KvEntry { at_ms: 0, command };
+        state.apply_command(1, entry(KvCommand::RegisterSession), Some(&mut engine)).await?;
+        let command = KvCommand::Put {
+            client_id: 1,
+            sequence: 1,
+            namespace: "test".into(),
+            key: "key".into(),
+            body: b"value".to_vec(),
+            if_match: String::new(),
+            if_none_match: true,
+        };
+        state.apply_command(2, entry(command.clone()), Some(&mut engine)).await?;
+        engine.flush(2).await?;
+        let result = state.apply_command(3, entry(command), Some(&mut engine)).await?;
+        assert!(matches!(result, KvApplyResult::Put(reply) if reply.generation == 2));
+        assert_eq!(state.store.applied(), 2);
+        let name = KvName::new("test", "key")?;
+        assert_eq!(state.record(&name).await?.unwrap().body, b"value");
+        Ok(())
     }
 }

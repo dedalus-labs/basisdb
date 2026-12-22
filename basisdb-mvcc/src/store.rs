@@ -7,7 +7,7 @@
 //!
 //! Every version of every key lives in one ordered keyspace,
 //! `(key, Reverse(version)) -> Option<Record>`, so a key's versions sort
-//! newest first and `None` is a tombstone. One applier writes it; readers at
+//! newest first and `None` is a tombstone. One applier writes it. Readers at
 //! any applied version run concurrently and never block the applier.
 
 use std::cmp::Reverse;
@@ -23,8 +23,7 @@ use thiserror::Error;
 use crate::txn::{self, Compare, Conflict, Op, Response, Txn, TxnOutcome};
 use crate::value::Value;
 
-/// On one Raft range this is the applying log index; TrueTime timestamps
-/// come later.
+/// On one Raft range this is the applying log index.
 pub type Version = u64;
 
 pub(crate) type Versioned = (Vec<u8>, Reverse<Version>);
@@ -64,6 +63,14 @@ pub struct Event {
     pub record: Option<Record>,
 }
 
+/// Whether `apply` returns the events it wrote. A caller with no reader for
+/// them skips the copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Events {
+    Collect,
+    Skip,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum VersionError {
     #[error("Version {requested} is compacted. The compaction watermark is {watermark}.")]
@@ -90,6 +97,8 @@ pub struct Store {
     pub(crate) bytes: AtomicU64,
     /// Pinned versions and how many pins hold each.
     pub(crate) pins: Mutex<BTreeMap<Version, usize>>,
+    /// Where an unfinished sweep resumes. Only the applier touches it.
+    pub(crate) sweep: Mutex<Option<crate::sweep::Sweep>>,
     #[cfg(debug_assertions)]
     applying: std::sync::atomic::AtomicBool,
 }
@@ -115,22 +124,66 @@ impl Store {
     /// Evaluate the compares against the state at the last applied version,
     /// then run the chosen branch at `version`. Every refusal happens before
     /// the first write, so a refused transaction changes nothing.
-    pub fn apply(&self, version: Version, txn: Txn) -> Result<TxnOutcome, Conflict> {
+    pub fn apply(
+        &self,
+        version: Version,
+        txn: Txn,
+        events: Events,
+    ) -> Result<TxnOutcome, Conflict> {
         #[cfg(debug_assertions)]
         let _applier = Applier::enter(&self.applying);
         let last = self.applied.load(Ordering::Relaxed);
         if version <= last {
             return Err(Conflict::VersionNotIncreasing { version, last });
         }
+        txn::check_refs(&txn.success)?;
+        txn::check_refs(&txn.failure)?;
         txn::check_writes(&txn.success)?;
         txn::check_writes(&txn.failure)?;
-        let succeeded = txn.compares.iter().all(|compare| self.holds(compare, last));
+        // Every compare runs, so whether a transaction is refused never depends on compare order.
+        let mut succeeded = true;
+        for compare in &txn.compares {
+            succeeded &= self.holds(compare, last)?;
+        }
         let ops = if succeeded { txn.success } else { txn.failure };
+        let (ops, replies) = if txn::needs_resolution(&ops) {
+            let mut resolved = Vec::with_capacity(ops.len());
+            let mut replies = Vec::with_capacity(ops.len());
+            for op in ops {
+                let current = if let Some(key) = op.resolution_input() {
+                    self.find(&(key.clone(), Reverse(last)))
+                } else {
+                    None
+                };
+                let value = current
+                    .as_ref()
+                    .and_then(|entry| entry.value().as_ref())
+                    .map(|record| &record.value);
+                let (op, reply) = txn::resolve_op(op, value, &replies)?;
+                resolved.push(op);
+                replies.push(reply);
+            }
+            txn::check_writes(&resolved)?;
+            (resolved, replies)
+        } else {
+            (ops, Vec::new())
+        };
         self.check_atomic(&ops, last)?;
         // Readers stop at the published version, so writes at `version` stay
         // invisible until the store below publishes it.
-        let mut events = Vec::new();
-        let responses = ops.into_iter().map(|op| self.execute(op, version, &mut events)).collect();
+        let mut events = match events {
+            Events::Collect => Some(Vec::new()),
+            Events::Skip => None,
+        };
+        let mut replies = replies.into_iter();
+        let responses = ops
+            .into_iter()
+            .map(|op| {
+                let response = self.execute(op, version, &mut events);
+                replies.next().flatten().unwrap_or(response)
+            })
+            .collect();
+        let mut events = events.unwrap_or_default();
         // Stable, so the keys one op writes keep their order.
         events.sort_by(|a, b| a.key.cmp(&b.key));
         self.applied.store(version, Ordering::Release);
@@ -152,19 +205,18 @@ impl Store {
         Ok(())
     }
 
-    fn holds(&self, compare: &Compare, at: Version) -> bool {
+    fn holds(&self, compare: &Compare, at: Version) -> Result<bool, Conflict> {
         let mut matched = false;
+        let mut held = true;
         for entry in self.newest(versioned(&compare.keys), at) {
             let Some(record) = entry.value() else { continue };
             matched = true;
-            if !compare.holds(Some((entry.key().1.0, record))) {
-                return false;
-            }
+            held &= compare.holds(Some((entry.key().1.0, record)))?;
         }
-        matched || compare.holds(None)
+        if matched { Ok(held) } else { compare.holds(None) }
     }
 
-    fn execute(&self, op: Op, version: Version, events: &mut Vec<Event>) -> Response {
+    fn execute(&self, op: Op, version: Version, events: &mut Option<Vec<Event>>) -> Response {
         match op {
             Op::Put { key, value } => {
                 self.write(key, value, version, events);
@@ -180,6 +232,10 @@ impl Store {
                 self.write(key, value, version, events);
                 Response::Atomic
             }
+            Op::CounterAdd { .. }
+            | Op::PutRef { .. }
+            | Op::JsonUpdate { .. }
+            | Op::PutRefPatched { .. } => unreachable!("operations were resolved"),
             Op::DeleteRange { keys } => {
                 let live: Vec<Vec<u8>> = self
                     .newest(versioned(&keys), version)
@@ -189,7 +245,9 @@ impl Store {
                 for key in &live {
                     self.hold(key, None);
                     self.entries.insert((key.clone(), Reverse(version)), None);
-                    events.push(Event { key: key.clone(), revision: version, record: None });
+                    if let Some(events) = events {
+                        events.push(Event { key: key.clone(), revision: version, record: None });
+                    }
                 }
                 Response::DeleteRange { deleted: live.len() as u64 }
             }
@@ -197,7 +255,7 @@ impl Store {
         }
     }
 
-    fn write(&self, key: Vec<u8>, value: Value, version: Version, events: &mut Vec<Event>) {
+    fn write(&self, key: Vec<u8>, value: Value, version: Version, events: &mut Option<Vec<Event>>) {
         // The write's own entry is the probe: no version of the key sits at `version` yet.
         let probe = (key, Reverse(version));
         let previous = self.find(&probe);
@@ -208,8 +266,10 @@ impl Store {
             None => Record { value, create_revision: version, version: 1 },
         };
         self.hold(&probe.0, Some(&record));
-        let record_copy = Some(record.clone());
-        events.push(Event { key: probe.0.clone(), revision: version, record: record_copy });
+        if let Some(events) = events {
+            let record = Some(record.clone());
+            events.push(Event { key: probe.0.clone(), revision: version, record });
+        }
         self.entries.insert(probe, Some(record));
     }
 
@@ -218,8 +278,8 @@ impl Store {
     }
 
     /// Raise the watermark to `below`. Versions no read at or above it can
-    /// see are reclaimed now, or by a later `apply` or `compact` once the
-    /// pins below it are dropped.
+    /// see are reclaimed a bounded batch at a time by this and later `apply`
+    /// and `compact` calls, once the pins below it are dropped.
     pub fn compact(&self, below: Version) -> Result<(), VersionError> {
         #[cfg(debug_assertions)]
         let _applier = Applier::enter(&self.applying);
@@ -234,46 +294,6 @@ impl Store {
         self.watermark.store(below, Ordering::Release);
         self.reclaim();
         Ok(())
-    }
-
-    fn reclaim(&self) {
-        let watermark = self.watermark.load(Ordering::Relaxed);
-        let reclaimed = self.reclaimed.load(Ordering::Relaxed);
-        if reclaimed == watermark {
-            return;
-        }
-        let target = self.lowest_pin().map_or(watermark, |pin| pin.min(watermark));
-        if target > reclaimed {
-            self.sweep(target);
-            self.reclaimed.store(target, Ordering::Relaxed);
-        }
-    }
-
-    /// Remove every version no read at or above `below` can see. Each key
-    /// keeps its newest version at or below `below`, its anchor, when that
-    /// version is live. A tombstone anchor reads the same as no entry, so it
-    /// goes too.
-    fn sweep(&self, below: Version) {
-        // Pairs with the fence in `recheck`: a reader that observes any
-        // removal below also observes the watermark that allowed it.
-        fence(Ordering::Release);
-        let mut anchored: Option<Entry<'_>> = None;
-        let mut doomed: Vec<Entry<'_>> = Vec::new();
-        for entry in &self.entries {
-            let (key, Reverse(version)) = entry.key();
-            if *version > below {
-                continue;
-            }
-            if anchored.as_ref().is_none_or(|anchor| anchor.key().0 != *key) {
-                remove_oldest_first(&self.bytes, &mut doomed);
-                anchored = Some(entry.clone());
-                if entry.value().is_some() {
-                    continue;
-                }
-            }
-            doomed.push(entry);
-        }
-        remove_oldest_first(&self.bytes, &mut doomed);
     }
 
     /// The newest value of `key` at or before version `at`.
@@ -346,7 +366,7 @@ impl Store {
         check_watermark(at, self.watermark.load(Ordering::Relaxed))
     }
 
-    fn lowest_pin(&self) -> Option<Version> {
+    pub(crate) fn lowest_pin(&self) -> Option<Version> {
         self.lock_pins().keys().next().copied()
     }
 
@@ -434,15 +454,6 @@ fn key_value(entry: &Entry<'_>) -> Option<KeyValue> {
 pub(crate) fn entry_bytes(key: &[u8], record: Option<&Record>) -> u64 {
     let value = record.map_or(0, |record| record.value.payload_bytes());
     (key.len() + value) as u64
-}
-
-/// Older versions go first, so a concurrent reader of the key never finds
-/// an older version where its anchor was.
-fn remove_oldest_first(bytes: &AtomicU64, doomed: &mut Vec<Entry<'_>>) {
-    while let Some(entry) = doomed.pop() {
-        bytes.fetch_sub(entry_bytes(&entry.key().0, entry.value().as_ref()), Ordering::Relaxed);
-        entry.remove();
-    }
 }
 
 /// A key's versions sort newest first: its first entry has version MAX and

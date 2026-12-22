@@ -10,7 +10,7 @@ detects the platform, checks the archive's SHA-256, and puts `bdb` in `~/.cargo/
 
 <!-- x-release-please-start-version -->
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dedalus-labs/basisdb/releases/download/v0.1.0-alpha.2/basisdb-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dedalus-labs/basisdb/releases/download/v0.1.0-alpha.4/basisdb-installer.sh | sh
 ```
 <!-- x-release-please-end -->
 
@@ -23,7 +23,7 @@ To install by hand, download the archive for the platform, check it, and unpack 
 <!-- x-release-please-start-version -->
 ```sh
 target=x86_64-unknown-linux-gnu  # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
-base=https://github.com/dedalus-labs/basisdb/releases/download/v0.1.0-alpha.2
+base=https://github.com/dedalus-labs/basisdb/releases/download/v0.1.0-alpha.4
 curl -LO "$base/basisdb-$target.tar.xz" -LO "$base/basisdb-$target.tar.xz.sha256"
 sha256sum -c "basisdb-$target.tar.xz.sha256"  # shasum -a 256 -c on macOS
 tar -xJf "basisdb-$target.tar.xz" && cd "basisdb-$target"
@@ -37,7 +37,7 @@ The archive holds `bdb`, its man pages in `man/`, and completion scripts for bas
 <!-- x-release-please-start-version -->
 ```console
 $ bdb --version
-bdb 0.1.0-alpha.2
+bdb 0.1.0-alpha.4
 ```
 <!-- x-release-please-end -->
 
@@ -189,9 +189,55 @@ every node on all its addresses while peers reach it at its `--host`, and
 `--incarnation-store s3://<bucket>/<prefix>` sets up nodes whose disks may roll back, such as
 Dedalus Machines.
 
+## Storage on each replica
+
+By default each node keeps its Raft log, data files and checkpoints under
+its own `data_dir`. Give each replica its own persistent volume. A follower
+that falls behind the retained log receives the files from a peer. No shared
+mount is required.
+
+```toml
+[storage]
+data_dir = "/var/lib/basisdb"
+backend = "disk"
+```
+
+Use `[durability] disk = "stable"` only on a volume that preserves acknowledged
+writes across restarts. For machines that can restore an older disk image,
+configure rollback durability using the incarnation store described above.
+The incarnation store tracks node identity. It does not store the database.
+
+Set `sql_port` under `[node]` to serve SQL. Table definitions, rows, identity
+reservations and indexes use the same replicated log as KV writes. Restart
+with the original volume and configuration. Keep space for the log, temporary
+compaction output and a staged copy of an incoming snapshot.
+
+### Other configurations
+
+- `backend = "memory"` keeps versions resident while the node still persists
+  its Raft log and full snapshot images. For disposable SQL tables, use the
+  standalone `bdb-sql serve` benchmark. Its writable tables disappear on exit.
+- `shared_dir` optionally names a dedicated checkpoint directory mounted by
+  every replica. Each node keeps its live data in its own `data_dir`. Peers
+  fetch checkpoints from the mount by digest. The mount must support file
+  locks and durable writes. Keep it available for checkpointing and recovery.
+
+Use the same backend and checkpoint policy on every replica. The `backend` file
+in each data directory records the layout before the first write. Changing
+the setting cannot migrate a database. For nodes that predate this file,
+set `backend = "memory"` for the former default or keep the original shared
+directory. The previous name `run_store_dir` remains valid for `shared_dir`.
+When upgrading a shared layout, allow space for a full copy on each node.
+
+The default per-range write limit is 4 GiB. Set `max_store_bytes` consistently
+across replicas. This is a storage admission limit. SQL can still materialize
+rows in memory, and document ingestion keeps the original JSON lines in RAM.
+See [crash recovery](https://github.com/dedalus-labs/basisdb/blob/main/tests/sql/README.md#crash-recovery)
+for the local restart test.
+
 ## JSON in, SQL out
 
-A BasisDB table needs no `CREATE TABLE`. Send newline-delimited JSON to any
+A document table needs no `CREATE TABLE`. Send newline-delimited JSON to any
 table name, and the node infers columns from the documents themselves. Ask it
 SQL over the Postgres wire protocol with `psql` or any Postgres client.
 
@@ -404,3 +450,38 @@ Open an issue with the
 
 Report security issues privately through
 [GitHub security advisories](https://github.com/dedalus-labs/basisdb/security/advisories/new).
+
+## Mutual TLS
+
+Configure the same peer and client CA trust bundles on every node and give each
+node its own certificate and private key:
+
+```toml
+[tls]
+certificate = "certs/node.crt"
+private_key = "certs/node.key"
+peer_ca = "certs/peer-ca.crt"
+client_ca = "certs/client-ca.crt"
+```
+
+Paths resolve relative to the configuration file. Node certificates require
+`serverAuth` and `clientAuth` usages and IP subject alternative names matching
+the advertised addresses. Peers verify the resolved IP address. API clients
+need a certificate issued by the client CA and must trust the peer CA that
+issues node certificates. Keep private key files readable only by their owner.
+
+Both HTTP ports require verified certificates when TLS is configured. The peer
+port trusts the peer CA. The client port trusts the client CA and the peer CA,
+so nodes can perform administrative rejoin calls. Existing peer HMAC signatures
+and client/admin bearer-token permissions still apply. Leader hints use HTTPS.
+Invalid or incomplete TLS configuration fails startup without using plaintext.
+Without `[tls]`, the HTTP listeners retain their plaintext behavior.
+
+Certificates and trust bundles load at startup; restart nodes to replace them.
+This setting covers the HTTP client and peer ports. The optional Postgres wire
+listener has separate transport requirements and is not covered by this setting.
+
+The Go client accepts a configured `http.Client` through `NewWithHTTPClient`.
+Set its transport's `tls.Config.RootCAs` and `tls.Config.Certificates` to verify
+node certificates and present the client identity. The constructor preserves
+HTTP client settings and adds bearer authentication to RPCs and watches.

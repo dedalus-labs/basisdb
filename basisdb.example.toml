@@ -6,9 +6,31 @@ raft_port = 19091
 
 [storage]
 data_dir = "./basisdb-data"
+# The default "disk" stores data on this node's own volume.
+# For resident versions with durable Raft recovery, choose "memory".
+# backend = "disk"
+# Optional checkpoint repository mounted by all replicas. Live data stays local.
+# shared_dir = "./basisdb-shared"
+
+# Optional retention for raw keys beginning with a prefix followed immediately
+# by an eight-byte big-endian Unix millisecond timestamp.
+# Use the same policies on all replicas and keep other keys outside these prefixes.
+# Durations use a positive integer followed by ms, s, m, h, d, or w.
+# [[storage.prefix_retention]]
+# prefix = "logs/"
+# retention = "30d"
+# period = "1h"
 
 [durability]
 disk = "stable"
+
+# Enable mutual TLS on both HTTP ports. Paths are relative to this file.
+# Node certificates need serverAuth and clientAuth, and IP SANs for advertised addresses.
+# [tls]
+# certificate = "certs/node.crt"
+# private_key = "certs/node.key"
+# peer_ca = "certs/peer-ca.crt"
+# client_ca = "certs/client-ca.crt"
 
 [cluster]
 raft_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"

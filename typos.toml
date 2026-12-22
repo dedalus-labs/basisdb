@@ -28,6 +28,8 @@ extend-ignore-re = [
   # Ignore base64/hex encoded strings
   "\"[A-Za-z0-9+/=]{20,}\"",
   "0x[A-Fa-f0-9]{8,}",
+  # MongoDB $nin query operator
+  "\\$nin\\b",
 ]
 
 [default.extend-words]
@@ -70,9 +72,19 @@ writeable = "writeable"
 
 [type.rust]
 extend-glob = ["*.rs"]
+# PostgreSQL timezone abbreviations, ISO week year and ordinal suffixes.
+extend-ignore-re = ['"(TAHT|IST|PONT|IY|nd|ND)"']
+
+[type.rust.extend-identifiers]
+# MongoDB's not-in operator in the query proof model
+Nin = "Nin"
 
 [type.markdown]
 extend-glob = ["*.md"]
 
 [type.toml]
 extend-glob = ["*.toml"]
+
+[type.json]
+# Captured profiles contain encoded Rust symbols, not prose.
+extend-ignore-re = ['\b_R[A-Z][A-Za-z0-9_]*\b']

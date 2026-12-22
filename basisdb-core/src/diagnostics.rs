@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Consistent error reporting and tracing setup shared across binaries.
+//! Shared diagnostic formatting for the binaries.
 
 use miette::Result;
 use textwrap::{WordSeparator, WordSplitter};

@@ -6,7 +6,6 @@
 //! Txn, Range and Compact on three nodes, through the calls the RPCs make.
 
 use std::ops::Bound;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::compare::TargetUnion;
@@ -15,13 +14,14 @@ use basisdb_proto::generated::basisdb::kv::v1::{
     CompactRequest, Compare, DeleteRangeOp, Op, PutOp, PutRequest, RangeRequest, RangeResponse,
     TxnRequest, TxnResponse, compare,
 };
+use basisdb_storage::Snapshot;
 use connectrpc::{ConnectError, ErrorCode};
 
 use super::cluster::Cluster;
-use super::{not_leader, outcome_unknown, wait_for_cluster_leader};
+use super::{not_leader, outcome_unknown, until, wait_for_cluster_leader};
 use crate::command::{KvApplyResult, KvCommand};
 use crate::config::StoreConfig;
-use crate::txn::{MAX_TXN_BYTES, MAX_TXN_OPS};
+use crate::txn::{MAX_TXN_BYTES, MAX_TXN_OPS, admit};
 
 pub(super) const ALL: [usize; 3] = [0, 1, 2];
 
@@ -123,21 +123,6 @@ async fn append_once(cluster: &Cluster, nodes: &[usize], seq: u64, mut head: u64
     bail!("append {seq} found no stable leader")
 }
 
-/// Wait up to five seconds for `check` to hold.
-pub(super) async fn wait_until<F, Fut>(check: F) -> Result<()>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<bool>>,
-{
-    for _ in 0..500 {
-        if check().await? {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    bail!("the condition did not hold within five seconds")
-}
-
 fn values(response: &RangeResponse) -> Vec<(&[u8], &[u8])> {
     response.kvs.iter().map(|kv| (kv.key.as_slice(), kv.value.as_slice())).collect()
 }
@@ -197,8 +182,10 @@ async fn invariant_append_commits_on_the_head_it_read() -> Result<()> {
     let refused = cluster.apis[follower].range_at(range(b"s/", b"s0", 0)).await;
     assert_refused(refused, ErrorCode::FailedPrecondition, "not leader");
     // A quorum without this follower may have committed the revision it is about to serve.
-    wait_until(|| async { Ok(cluster.states[follower].read().await.applied >= revisions[0]) })
-        .await?;
+    until(&[&cluster.runtimes[follower]], || async {
+        Ok(cluster.states[follower].read().await.applied >= revisions[0])
+    })
+    .await?;
     let at_follower = cluster.apis[follower].range_at(range(b"s/", b"s0", revisions[0])).await?;
     assert_eq!(values(&past), values(&at_follower), "a follower serves a past revision");
 
@@ -274,15 +261,15 @@ async fn invariant_snapshots_keep_the_leader() -> Result<()> {
         assert!(response.succeeded, "append {seq} found the head moved from {head}");
         head = response.revision;
     }
-    assert_eq!("leader", cluster.runtimes[leader].mode().await);
+    assert_eq!("leader", cluster.runtimes[leader].mode());
     Ok(())
 }
 
 /// The invariant: a transaction at each limit commits on every replica, so
 /// it fits one Raft message, and one past it is refused before it is
-/// proposed. The witness is 1,024 ops and then 256 KiB of 0xFF values,
-/// which JSON spends the most bytes on, read back from every node, and
-/// 1,024 compares that fit both limits but not a message, refused.
+/// proposed. The witness is 1,024 ops, then 256 KiB of values, then 1,024
+/// compares on 256-byte keys, which carry each key twice, read back from
+/// every node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariant_txn_limits_admit_what_fits_one_message() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -318,27 +305,23 @@ async fn invariant_txn_limits_admit_what_fits_one_message() -> Result<()> {
         ErrorCode::InvalidArgument,
         "262145 bytes of keys and values; the limit is 262144",
     );
-    // Single-key compares carry their key twice, so these fit the limits
-    // but not a message, and must be refused rather than stall the log.
     let wide: Vec<Compare> = (0..MAX_TXN_OPS)
         .map(|i| mod_is(&[vec![u8::MAX; 254], i.to_be_bytes()[6..].to_vec()].concat(), 0))
         .collect();
     let wide = TxnRequest { compare: wide, ..Default::default() };
-    let result =
-        cluster.group(&ALL).call(|node| cluster.apis[node].txn_apply(wide.clone())).await?;
-    assert_refused(result, ErrorCode::InvalidArgument, "log entry, over the limit");
+    assert!(txn(&cluster, &ALL, wide).await?.succeeded, "every wide compare holds");
 
     for node in ALL {
-        wait_until(|| async {
+        until(&[&cluster.runtimes[node]], || async {
             let state = cluster.states[node].read().await;
             Ok(state.store.applied() >= heavy.revision)
         })
         .await?;
         let state = cluster.states[node].read().await;
         let keys = (Bound::Included(b"ops/".to_vec()), Bound::Excluded(b"ops0".to_vec()));
-        let ops = state.store.scan(&keys, full.revision, usize::MAX)?;
+        let ops = state.store.pin(full.revision)?.scan(&keys, usize::MAX).await?;
         assert_eq!(MAX_TXN_OPS, ops.kvs.len(), "node {node} holds every op");
-        let read = state.store.get(b"big/4", heavy.revision)?.map(|kv| kv.record.value);
+        let read = state.store.pin(heavy.revision)?.get(b"big/4").await?.map(|kv| kv.record.value);
         assert_eq!(Some(basisdb_mvcc::Value::Bytes(values[4].clone())), read, "node {node}");
     }
     Ok(())
@@ -346,8 +329,8 @@ async fn invariant_txn_limits_admit_what_fits_one_message() -> Result<()> {
 
 /// The invariant: past `max_store_bytes` the leader refuses puts from Txn
 /// and v1 alike, yet admits the delete and compaction that free the space.
-/// The witness is a refused put, an admitted delete and compact, the store
-/// back to zero bytes, and the refused put admitted again.
+/// The witness is refused puts both below and above the limit, an admitted
+/// delete and compact while over the limit, and a successful put after reclaiming space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariant_full_store_refuses_puts_and_admits_deletes() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -374,6 +357,17 @@ async fn invariant_full_store_refuses_puts_and_admits_deletes() -> Result<()> {
     assert_eq!(429, refused.0, "{}", refused.1);
     assert!(refused.1.contains("database is full"), "{}", refused.1);
 
+    // Model a replicated write already admitted under a higher limit.
+    let (accepted, _) = admit(&more)?;
+    let applied = cluster
+        .group(&ALL)
+        .propose(KvCommand::Txn { client_id: 0, sequence: 0, txn: accepted })
+        .await?;
+    assert!(matches!(applied, KvApplyResult::Txn(response) if response.succeeded));
+    let refused =
+        cluster.group(&ALL).call(|node| cluster.apis[node].txn_apply(more.clone())).await?;
+    assert_refused(refused, ErrorCode::ResourceExhausted, "database is full: 10012 of 8192 bytes");
+
     let delete = DeleteRangeOp {
         key: b"full/".to_vec(),
         range_end: b"full0".to_vec(),
@@ -394,9 +388,8 @@ async fn invariant_full_store_refuses_puts_and_admits_deletes() -> Result<()> {
     assert_eq!(deleted.revision, compacted.revision);
     for node in ALL {
         let bytes = || async { Ok(cluster.states[node].read().await.store.bytes() == 0) };
-        wait_until(bytes).await?;
+        until(&[&cluster.runtimes[node]], bytes).await?;
     }
-    let more = TxnRequest { success: vec![put(b"full/b", &[2; 4000])], ..Default::default() };
     assert!(txn(&cluster, &ALL, more).await?.succeeded);
     Ok(())
 }

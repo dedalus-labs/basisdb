@@ -7,14 +7,14 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
-use basisdb_proto::generated::basisdb::kv::v1::{WatchRequest, WatchResponse};
+use anyhow::{Context, Result, bail};
+use basisdb_proto::generated::basisdb::kv::v1::{TxnRequest, WatchRequest, WatchResponse};
 use connectrpc::ServiceStream;
 use futures_util::StreamExt;
 
 use super::cluster::Cluster;
-use super::versioned::{ALL, append_all, range, wait_until};
-use super::wait_for_cluster_leader;
+use super::versioned::{ALL, append_all, put, range, txn};
+use super::{until, wait_for_cluster_leader};
 use crate::config::StoreConfig;
 
 pub(super) fn records(start_revision: u64) -> WatchRequest {
@@ -97,8 +97,78 @@ async fn invariant_snapshot_carries_history_to_a_late_node() -> Result<()> {
 
     cluster.launch(2)?;
     let last = appended[appended.len() - 1];
-    wait_until(|| async { Ok(cluster.states[2].read().await.applied >= last) }).await?;
+    until(&[&cluster.runtimes[2]], || async { Ok(cluster.states[2].read().await.applied >= last) })
+        .await?;
     let late = cluster.apis[2].range_at(range(b"s/", b"s0", old)).await?;
     assert_eq!(expected.kvs, late.kvs, "the late node's history differs from the leader's");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invariant_run_checkpoint_carries_history_to_a_late_node() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    checkpoint_catchup(Cluster::start_runs(dir.path(), &[2]).await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_replica_restores_history_on_its_own_volume() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_local(dir.path(), &[2]).await?;
+    let config = cluster.configs[2].clone();
+    // A single transaction spans multiple transfer chunks. Its revision
+    // precedes the first checkpoint, so the WAL tail cannot supply it.
+    let payload = vec![0x5a; 48 * 1024];
+    let request = TxnRequest {
+        success: vec![put(b"first", &payload), put(b"last", &payload)],
+        ..Default::default()
+    };
+    let revision = txn(&cluster, &[0, 1], request).await?.revision;
+    checkpoint_catchup(cluster).await?;
+    let (ranges, _, _) = crate::range::Ranges::open_first(&config).await?;
+    let disk = crate::service::KvApi::new(ranges);
+    let restored = disk.range_at(range(b"last", b"", revision)).await?;
+    assert_eq!(restored.kvs[0].value, payload);
+    for id in 0..3 {
+        assert!(dir.path().join(id.to_string()).join("ranges/1/runs/replicas").is_dir());
+    }
+    Ok(())
+}
+
+async fn checkpoint_catchup(mut cluster: Cluster) -> Result<()> {
+    let appended = append_all(&cluster, &[0, 1], 1..=40, 0).await?;
+    let old = appended[4];
+    let expected = cluster
+        .group(&[0, 1])
+        .call(|node| cluster.apis[node].range_at(range(b"s/", b"s0", old)))
+        .await??;
+    assert_eq!(expected.kvs.len(), 6);
+    // Either voter can lead. Wait for both to compact the initial log so
+    // the late replica must install a checkpoint. Otherwise replay can
+    // finish before the first checkpoint and no install will ever follow.
+    let voters = [&*cluster.runtimes[0], &*cluster.runtimes[1]];
+    until(&voters, || async {
+        Ok(voters.iter().all(|runtime| runtime.status().borrow().snapshot_index > 0))
+    })
+    .await
+    .with_context(|| {
+        let indices = voters.map(|runtime| runtime.status().borrow().snapshot_index);
+        format!("waiting for both voters to checkpoint, snapshot indices {indices:?}")
+    })?;
+    cluster.launch(2)?;
+    let last = appended[appended.len() - 1];
+    until(&[&cluster.runtimes[2]], || async {
+        let state = cluster.states[2].read().await;
+        Ok(state.snapshots_installed > 0 && state.applied >= last)
+    })
+    .await
+    .with_context(|| {
+        let progress = cluster.states[2].try_read().ok().map(|s| (s.snapshots_installed, s.applied));
+        format!("waiting for replica 2 to install a checkpoint and apply through {last}, (installed, applied) = {progress:?}")
+    })?;
+    let found = cluster.apis[2].range_at(range(b"s/", b"s0", old)).await?;
+    assert_eq!(expected.kvs, found.kvs);
+    assert!(matches!(cluster.states[2].read().await.store, crate::read_store::ReadStore::Runs(_)));
+    cluster.runtimes[2].crash();
+    cluster.runtimes[2].ended().await;
     Ok(())
 }

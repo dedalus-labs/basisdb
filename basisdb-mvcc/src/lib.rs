@@ -13,15 +13,22 @@
 //! threads read it.
 
 pub mod export;
+pub mod json_update;
 pub mod mutation;
 pub mod pin;
 pub mod store;
+mod sweep;
 pub mod txn;
 pub mod value;
 
 pub use export::{Exported, ImportError};
 pub use mutation::{MAX_VALUE_BYTES, Mutation};
-pub use pin::Pin;
-pub use store::{Event, KeyValue, Page, Record, Store, Version, VersionError};
-pub use txn::{Compare, CompareResult, Conflict, KeyRange, Op, Response, Target, Txn, TxnOutcome};
+pub use pin::{Pin, SharedPin};
+pub use store::{Event, Events, KeyValue, Page, Record, Store, Version, VersionError};
+pub use txn::{
+    Compare, CompareResult, Conflict, KeyRange, KeyRef, Op, Response, Target, Txn, TxnOutcome,
+};
 pub use value::{JsonError, OrderedF64, PathError, PathSeg, Value};
+
+/// Longest stored key, including the namespace and separator.
+pub const MAX_STORE_KEY_BYTES: usize = 1280;

@@ -15,6 +15,8 @@ use std::sync::Arc;
 use basisdb_columnar::segment::Segment;
 use basisdb_columnar::store::read_table;
 use basisdb_sql::JSONBENCH_TABLE;
+use basisdb_sql::kv::WriteBatch;
+use basisdb_sql::kv::{Kv, KvError, Memory, Pinned};
 use basisdb_sql::serve::{Catalog, CatalogError, Login, serve};
 use clap::{Parser, Subcommand};
 use miette::{IntoDiagnostic, Result};
@@ -40,9 +42,21 @@ enum Command {
     },
 }
 
-/// One directory of segments, served as the benchmark table.
+/// One directory of segments, served as the benchmark table, beside SQL
+/// tables kept in memory.
 struct Directory {
     segments: Vec<Segment>,
+    tables: Memory,
+}
+
+impl Kv for Directory {
+    fn snapshot(&self) -> impl Future<Output = Result<Pinned, KvError>> + Send {
+        self.tables.snapshot()
+    }
+
+    fn commit(&self, txn: WriteBatch) -> impl Future<Output = Result<bool, KvError>> + Send {
+        self.tables.commit(txn)
+    }
 }
 
 impl Catalog for Directory {
@@ -69,5 +83,7 @@ async fn main() -> Result<()> {
     let segments = read_table(&data, None).into_diagnostic()?;
     let listener = TcpListener::bind(listen).await.into_diagnostic()?;
     eprintln!("bdb-sql listening on {listen}");
-    serve(listener, Arc::new(Directory { segments }), Login::Trust).await.into_diagnostic()
+    serve(listener, Arc::new(Directory { segments, tables: Memory::new() }), Login::Trust)
+        .await
+        .into_diagnostic()
 }

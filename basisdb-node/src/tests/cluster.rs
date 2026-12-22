@@ -13,19 +13,19 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use basisdb_core::SharedString;
 use basisdb_storage::StorageOptions;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
 use super::group::Group;
-use crate::RaftKey;
 use crate::command::KvState;
-use crate::config::{NodeConfig, StoreConfig};
+use crate::config::{NodeConfig, RetentionPolicy, StoreConfig};
 use crate::incarnation::{Durability, Slot};
 use crate::range::Ranges;
 use crate::runtime::RaftRuntime;
 use crate::service::{KvApi, kv_app};
 use crate::transport::raft_app;
+use crate::{Backend, RaftKey};
 
 /// Three nodes on loopback, each serving its Raft and client APIs until
 /// killed or dropped. A late node is opened but stays unreachable until
@@ -36,8 +36,21 @@ pub(super) struct Cluster {
     pub(super) runtimes: Vec<Arc<RaftRuntime>>,
     pub(super) apis: Vec<Arc<KvApi>>,
     tasks: Vec<Vec<AbortHandle>>,
-    /// The Raft and client listeners of nodes not launched yet.
-    held: Vec<Option<(TcpListener, TcpListener)>>,
+    /// Reserve peer addresses without listening. A listening socket can
+    /// queue pre-checkpoint `AppendEntries` until a late node launches.
+    held: Vec<Option<(TcpSocket, TcpListener)>>,
+}
+
+struct Options {
+    backend: Backend,
+    retention: Vec<RetentionPolicy>,
+    tls: Option<Arc<crate::TlsConfig>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { backend: Backend::Memory, retention: Vec::new(), tls: None }
+    }
 }
 
 impl Cluster {
@@ -51,12 +64,74 @@ impl Cluster {
         store: StoreConfig,
         late: &[usize],
     ) -> Result<Self> {
-        Self::open(dir, snapshot_entries, store, late, &[]).await
+        Self::open(dir, snapshot_entries, store, late, &[], Options::default()).await
     }
 
     /// Three nodes whose keyspace is cut into ranges at `split_keys`.
     pub(super) async fn start_split(dir: &std::path::Path, split_keys: &[&str]) -> Result<Self> {
-        Self::open(dir, 8192, StoreConfig::default(), &[], split_keys).await
+        Self::open(dir, 8192, StoreConfig::default(), &[], split_keys, Options::default()).await
+    }
+
+    pub(super) async fn start_local(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            late,
+            &[],
+            Options { backend: Backend::default(), ..Options::default() },
+        )
+        .await
+    }
+
+    pub(super) async fn start_runs(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            late,
+            &[],
+            Options {
+                backend: Backend::Disk { shared_checkpoints: Some(dir.join("runs")) },
+                ..Options::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_retaining(
+        dir: &std::path::Path,
+        retention: &[RetentionPolicy],
+    ) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            &[],
+            &[],
+            Options {
+                backend: Backend::Disk { shared_checkpoints: Some(dir.join("runs")) },
+                retention: retention.to_vec(),
+                ..Options::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_tls(
+        dir: &std::path::Path,
+        tls: Arc<crate::TlsConfig>,
+        late: &[usize],
+    ) -> Result<Self> {
+        Self::open(
+            dir,
+            8,
+            StoreConfig::default(),
+            late,
+            &[],
+            Options { tls: Some(tls), ..Options::default() },
+        )
+        .await
     }
 
     async fn open(
@@ -65,10 +140,12 @@ impl Cluster {
         store: StoreConfig,
         late: &[usize],
         split_keys: &[&str],
+        options: Options,
     ) -> Result<Self> {
         let mut listeners = Vec::new();
         for _ in 0..3 {
-            let raft = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let raft = TcpSocket::new_v4()?;
+            raft.bind((Ipv4Addr::LOCALHOST, 0).into())?;
             let client = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             listeners.push((raft, client));
         }
@@ -94,6 +171,7 @@ impl Cluster {
         for (id, (raft, client)) in listeners.into_iter().enumerate() {
             let slot = Slot(u32::try_from(id)?);
             let config = NodeConfig {
+                tls: options.tls.clone(),
                 slot,
                 listen: std::net::Ipv4Addr::LOCALHOST.into(),
                 client_addr: client.local_addr()?,
@@ -101,6 +179,8 @@ impl Cluster {
                 peers: peers.clone(),
                 client_peers: client_peers.clone(),
                 raft_key: key.clone(),
+                backend: options.backend.clone(),
+                retention: options.retention.clone(),
                 storage: StorageOptions {
                     name: SharedString::literal("test"),
                     data_dir: SharedString::from(dir.join(id.to_string()).to_string_lossy()),
@@ -110,6 +190,7 @@ impl Cluster {
                 join: false,
                 split_keys: split_keys.iter().map(|key| key.as_bytes().to_vec()).collect(),
                 snapshot_entries,
+                snapshot_catch_up_entries: 0,
                 auth: crate::ClientAuth::Open,
                 sql_addr: None,
                 snapshot_chunk_delay: Duration::ZERO,
@@ -123,6 +204,14 @@ impl Cluster {
             cluster.tasks.push(Vec::new());
             cluster.held.push(Some((raft, client)));
         }
+        // A disconnected sender can still buffer the entire log and deliver
+        // it after compaction. Withhold the route until the replica launches
+        // so checkpoint tests must actually transfer a snapshot.
+        for &node in late {
+            for api in &cluster.apis {
+                api.ranges.transport().withhold_route(cluster.configs[node].slot);
+            }
+        }
         for node in (0..3).filter(|node| !late.contains(node)) {
             cluster.launch(node)?;
         }
@@ -133,6 +222,16 @@ impl Cluster {
     pub(super) fn launch(&mut self, node: usize) -> Result<()> {
         let (raft, client) = self.held[node].take().context("the node was launched already")?;
         let ranges = self.apis[node].ranges.clone();
+        let raft = raft.listen(1024)?;
+        for api in &self.apis {
+            let transport = api.ranges.transport();
+            if !transport.contains(self.runtimes[node].member().node()) {
+                transport.add(self.configs[node].slot, self.configs[node].raft_addr);
+            }
+        }
+        let tls = self.configs[node].tls.as_ref();
+        let raft = crate::tls::Secure::new(raft, tls.map(|tls| tls.peer_server.clone()));
+        let client = crate::tls::Secure::new(client, tls.map(|tls| tls.client_server.clone()));
         let mut tasks = vec![
             tokio::spawn(axum::serve(raft, raft_app(ranges.clone())).into_future()).abort_handle(),
             tokio::spawn(axum::serve(client, kv_app(self.apis[node].clone())).into_future())

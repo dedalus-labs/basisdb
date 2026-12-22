@@ -6,9 +6,9 @@ the invariants established earlier.
 Dates are not part of this specification. A phase is complete when its exit
 tests pass.
 
-## Current Foundation
+## Foundation
 
-The repository currently contains:
+The foundation is:
 
 - a pure Raft state machine;
 - durable write-ahead log storage;
@@ -16,9 +16,8 @@ The repository currently contains:
 - a process-level database interface;
 - a Jepsen harness.
 
-This foundation is not yet the complete database. MVCC, distributed
-transactions, production bounded time, and the additional dialects remain
-target work.
+MVCC, distributed transactions, production interval time, and the additional
+dialects are the phases below.
 
 ## Phase 1: Replication Kernel
 
@@ -75,7 +74,14 @@ Deliver:
 - atomic batches;
 - retry identity;
 - timestamp assignment and commit-wait;
-- serializable local mode.
+- serializable local mode;
+- timestamps as versions, with closed timestamps and transaction state in the
+  log and binary entries, before any file format;
+- the range manifest, with background snapshots at an applied index;
+- sorted runs in object storage, flushed per replica at flush entries;
+- shared compaction, and snapshots as manifests passed by reference;
+- range tombstones and blind deltas;
+- blobs, then columnar segments.
 
 Exit tests:
 
@@ -94,17 +100,17 @@ Deliver:
 
 - range metadata and routing;
 - split, merge, and replica movement;
-- distributed transaction records;
-- two-phase commit across ranges;
-- durable recovery of coordinator failure;
-- safe-time tracking for follower reads.
+- closed timestamps and pending transactions in each range's log;
+- single-round timestamp commit across ranges;
+- participant-driven recovery of coordinator failure;
+- follower reads at closed timestamps.
 
 Exit tests:
 
 - split and merge under load;
 - participant and coordinator failure;
 - ambiguous client outcomes;
-- leader change during prepare and commit-wait;
+- leader change during admission and commit-wait;
 - cross-range Jepsen transactions;
 - locality and residency policy enforcement.
 
@@ -133,7 +139,11 @@ Exit tests:
 
 ## Phase 6: SQL and Key-Value Dialects
 
-Prove the IR with relational and key-value workloads.
+Prove the IR with relational and key-value workloads. The bar for SQL is
+replacing Postgres under real production applications. That takes PostgreSQL semantics and the wire-protocol fidelity that
+ORMs and migration tools rely on, not only a parser and planner. [16-sql.md](16-sql.md)
+sets the SQL levels and their exits, and [21-key-value.md](21-key-value.md)
+sets the DynamoDB core key-value levels and their exits.
 
 Deliver:
 
@@ -152,10 +162,43 @@ Exit tests:
 - cross-dialect transaction histories;
 - row and point-operation benchmarks.
 
-## Phase 7: Document and Object Dialects
+## Phase 7: Branches
+
+Make a database cheap to copy, so a test, a preview or a migration can run
+against a branch of real data.
+
+A branch is a new database whose ranges start from its parent's snapshot
+manifests at one revision. A snapshot manifest names shared,
+content-addressed files ([14-storage.md](14-storage.md#snapshots-are-manifests)),
+so creating a branch copies no data: it writes one manifest per range. The
+branch's writes go to its own log and runs, and everything it has not changed
+is read from the files it shares with its parent. Compaction rewrites only a
+branch's own runs, and garbage collection keeps a file while any manifest of
+any branch names it.
+
+Deliver:
+
+- creating, listing and dropping a branch at a revision, as catalog operations
+- ranges that start from the parent's snapshot manifests
+- garbage collection across branches
+- storage accounting that charges a branch only for the files it alone holds.
+
+Exit tests:
+
+- creating a branch of a large database writes only manifests, in time
+  proportional to its range count, not its data
+- a branch's writes never appear on its parent, and the parent's writes after
+  the fork never appear on the branch
+- dropping a branch or its parent frees exactly the files no other manifest
+  names
+- a branch passes a fault-injection run while its parent takes writes.
+
+## Phase 8: Document and Object Dialects
 
 Add document and object semantics without routing them through relational
-compatibility layers.
+compatibility layers. [18-documents.md](18-documents.md) sets the levels and
+exits for the documents dialect. [19-objects.md](19-objects.md) sets the
+object dialect's levels, lowering and exits.
 
 Deliver:
 
@@ -174,9 +217,11 @@ Exit tests:
 - transactional cross-dialect mappings;
 - document and object workload benchmarks.
 
-## Phase 8: Analytical Dialect
+## Phase 9: Analytical Dialect
 
-Add locality-optimized analytical execution.
+Add ClickHouse-modeled analytical SQL over columnar projections with snapshot
+consistency against transactional writes. [20-analytics.md](20-analytics.md)
+sets the levels and their exits.
 
 Deliver:
 
@@ -195,7 +240,14 @@ Exit tests:
 - optimizer equivalence;
 - named analytical benchmarks with full configuration.
 
-## Phase 9: Planetary Operations
+### Vector Search
+
+Build vector search on SQL and the derived-projection freshness machinery,
+exposing pgvector-compatible SQL and a native RPC API.
+[22-vectors.md](22-vectors.md) sets the levels, conformance checks and recall
+reporting.
+
+## Phase 10: Planetary Operations
 
 Make placement and failure domains first-class.
 
@@ -229,6 +281,5 @@ Every phase must provide:
 5. A recovery procedure.
 6. Reproducible performance results for performance claims.
 
-BasisDB does not label target behavior as implemented. It does not trade a
-documented consistency guarantee for availability without an explicit mode
-change.
+BasisDB does not trade a documented consistency guarantee for availability
+without an explicit mode change.

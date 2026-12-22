@@ -1,0 +1,30 @@
+//===----------------------------------------------------------------------===//
+// Copyright (c) 2026 Dedalus Labs, Inc. and its contributors
+// SPDX-License-Identifier: MIT
+//===----------------------------------------------------------------------===//
+
+syntax = "proto3";
+
+package basisdb.kv.v1;
+
+// A typed operand or document value.
+message TypedValue {
+  oneof kind {
+    bool null_value = 1;
+    bool bool_value = 2;
+    sint64 int_value = 3;
+    double float_value = 4;
+    string string_value = 5;
+    bytes bytes_value = 6;
+    ValueList list_value = 7;
+    ValueMap map_value = 8;
+  }
+}
+
+message ValueList {
+  repeated TypedValue values = 1;
+}
+
+message ValueMap {
+  map<string, TypedValue> fields = 1;
+}

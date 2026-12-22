@@ -124,7 +124,7 @@ pub(crate) fn string_dictionary<'a>(bound: &Bound<'a>) -> Option<&'a StringArray
         .map(|dictionary| dictionary.values().as_string::<i32>())
 }
 
-/// The dictionary keys holding these strings; a string not in the
+/// The dictionary keys holding these strings. A string not in the
 /// dictionary matches no row.
 fn dictionary_keys(dictionary: &DictionaryArray<Int32Type>, wanted: &[&str]) -> Vec<i32> {
     let values = dictionary.values().as_string::<i32>();
@@ -152,7 +152,7 @@ fn bind_eq<'a>(a: Bound<'a>, b: Bound<'a>) -> Bound<'a> {
     }
 }
 
-/// `In` is the OR of `Eq` against each item; the string items share one
+/// `In` is the OR of `Eq` against each item. The string items share one
 /// dictionary lookup when the value is a dictionary column.
 fn bind_in<'a>(value: &'a Expr, items: &'a [Scalar], segment: &'a Segment) -> Bound<'a> {
     let strings = bind(value, segment, Want::Type(ScalarType::Str));
@@ -230,11 +230,11 @@ fn sides(bound: &Bound<'_>, rows: &Range<usize>) -> Result<Vec<(Side, ScalarType
     })
 }
 
-/// Evaluates a boolean expression over `rows`; any other type is `Null`.
+/// Evaluates a boolean expression over `rows`. Any other type is `Null`.
 pub(crate) fn boolean(bound: &Bound<'_>, rows: &Range<usize>) -> Result<BooleanArray, ArrowError> {
     let len = rows.len();
     match bound {
-        Bound::Const(Scalar::Bool(value)) => Ok(BooleanArray::from(vec![*value; len])),
+        Bound::Const(Scalar::Bool(value)) => Ok(constant(*value, len)),
         Bound::Columns(columns) => {
             Ok(columns.iter().find(|(_, ty)| *ty == ScalarType::Bool).map_or_else(
                 || BooleanArray::new_null(len),
@@ -244,7 +244,11 @@ pub(crate) fn boolean(bound: &Bound<'_>, rows: &Range<usize>) -> Result<BooleanA
         Bound::DictIn(dictionary, keys) => {
             let slice = dictionary.keys().slice(rows.start, len);
             let values = slice.values();
-            let matches = BooleanBuffer::collect_bool(len, |row| keys.contains(&values[row]));
+            // One key compares without a loop per row, so the comparison vectorizes.
+            let matches = match keys.as_slice() {
+                [key] => BooleanBuffer::collect_bool(len, |row| values[row] == *key),
+                _ => BooleanBuffer::collect_bool(len, |row| keys.contains(&values[row])),
+            };
             Ok(BooleanArray::new(matches, slice.nulls().cloned()))
         }
         Bound::Eq(a, b) => compare(a, b, rows),
@@ -256,13 +260,18 @@ pub(crate) fn boolean(bound: &Bound<'_>, rows: &Range<usize>) -> Result<BooleanA
     }
 }
 
+fn constant(value: bool, len: usize) -> BooleanArray {
+    let values = if value { BooleanBuffer::new_set(len) } else { BooleanBuffer::new_unset(len) };
+    BooleanArray::new(values, None)
+}
+
 fn fold(
     terms: &[Bound<'_>],
     rows: &Range<usize>,
     identity: bool,
     combine: fn(&BooleanArray, &BooleanArray) -> Result<BooleanArray, ArrowError>,
 ) -> Result<BooleanArray, ArrowError> {
-    let mut result = BooleanArray::from(vec![identity; rows.len()]);
+    let mut result = constant(identity, rows.len());
     for term in terms {
         result = combine(&result, &boolean(term, rows)?)?;
     }
@@ -289,7 +298,7 @@ fn compare(a: &Bound<'_>, b: &Bound<'_>, rows: &Range<usize>) -> Result<BooleanA
     Ok(BooleanArray::new(values, Some(NullBuffer::new(valid))))
 }
 
-/// Evaluates an integer expression over `rows`; any other type is `Null`.
+/// Evaluates an integer expression over `rows`. Any other type is `Null`.
 pub(crate) fn int(bound: &Bound<'_>, rows: &Range<usize>) -> Result<Int64Array, ArrowError> {
     let len = rows.len();
     match bound {

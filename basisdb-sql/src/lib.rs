@@ -3,23 +3,45 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! The SQL frontend: Postgres SQL is parsed, bound to the logical IR, then
-//! lowered to a columnar plan.
+//! The SQL frontend: Postgres SQL is parsed and bound to the logical IR. A
+//! query over an ingested document table lowers to a columnar plan. Every
+//! other statement runs over typed tables in the KV store: queries on the row
+//! engine, writes as one transaction each.
 
 mod bind;
+pub mod bits;
+pub mod catalog;
 mod error;
+mod explain;
+mod float;
+mod index;
+mod input;
+pub use input::InputType;
+pub mod interval;
+pub mod kv;
 pub mod logical;
 mod lower;
+mod parse;
+mod planner;
+pub mod temporal;
+pub use planner::Planner;
+mod routine;
+pub mod rows;
+mod schema;
 pub mod serve;
+pub mod session;
+mod settings;
+mod time;
+mod view;
+mod write;
 
 use basisdb_columnar::plan::Plan;
 use sqlparser::ast::Statement;
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
-pub use bind::bind;
+pub use bind::{Lookup, bind};
 pub use error::SqlError;
 pub use lower::{LowerError, lower};
+pub use write::MAX_STATEMENT_ROWS;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -40,7 +62,7 @@ impl Error {
 }
 
 pub fn parse(sql: &str) -> Result<Vec<Statement>, SqlError> {
-    Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| SqlError::Syntax(e.to_string()))
+    parse::parse(sql)
 }
 
 /// The table the benchmark queries in `tests/queries.sql` read.
@@ -48,5 +70,13 @@ pub const JSONBENCH_TABLE: &str = "bluesky";
 
 /// Plans `statement` over the one benchmark table.
 pub fn plan(statement: &Statement) -> Result<Plan, Error> {
-    Ok(lower(&bind(statement, &|table| table == JSONBENCH_TABLE)?)?)
+    let lookup =
+        |table: &str| (table == JSONBENCH_TABLE).then_some(catalog::TableSchema::Documents);
+    match bind(statement, &lookup)? {
+        logical::Command::Query(logical) => Ok(lower(&logical)?),
+        _ => Err(SqlError::Unsupported { construct: "statements other than SELECT".into() }.into()),
+    }
 }
+
+#[cfg(test)]
+mod ir_cost;

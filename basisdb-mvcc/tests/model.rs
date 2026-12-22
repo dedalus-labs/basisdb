@@ -15,6 +15,8 @@
 // Hegel's rules take their `TestCase` by value.
 #![allow(clippy::needless_pass_by_value, clippy::expect_used)]
 
+mod reference;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 
@@ -22,9 +24,9 @@ use hegel::TestCase;
 use hegel::generators as gs;
 
 use basisdb_mvcc::{
-    Compare, CompareResult, Conflict, Event, KeyRange, KeyValue, MAX_VALUE_BYTES, Mutation, Op,
-    OrderedF64, Page, Pin, Record, Response, Store, Target, Txn, TxnOutcome, Value, Version,
-    VersionError,
+    Compare, CompareResult, Conflict, Event, Events, KeyRange, KeyRef, KeyValue, MAX_VALUE_BYTES,
+    Mutation, Op, OrderedF64, Page, PathSeg, Pin, Record, Response, Store, Target, Txn, TxnOutcome,
+    Value, Version, VersionError,
 };
 
 // Few keys, so transactions collide on keys and compares often hold.
@@ -56,19 +58,52 @@ fn run(
         return Err(Conflict::VersionNotIncreasing { version, last });
     }
     for branch in [&txn.success, &txn.failure] {
-        let mut puts = BTreeSet::new();
-        for op in branch {
-            let (Op::Put { key, .. } | Op::Atomic { key, .. }) = op else { continue };
-            let deleted = branch
-                .iter()
-                .any(|op| matches!(op, Op::DeleteRange { keys } if keys.contains(key)));
-            if deleted || !puts.insert(key.clone()) {
-                return Err(Conflict::DuplicateKey { key: key.clone() });
+        for (index, op) in branch.iter().enumerate() {
+            if let Op::PutRef { key, .. } = op
+                && !matches!(branch[..index].get(key.op as usize), Some(Op::CounterAdd { .. }))
+            {
+                return Err(Conflict::InvalidReference { index, op: key.op });
             }
         }
     }
-    let succeeded = txn.compares.iter().all(|compare| holds(state, compare));
+    for branch in [&txn.success, &txn.failure] {
+        check_model_keys(branch, &BTreeMap::new())?;
+    }
+    let mut succeeded = true;
+    for compare in &txn.compares {
+        succeeded &= holds(state, compare)?;
+    }
     let ops = if succeeded { &txn.success } else { &txn.failure };
+    let mut counters = BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            Op::CounterAdd { key, delta } => {
+                let base = match state.get(key).map(|kv| &kv.record.value) {
+                    None => 0,
+                    Some(Value::Bytes(bytes)) if bytes.len() == 8 => {
+                        bytes.iter().rev().fold(0_i128, |n, byte| n * 256 + i128::from(*byte))
+                    }
+                    _ => return Err(Conflict::InvalidCounter { key: key.clone() }),
+                };
+                let total = u64::try_from(base + i128::from(*delta))
+                    .map_err(|_| Conflict::CounterOverflow { key: key.clone() })?;
+                counters.insert(index, total);
+            }
+            Op::PutRef { key, .. } => {
+                let total = i128::from(counters[&(key.op as usize)]) + i128::from(key.offset);
+                let total =
+                    u64::try_from(total).map_err(|_| Conflict::ReferenceOverflow { op: key.op })?;
+                let mut concrete = key.prefix.clone();
+                for position in (0..8).rev() {
+                    concrete.push((total >> (8 * position)).to_le_bytes()[0]);
+                }
+                keys.insert(index, concrete);
+            }
+            _ => {}
+        }
+    }
+    check_model_keys(ops, &keys)?;
     for op in ops {
         let Op::Atomic { key, .. } = op else { continue };
         if state.get(key).is_some_and(|kv| !matches!(kv.record.value, Value::Bytes(_))) {
@@ -78,7 +113,7 @@ fn run(
     let mut next = state.clone();
     let mut events = Vec::new();
     let mut responses = Vec::new();
-    for op in ops.iter().cloned() {
+    for (index, op) in ops.iter().cloned().enumerate() {
         let response = match op {
             Op::Atomic { key, mutation, param } => {
                 // The check above leaves only bytes or an absent key.
@@ -94,6 +129,22 @@ fn run(
                 put(&mut next, &mut events, key, value, version);
                 Response::Put
             }
+            Op::CounterAdd { key, .. } => {
+                let total = counters[&index];
+                put(
+                    &mut next,
+                    &mut events,
+                    key,
+                    Value::Bytes(total.to_le_bytes().to_vec()),
+                    version,
+                );
+                Response::CounterAdd(total)
+            }
+            Op::PutRef { value, .. } => {
+                let key = keys[&index].clone();
+                put(&mut next, &mut events, key.clone(), value, version);
+                Response::PutRef(key)
+            }
             Op::DeleteRange { keys } => {
                 let doomed: Vec<Vec<u8>> =
                     next.keys().filter(|key| keys.contains(*key)).cloned().collect();
@@ -104,6 +155,9 @@ fn run(
                 Response::DeleteRange { deleted: doomed.len() as u64 }
             }
             Op::Range { keys, limit } => Response::Range(page(&next, &keys, limit)),
+            Op::JsonUpdate { .. } | Op::PutRefPatched { .. } => {
+                unreachable!("model does not generate JSON updates")
+            }
         };
         responses.push(response);
     }
@@ -111,37 +165,95 @@ fn run(
     Ok((next, TxnOutcome { succeeded, responses, events: events.clone() }, events))
 }
 
-/// etcd: every live key in the range must pass; a range with no live key
-/// compares as zeroed metadata and fails every value compare.
-fn holds(state: &State, compare: &Compare) -> bool {
+fn check_model_keys(ops: &[Op], generated: &BTreeMap<usize, Vec<u8>>) -> Result<(), Conflict> {
+    let mut puts = BTreeSet::new();
+    for (index, op) in ops.iter().enumerate() {
+        let key = match op {
+            Op::Put { key, .. } | Op::Atomic { key, .. } | Op::CounterAdd { key, .. } => key,
+            Op::PutRef { .. } if generated.contains_key(&index) => &generated[&index],
+            _ => continue,
+        };
+        let deleted =
+            ops.iter().any(|op| matches!(op, Op::DeleteRange { keys } if keys.contains(key)));
+        if deleted || !puts.insert(key) {
+            return Err(Conflict::DuplicateKey { key: key.clone() });
+        }
+    }
+    Ok(())
+}
+
+/// etcd: every live key in the range must pass. A range with no live key
+/// compares as zeroed metadata and fails every value compare. Ordering
+/// values of two kinds is refused whichever key or compare meets it first.
+fn holds(state: &State, compare: &Compare) -> Result<bool, Conflict> {
     let found: Vec<&KeyValue> =
         state.iter().filter(|(key, _)| compare.keys.contains(*key)).map(|(_, kv)| kv).collect();
     if found.is_empty() {
         let ordering = match &compare.target {
-            Target::Value(_) => return false,
+            Target::Value(_) | Target::Field { .. } => return Ok(false),
             Target::Version(expected) | Target::Create(expected) | Target::Mod(expected) => {
                 0.cmp(expected)
             }
         };
-        return passes(compare.result, ordering);
+        return passes(compare.result, Ok(ordering));
     }
-    found.into_iter().all(|kv| {
+    let mut held = true;
+    for kv in found {
         let ordering = match &compare.target {
-            Target::Value(expected) => kv.record.value.cmp(expected),
-            Target::Version(expected) => kv.record.version.cmp(expected),
-            Target::Create(expected) => kv.record.create_revision.cmp(expected),
-            Target::Mod(expected) => kv.mod_revision.cmp(expected),
+            Target::Field { path, value } => {
+                let Some(selected) = select(&kv.record.value, path) else {
+                    held = false;
+                    continue;
+                };
+                order(selected, value)
+            }
+            Target::Value(expected) => order(&kv.record.value, expected),
+            Target::Version(expected) => Ok(kv.record.version.cmp(expected)),
+            Target::Create(expected) => Ok(kv.record.create_revision.cmp(expected)),
+            Target::Mod(expected) => Ok(kv.mod_revision.cmp(expected)),
         };
-        passes(compare.result, ordering)
-    })
+        held &= passes(compare.result, ordering)?;
+    }
+    Ok(held)
 }
 
-fn passes(result: CompareResult, ordering: std::cmp::Ordering) -> bool {
+fn select<'a>(value: &'a Value, path: &[PathSeg]) -> Option<&'a Value> {
+    let mut selected = value;
+    for segment in path {
+        selected = match (selected, segment) {
+            (Value::Map(fields), PathSeg::Key(key)) => fields.get(key)?,
+            (Value::List(values), PathSeg::Index(index)) => values.get(*index)?,
+            _ => return None,
+        };
+    }
+    Some(selected)
+}
+
+/// Ints and floats order by the exact reference, other kinds only among themselves.
+fn order(stored: &Value, target: &Value) -> Result<std::cmp::Ordering, Conflict> {
+    match (stored, target) {
+        (Value::Int(int), Value::Float(float)) => Ok(reference::order_exact(*int, float.get())),
+        (Value::Float(float), Value::Int(int)) => {
+            Ok(reference::order_exact(*int, float.get()).reverse())
+        }
+        // Floats compare as numbers, so -0 equals +0, and NaNs keep the total order.
+        (Value::Float(a), Value::Float(b)) => {
+            Ok(a.get().partial_cmp(&b.get()).unwrap_or_else(|| a.get().total_cmp(&b.get())))
+        }
+        _ if stored.kind() == target.kind() => Ok(stored.cmp(target)),
+        _ => Err(Conflict::Unordered { stored: stored.kind(), target: target.kind() }),
+    }
+}
+
+fn passes(
+    result: CompareResult,
+    ordering: Result<std::cmp::Ordering, Conflict>,
+) -> Result<bool, Conflict> {
     match result {
-        CompareResult::Equal => ordering.is_eq(),
-        CompareResult::NotEqual => ordering.is_ne(),
-        CompareResult::Greater => ordering.is_gt(),
-        CompareResult::Less => ordering.is_lt(),
+        CompareResult::Equal => Ok(ordering.is_ok_and(std::cmp::Ordering::is_eq)),
+        CompareResult::NotEqual => Ok(!ordering.is_ok_and(std::cmp::Ordering::is_eq)),
+        CompareResult::Greater => Ok(ordering?.is_gt()),
+        CompareResult::Less => Ok(ordering?.is_lt()),
     }
 }
 
@@ -183,11 +295,20 @@ fn draw_version(tc: &TestCase, min: Version, max: Version) -> Version {
 
 /// Few distinct values, so value compares sometimes hold.
 fn draw_value(tc: &TestCase) -> Value {
-    match draw_index(tc, 4) {
+    match draw_index(tc, 5) {
         0 => Value::Null,
         1 => Value::Int(tc.draw(gs::integers::<i64>().min_value(-1).max_value(1))),
         2 => Value::Bytes(vec![draw_index(tc, 1)]),
-        3 => Value::Float(OrderedF64::new([-0.0, 0.0, f64::NAN][usize::from(draw_index(tc, 2))])),
+        3 => Value::Float(OrderedF64::new(
+            [-0.0, 0.0, 0.5, f64::NAN, -f64::NAN][usize::from(draw_index(tc, 4))],
+        )),
+        4 => Value::Map(BTreeMap::from([(
+            "account".to_owned(),
+            Value::Map(BTreeMap::from([(
+                "balance".to_owned(),
+                Value::Int(i64::from(draw_index(tc, 20))),
+            )])),
+        )])),
         _ => Value::List(vec![Value::Str("x".to_owned())]),
     }
 }
@@ -221,6 +342,27 @@ fn draw_op(tc: &TestCase) -> Op {
         4 | 5 => Op::DeleteRange { keys: draw_range(tc) },
         _ => Op::Range { keys: draw_range(tc), limit: draw_limit(tc) },
     }
+}
+
+fn draw_branch(tc: &TestCase) -> Vec<Op> {
+    if draw_index(tc, 2) != 0 {
+        return (0..draw_index(tc, 3)).map(|_| draw_op(tc)).collect();
+    }
+    let key = if tc.draw(gs::booleans()) { draw_key(tc) } else { b"head".to_vec() };
+    let delta = if draw_index(tc, 5) == 0 { u64::MAX } else { u64::from(draw_index(tc, 5)) };
+    let mut ops = vec![Op::CounterAdd { key, delta }];
+    for _ in 0..=draw_index(tc, 3) {
+        let op = u32::from(draw_index(tc, 4) == 0);
+        let offset = i64::from(draw_index(tc, 5)) - 3;
+        ops.push(Op::PutRef {
+            key: KeyRef { prefix: b"seq/".to_vec(), op, offset },
+            value: draw_value(tc),
+        });
+    }
+    if tc.draw(gs::booleans()) {
+        ops.push(draw_op(tc));
+    }
+    ops
 }
 
 fn put(next: &mut State, events: &mut Vec<Event>, key: Vec<u8>, value: Value, version: Version) {
@@ -290,6 +432,17 @@ fn draw_compare(tc: &TestCase, latest: &State, last: Version) -> Compare {
         (1, _) => Target::Create(draw_version(tc, 0, last + 1)),
         (2, _) => Target::Mod(draw_version(tc, 0, last + 1)),
         _ => Target::Value(draw_value(tc)),
+    };
+    let target = if tc.draw(gs::booleans()) {
+        let path = match draw_index(tc, 3) {
+            0 => vec![],
+            1 => vec![PathSeg::Key("account".to_owned()), PathSeg::Key("balance".to_owned())],
+            2 => vec![PathSeg::Index(0)],
+            _ => vec![PathSeg::Key("absent".to_owned())],
+        };
+        Target::Field { path, value: draw_value(tc) }
+    } else {
+        target
     };
     let result =
         if copy && tc.draw(gs::booleans()) { CompareResult::Equal } else { draw_result(tc) };
@@ -387,13 +540,13 @@ impl Model {
             compares: (0..draw_index(&tc, 2))
                 .map(|_| draw_compare(&tc, &latest, self.last))
                 .collect(),
-            success: (0..draw_index(&tc, 3)).map(|_| draw_op(&tc)).collect(),
-            failure: (0..draw_index(&tc, 2)).map(|_| draw_op(&tc)).collect(),
+            success: draw_branch(&tc),
+            failure: draw_branch(&tc),
         };
 
         let expected = run(&latest, self.last, version, &txn).map(|(_, outcome, _)| outcome);
         let before = self.dump();
-        let result = self.store.apply(version, txn.clone());
+        let result = self.store.apply(version, txn.clone(), Events::Collect);
         assert_eq!(result, expected, "apply at version {version} disagrees with the model");
         if result.is_err() {
             assert_eq!(
@@ -541,4 +694,19 @@ impl Model {
 #[hegel::test]
 fn snapshot_reads_match_the_model(tc: TestCase) {
     hegel::stateful::machine(Model::new()).steps(200).run(tc);
+}
+
+/// Invariant: the model orders values as production does, so a run's
+/// outcome never depends on which signed zero the generator drew.
+/// Witness: the drawn floats, signed zeros and NaNs, ordered pairwise.
+#[test]
+fn model_orders_floats_as_production_does() {
+    let edges = [-0.0, 0.0, 0.5, f64::NAN, -f64::NAN];
+    for a in edges {
+        for b in edges {
+            let expected = a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
+            let float = |x: f64| Value::Float(OrderedF64::new(x));
+            assert_eq!(order(&float(a), &float(b)), Ok(expected), "{a} against {b}");
+        }
+    }
 }

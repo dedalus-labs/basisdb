@@ -45,7 +45,7 @@ impl fmt::Display for RangeId {
     }
 }
 
-/// The keys `[start, end)` one range holds; the last range has no end.
+/// The keys `[start, end)` one range holds. The last range has no end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Span {
     pub(crate) start: Vec<u8>,
@@ -81,6 +81,8 @@ pub(crate) enum RangeError {
     LegacyLayout { data_dir: std::path::PathBuf },
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Backend(#[from] crate::backend::BackendError),
 }
 
 /// One range's runtime and the state it applies to.
@@ -110,8 +112,13 @@ impl Ranges {
         if data_dir.join(RAFT_DIR).exists() {
             return Err(RangeError::LegacyLayout { data_dir: data_dir.to_path_buf() });
         }
-        let transport =
-            Arc::new(PeerTransport::new(config.raft_key.clone(), config.snapshot_chunk_delay));
+        config.bind_backend(spans.iter().map(|(id, _)| *id))?;
+        let transport = Arc::new(PeerTransport::new(
+            config.raft_key.clone(),
+            config.raft_addr,
+            config.snapshot_chunk_delay,
+            config.tls.as_ref().map(|tls| tls.node_client.clone()),
+        ));
         let metrics = Arc::new(Metrics::new());
         let states = spans
             .iter()
@@ -122,7 +129,7 @@ impl Ranges {
         let mut ranges = Vec::with_capacity(spans.len());
         for (id, span) in spans {
             let range_config = config.for_range(id);
-            let state = Arc::new(RwLock::new(KvState::new()));
+            let state = Arc::new(RwLock::new(KvState::with_feed(config.store.watch_buffer)));
             let runtime = RaftRuntime::open(
                 range_config,
                 state.clone(),
@@ -132,7 +139,7 @@ impl Ranges {
                 boot,
             )
             .await?;
-            let tables = Arc::new(SegmentCache::new(runtime.tables_dir()));
+            let tables = Arc::new(SegmentCache::new(runtime.config().tables_dir()));
             ranges.push(Range { id, span, runtime: Arc::new(runtime), state, tables });
         }
         Ok(Self { hosted: ranges, transport, metrics })

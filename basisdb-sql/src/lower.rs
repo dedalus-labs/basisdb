@@ -11,7 +11,7 @@
 
 use basisdb_columnar::plan::{Agg, Expr, Out, Path, Plan, PlanError, Scalar};
 
-use crate::logical::{ArithOp, DateField, LAgg, LExpr, LType, Literal, Logical};
+use crate::logical::{ArithOp, CmpOp, DateField, LAgg, LExpr, LType, Literal, Logical};
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -34,10 +34,17 @@ pub enum LowerError {
 /// aggregate the plan is a projection of each row.
 pub fn lower(logical: &Logical) -> Result<Plan, LowerError> {
     let (limit, logical) = match logical {
-        Logical::Limit { input, n } => (Some(usize::try_from(*n).unwrap_or(usize::MAX)), &**input),
+        Logical::Limit { input, limit: Some(n), offset: 0 } => {
+            (Some(usize::try_from(*n).unwrap_or(usize::MAX)), &**input)
+        }
+        Logical::Limit { .. } => return Err(LowerError::Shape("OFFSET")),
         other => (None, other),
     };
     let (order_by, logical) = match logical {
+        // The plan sorts nulls where Postgres does by default, after values ascending.
+        Logical::Sort { keys, .. } if keys.iter().any(|key| key.nulls_first != key.desc) => {
+            return Err(LowerError::Shape("NULLS FIRST or NULLS LAST against the default"));
+        }
         Logical::Sort { input, keys } => {
             (keys.iter().map(|key| (key.column, key.desc)).collect(), &**input)
         }
@@ -77,11 +84,21 @@ pub fn lower(logical: &Logical) -> Result<Plan, LowerError> {
 fn expr(e: &LExpr) -> Result<Expr, LowerError> {
     match e {
         LExpr::Get { text: true, .. } => path(e).map(Expr::Path),
-        LExpr::Lit(lit) => Ok(Expr::Lit(scalar(lit))),
+        LExpr::Lit(lit) | LExpr::Typed { value: lit, .. } => Ok(Expr::Lit(scalar(lit)?)),
         LExpr::CastInt(inner) => Ok(Expr::CastInt(Box::new(expr(inner)?))),
-        LExpr::Eq(a, b) => Ok(Expr::Eq(Box::new(expr(a)?), Box::new(expr(b)?))),
+        LExpr::Cmp { op: CmpOp::Eq, left, right } => {
+            Ok(Expr::Eq(Box::new(expr(left)?), Box::new(expr(right)?)))
+        }
         LExpr::And(items) => Ok(Expr::And(items.iter().map(expr).collect::<Result<_, _>>()?)),
-        LExpr::In(e, list) => Ok(Expr::In(Box::new(expr(e)?), list.iter().map(scalar).collect())),
+        LExpr::In(e, list) => Ok(Expr::In(
+            Box::new(expr(e)?),
+            list.iter()
+                .map(|value| match value {
+                    LExpr::Lit(lit) | LExpr::Typed { value: lit, .. } => scalar(lit),
+                    other => Err(LowerError::Expr(other.to_string())),
+                })
+                .collect::<Result<_, _>>()?,
+        )),
         LExpr::Extract { field: DateField::Hour, expr: ts } => hour(ts),
         e if e.ty() == LType::Timestamptz => micros(e),
         other => Err(LowerError::Expr(other.to_string())),
@@ -140,24 +157,36 @@ fn path(e: &LExpr) -> Result<Path, LowerError> {
     }
 }
 
-fn scalar(lit: &Literal) -> Scalar {
-    match lit {
+fn scalar(lit: &Literal) -> Result<Scalar, LowerError> {
+    Ok(match lit {
         Literal::Text(s) => Scalar::Str(s.clone()),
+        Literal::Float(n) => Scalar::Float(n.get()),
+        Literal::Decimal(_) => return Err(LowerError::Expr(lit.to_string())),
         Literal::Int(n) => Scalar::Int(*n),
-    }
+        Literal::Bool(b) => Scalar::Bool(*b),
+        Literal::Null => Scalar::Null,
+        Literal::Timestamp(us) => Scalar::Int(*us),
+        Literal::Bytes(_) => return Err(LowerError::Expr("bytea".into())),
+    })
 }
 
 /// The plan's `Min` and `Max` are over `i64`.
 fn agg(a: &LAgg) -> Result<Agg, LowerError> {
     let int = |e: &LExpr| match e.ty() {
-        LType::Int | LType::Timestamptz => expr(e),
+        LType::Int2 | LType::Int4 | LType::Int | LType::Timestamptz => expr(e),
         _ => Err(LowerError::Agg(a.to_string())),
     };
     match a {
         LAgg::CountStar => Ok(Agg::CountStar),
-        LAgg::CountDistinct(e) => Ok(Agg::CountDistinct(expr(e)?)),
+        LAgg::Distinct(inner) => match inner.as_ref() {
+            LAgg::Count(e) => Ok(Agg::CountDistinct(expr(e)?)),
+            _ => Err(LowerError::Agg(a.to_string())),
+        },
         LAgg::Min(e) => Ok(Agg::Min(int(e)?)),
         LAgg::Max(e) => Ok(Agg::Max(int(e)?)),
+        LAgg::Count(_) | LAgg::Avg(_) | LAgg::Sum(_) | LAgg::StringAgg(..) | LAgg::Array { .. } => {
+            Err(LowerError::Agg(a.to_string()))
+        }
     }
 }
 

@@ -12,13 +12,16 @@
 
 use std::ops::Bound;
 
-use basisdb_mvcc::{Compare, CompareResult, KeyRange, KeyValue, Op, Target, Txn, Value};
+pub(crate) use basisdb_mvcc::txn::{prefix_end, prefix_range};
+use basisdb_mvcc::{Compare, CompareResult, KeyValue, Op, Target, Txn, Value};
 use basisdb_proto::generated::basisdb::kv::v1::{DeleteResponse, PutResponse};
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
-use crate::command::{KvApplyResult, KvState, conflict_error, version_error};
+use crate::command::{KvApplyResult, KvState, storage_error};
+use crate::read_store::WriteStore;
 use crate::session::{MutationRejection, MutationRequest, MutationResult};
 
 pub(crate) use basisdb_mvcc::MAX_VALUE_BYTES;
@@ -76,21 +79,6 @@ pub(crate) fn namespace_key(namespace: &str, key: &str) -> Vec<u8> {
     bytes
 }
 
-/// The first key past every key that starts with `prefix`, or `None` when
-/// no key is.
-pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let last = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
-    let mut end = prefix[..=last].to_vec();
-    end[last] += 1;
-    Some(end)
-}
-
-/// The keys that start with `prefix`.
-pub(crate) fn prefix_range(prefix: Vec<u8>) -> KeyRange {
-    let end = prefix_end(&prefix).map_or(Bound::Unbounded, Bound::Excluded);
-    (Bound::Included(prefix), end)
-}
-
 /// A record as the v1 calls show it.
 pub(crate) struct KvRecord {
     pub(crate) body: Vec<u8>,
@@ -115,13 +103,15 @@ pub(crate) fn value_bytes(value: Value) -> Result<Vec<u8>, ConnectError> {
 
 impl KvState {
     /// The newest record of `name`.
-    pub(crate) fn record(&self, name: &KvName) -> Result<Option<KvRecord>, ConnectError> {
-        let found = self.store.get(&name.store_key(), self.store.applied());
-        found.map_err(version_error)?.map(KvRecord::new).transpose()
+    pub(crate) async fn record(&self, name: &KvName) -> Result<Option<KvRecord>, ConnectError> {
+        let store = self.read_store();
+        let pin = store.pin(store.applied()).map_err(storage_error)?;
+        let found = pin.get(&name.store_key()).await;
+        found.map_err(storage_error)?.map(KvRecord::new).transpose()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_put(
+    pub(crate) async fn apply_put(
         &mut self,
         index: LogIndex,
         client_id: u64,
@@ -131,6 +121,7 @@ impl KvState {
         body: Vec<u8>,
         if_match: &str,
         if_none_match: bool,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
         validate_mutation_request(client_id, sequence)?;
         validate_put_preconditions(if_match, if_none_match)?;
@@ -158,7 +149,7 @@ impl KvState {
         let size = body_len(&body)?;
         let put = Op::Put { key: name.store_key(), value: Value::Bytes(body) };
         let txn = Txn { compares, success: vec![put], failure: Vec::new() };
-        if !self.write(index, txn)? {
+        if !self.write(index, txn, writer).await? {
             return self.reject(client_id, sequence, request, rejection);
         }
         let response = PutResponse {
@@ -173,7 +164,7 @@ impl KvState {
         Ok(KvApplyResult::Put(response))
     }
 
-    pub(crate) fn apply_delete(
+    pub(crate) async fn apply_delete(
         &mut self,
         index: LogIndex,
         client_id: u64,
@@ -181,6 +172,7 @@ impl KvState {
         namespace: &str,
         key: &str,
         if_match: &str,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
         validate_mutation_request(client_id, sequence)?;
         validate_etag(if_match)?;
@@ -194,11 +186,11 @@ impl KvState {
         let Some(compares) = preconditions(&name, if_match, false) else {
             return self.reject(client_id, sequence, request, MutationRejection::EtagMismatch);
         };
-        let previous = self.record(&name)?;
+        let previous = self.record(&name).await?;
         let key = name.store_key();
         let delete = Op::DeleteRange { keys: (Bound::Included(key.clone()), Bound::Included(key)) };
         let txn = Txn { compares, success: vec![delete], failure: Vec::new() };
-        if !self.write(index, txn)? {
+        if !self.write(index, txn, writer).await? {
             return self.reject(client_id, sequence, request, MutationRejection::EtagMismatch);
         }
         let response = DeleteResponse {
@@ -215,8 +207,13 @@ impl KvState {
 
     /// Apply a v1 write to the store and publish what it wrote. True if
     /// its preconditions held.
-    fn write(&mut self, index: LogIndex, txn: Txn) -> Result<bool, ConnectError> {
-        let outcome = self.store.apply(index, txn).map_err(|conflict| conflict_error(&conflict))?;
+    async fn write(
+        &mut self,
+        index: LogIndex,
+        txn: Txn,
+        writer: WriteStore<'_>,
+    ) -> Result<bool, ConnectError> {
+        let outcome = self.apply_operations(index, txn, writer).await?;
         self.changes.publish(outcome.events);
         Ok(outcome.succeeded)
     }

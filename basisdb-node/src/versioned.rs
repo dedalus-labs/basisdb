@@ -13,19 +13,22 @@
 
 use std::ops::Bound;
 
-use basisdb_mvcc::{KeyRange, KeyValue, Page, Pin};
+use basisdb_mvcc::{KeyRange, KeyValue, Page, Value};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactRequest, CompactResponse, KeyValue as WireKeyValue, RangeRequest, RangeResponse,
 };
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 
-use crate::command::{KvApplyResult, KvCommand, KvState, version_error};
+use crate::command::{KvApplyResult, KvCommand, KvState, storage_error, version_error};
+use crate::read_store::WriteStore;
 use crate::service::KvApi;
-use crate::v1::{MAX_KEY_BYTES, MAX_NAMESPACE_BYTES, value_bytes};
+use crate::v1::{MAX_KEY_BYTES, MAX_NAMESPACE_BYTES};
 
 /// Long enough for every v1 name, so a transaction can write any key v1 can.
-pub(crate) const MAX_STORE_KEY_BYTES: usize = MAX_NAMESPACE_BYTES + 1 + MAX_KEY_BYTES;
+pub(crate) use basisdb_mvcc::MAX_STORE_KEY_BYTES;
+const _: () = assert!(MAX_STORE_KEY_BYTES == MAX_NAMESPACE_BYTES + 1 + MAX_KEY_BYTES);
 
 /// etcd's ranges: an empty `range_end` is the key alone, a `range_end` of
 /// one NUL byte is every key from `key` on, and any other is `[key, range_end)`.
@@ -51,16 +54,24 @@ pub(crate) fn validate_key(key: &[u8]) -> Result<(), ConnectError> {
     Ok(())
 }
 
-pub(crate) fn wire_key_value(kv: KeyValue, keys_only: bool) -> Result<WireKeyValue, ConnectError> {
-    let value = if keys_only { Vec::new() } else { value_bytes(kv.record.value)? };
-    Ok(WireKeyValue {
+pub(crate) fn wire_key_value(kv: KeyValue, keys_only: bool) -> WireKeyValue {
+    let (value, typed_value) = if keys_only {
+        (Vec::new(), buffa::MessageField::default())
+    } else {
+        match kv.record.value {
+            Value::Bytes(bytes) => (bytes, buffa::MessageField::default()),
+            value => (Vec::new(), crate::value::wire_value(value).into()),
+        }
+    };
+    WireKeyValue {
         key: kv.key,
         value,
+        typed_value,
         create_revision: kv.record.create_revision,
         mod_revision: kv.mod_revision,
         version: kv.record.version,
         ..Default::default()
-    })
+    }
 }
 
 /// A page as a range response at `revision` that counts `count` keys.
@@ -70,19 +81,19 @@ pub(crate) fn range_response(
     count: usize,
     keys_only: bool,
     count_only: bool,
-) -> Result<RangeResponse, ConnectError> {
+) -> RangeResponse {
     let kvs = if count_only {
         Vec::new()
     } else {
-        page.kvs.into_iter().map(|kv| wire_key_value(kv, keys_only)).collect::<Result<_, _>>()?
+        page.kvs.into_iter().map(|kv| wire_key_value(kv, keys_only)).collect()
     };
-    Ok(RangeResponse {
+    RangeResponse {
         revision,
         kvs,
         more: page.more && !count_only,
         count: count as u64,
         ..Default::default()
-    })
+    }
 }
 
 /// Zero means no limit.
@@ -105,10 +116,13 @@ impl KvApi {
         }
         let state = range.state.read().await;
         let at = state.readable(request.revision)?;
-        let pin = state.store.pin(at).map_err(version_error)?;
+        let store = state.read_store();
+        let pin = store.pin(at).map_err(storage_error)?;
+        drop(state);
         let revision = if request.revision == 0 { at } else { request.revision };
-        let page = read_page(&pin, &keys, &request);
-        range_response(revision, page, pin.count(&keys), request.keys_only, request.count_only)
+        let page = read_page(&pin, &keys, &request).await?;
+        let count = Snapshot::count(&pin, &keys).await.map_err(storage_error)?;
+        Ok(range_response(revision, page, count, request.keys_only, request.count_only))
     }
 
     pub(crate) async fn compact_below(
@@ -124,11 +138,15 @@ impl KvApi {
     }
 }
 
-fn read_page(pin: &Pin<'_>, keys: &KeyRange, request: &RangeRequest) -> Page {
+async fn read_page(
+    pin: &impl Snapshot,
+    keys: &KeyRange,
+    request: &RangeRequest,
+) -> Result<Page, ConnectError> {
     if request.count_only {
-        return Page::default();
+        return Ok(Page::default());
     }
-    pin.scan(keys, page_limit(request.limit))
+    pin.scan(keys, page_limit(request.limit)).await.map_err(storage_error)
 }
 
 impl KvState {
@@ -140,14 +158,22 @@ impl KvState {
                 self.applied
             )));
         }
-        let latest = self.store.applied();
+        let latest = self.read_store().applied();
         Ok(if revision == 0 { latest } else { revision.min(latest) })
     }
 
     /// Discard history below `below`, or below the store's revision when
     /// that is lower, since no write separates the two.
-    pub(crate) fn apply_compact(&mut self, below: LogIndex) -> Result<KvApplyResult, ConnectError> {
-        self.store.compact(below.min(self.store.applied())).map_err(version_error)?;
+    pub(crate) fn apply_compact(
+        &mut self,
+        below: LogIndex,
+        writer: WriteStore<'_>,
+    ) -> Result<KvApplyResult, ConnectError> {
+        let below = below.min(self.store.applied());
+        match writer {
+            WriteStore::Runs(engine) => engine.compact(below).map_err(storage_error)?,
+            WriteStore::Memory(store) => store.compact(below).map_err(version_error)?,
+        }
         Ok(KvApplyResult::Compact(CompactResponse {
             revision: self.store.watermark(),
             ..Default::default()

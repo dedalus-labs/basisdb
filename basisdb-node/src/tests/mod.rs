@@ -29,53 +29,75 @@ use crate::v1::{KvName, MAX_VALUE_BYTES};
 mod atomic;
 mod auth;
 mod cluster;
+mod codec;
+mod compaction;
+mod descriptor_cap;
+mod fields;
 mod group;
+mod image;
 mod incarnation;
 mod leader;
 mod listener;
 mod ranges;
+mod ready;
 mod recover;
+mod retention;
+mod retention_model;
 mod rollback_ranges;
+mod runtime;
+mod session_model;
 mod snapshot;
+mod sql;
+mod store_model;
 mod streams;
+mod table_cache;
 mod tables;
+mod tls;
+mod txn_refs;
+mod unknown_sender;
 mod versioned;
 mod watch;
+mod watch_model;
 
-#[test]
-fn invariant_committed_failure_is_idempotent() -> Result<()> {
+/// Outer hang guard for every event-driven test wait.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn invariant_committed_failure_is_idempotent() -> Result<()> {
     let mut state = KvState::new();
-    let client_one = registered_client(&mut state, 1)?;
-    let client_two = registered_client(&mut state, 2)?;
-    state.apply(3, entry(put_command(client_one, 1, false)))?;
+    let client_one = registered_client(&mut state, 1).await?;
+    let client_two = registered_client(&mut state, 2).await?;
+    state.apply(3, entry(put_command(client_one, 1, false))).await?;
 
-    assert!(state.apply(4, entry(put_command(client_one, 2, true))).is_err());
-    state.apply(
-        5,
-        entry(KvCommand::Delete {
-            client_id: client_two,
-            sequence: 1,
-            namespace: "test".to_owned(),
-            key: "key".to_owned(),
-            if_match: String::new(),
-        }),
-    )?;
+    assert!(state.apply(4, entry(put_command(client_one, 2, true))).await.is_err());
+    state
+        .apply(
+            5,
+            entry(KvCommand::Delete {
+                client_id: client_two,
+                sequence: 1,
+                namespace: "test".to_owned(),
+                key: "key".to_owned(),
+                if_match: String::new(),
+            }),
+        )
+        .await?;
 
-    assert!(state.apply(6, entry(put_command(client_one, 2, true))).is_err());
-    assert!(state.record(&KvName::new("test", "key")?)?.is_none());
+    assert!(state.apply(6, entry(put_command(client_one, 2, true))).await.is_err());
+    assert!(state.record(&KvName::new("test", "key")?).await?.is_none());
     Ok(())
 }
 
-#[test]
-fn invariant_oversized_values_never_enter_the_state_machine() -> Result<()> {
+#[tokio::test]
+async fn invariant_oversized_values_never_enter_the_state_machine() -> Result<()> {
     let mut state = KvState::new();
-    let client_id = registered_client(&mut state, 1)?;
+    let client_id = registered_client(&mut state, 1).await?;
     let mut command = put_command(client_id, 1, false);
     if let KvCommand::Put { body, .. } = &mut command {
         *body = vec![0; MAX_VALUE_BYTES + 1];
     }
 
-    assert!(state.apply(2, entry(command)).is_err());
+    assert!(state.apply(2, entry(command)).await.is_err());
     assert_eq!(0, state.store.bytes());
     Ok(())
 }
@@ -89,8 +111,8 @@ async fn invariant_mutation_sequence_identifies_exact_request() -> Result<()> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(axum::serve(listener, kv_app(api)).into_future());
-    let driver = tokio::spawn(runtime.run());
-    wait_for_leader(addr).await?;
+    let driver = tokio::spawn(runtime.clone().run());
+    wait_for_runtime_leader(&runtime).await?;
 
     let (status, body) = post_json(addr, "RegisterSession", "{}")?;
     assert_eq!(200, status);
@@ -177,8 +199,8 @@ async fn invariant_restart_recovers_committed_state() -> Result<()> {
         bail!("put proposal returned the wrong result")
     };
 
-    driver.abort();
-    let _ = driver.await;
+    runtime.stop();
+    driver.await??;
     drop(runtime);
     drop(state);
 
@@ -189,12 +211,73 @@ async fn invariant_restart_recovers_committed_state() -> Result<()> {
 
     let state = recovered_state.read().await;
     let record = state
-        .record(&KvName::new("test", "key")?)?
+        .record(&KvName::new("test", "key")?)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("recovered key is missing"))?;
     assert_eq!(b"replacement", record.body.as_slice());
     assert_eq!(second.etag, record.etag);
 
     recovered_driver.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config = test_config(&dir.path().join("node"));
+    config.backend = crate::Backend::default();
+    config.snapshot_entries = 3;
+    let (_, runtime, _) = Ranges::open_first(&config).await?;
+    let driver = tokio::spawn(runtime.clone().run());
+    wait_for_runtime_leader(&runtime).await?;
+    let client_id = registered_session(&runtime).await?;
+    let KvApplyResult::Put(first) = runtime.propose(put_command(client_id, 1, false)).await? else {
+        bail!("unexpected put response");
+    };
+    let snapshot_dir = runtime.config().snapshot_dir();
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while !crate::snapshot::read(&snapshot_dir).ok().flatten().is_some_and(|(meta, state)| {
+            meta.index >= first.generation && state.snapshot_runs.is_some()
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    runtime.stop();
+    driver.await??;
+    drop(runtime);
+
+    config.snapshot_entries = u64::MAX;
+    let (_, runtime, state) = Ranges::open_first(&config).await?;
+    let driver = tokio::spawn(runtime.clone().run());
+    wait_for_runtime_leader(&runtime).await?;
+    let name = KvName::new("test", "key")?;
+    assert_eq!(state.read().await.record(&name).await?.unwrap().generation, first.generation);
+    let mut tail = put_command(client_id, 2, false);
+    if let KvCommand::Put { key, body, .. } = &mut tail {
+        "tail".clone_into(key);
+        *body = b"wal".to_vec();
+    }
+    runtime.propose(tail.clone()).await?;
+    runtime.crash();
+    driver.await??;
+    drop(runtime);
+
+    let (_, recovered, state) = Ranges::open_first(&config).await?;
+    let tail_name = KvName::new("test", "tail")?;
+    assert!(state.read().await.record(&tail_name).await?.is_none(), "tail is only in the WAL");
+    let driver = tokio::spawn(recovered.clone().run());
+    wait_for_runtime_leader(&recovered).await?;
+    recovered.read_index().await?;
+    let record = state.read().await.record(&tail_name).await?.unwrap();
+    assert_eq!(record.body, b"wal");
+    let KvApplyResult::Put(retry) = recovered.propose(tail).await? else {
+        bail!("unexpected retry response");
+    };
+    assert_eq!(retry.generation, record.generation);
+    assert!(matches!(state.read().await.store, crate::read_store::ReadStore::Runs(_)));
+    recovered.stop();
+    driver.await??;
     Ok(())
 }
 
@@ -219,6 +302,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
     for (id, listener) in listeners.into_iter().enumerate() {
         let slot = Slot(u32::try_from(id)?);
         let config = NodeConfig {
+            tls: None,
             slot,
             listen: std::net::Ipv4Addr::LOCALHOST.into(),
             client_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -226,6 +310,8 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             peers: peers.clone(),
             client_peers: BTreeMap::new(),
             raft_key: key.clone(),
+            backend: crate::Backend::Memory,
+            retention: Vec::new(),
             storage: StorageOptions {
                 name: SharedString::literal("test"),
                 data_dir: SharedString::from(dir.path().join(id.to_string()).to_string_lossy()),
@@ -235,6 +321,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             join: false,
             split_keys: Vec::new(),
             snapshot_entries: 8192,
+            snapshot_catch_up_entries: 0,
             auth: crate::ClientAuth::Open,
             sql_addr: None,
             snapshot_chunk_delay: Duration::ZERO,
@@ -251,7 +338,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
     let client_id = registered_session(&runtimes[leader]).await?;
     let put = runtimes[leader].propose(put_command(client_id, 1, false)).await?;
     let KvApplyResult::Put(put) = put else { bail!("put proposal returned the wrong result") };
-    wait_for_replicated_key(&states).await?;
+    wait_for_replicated_key(&runtimes, &states).await?;
 
     drivers[leader].abort();
     servers[leader].abort();
@@ -260,7 +347,8 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
     runtimes[replacement].read_index().await?;
     let state = states[replacement].read().await;
     let record = state
-        .record(&KvName::new("test", "key")?)?
+        .record(&KvName::new("test", "key")?)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("replacement leader is missing the replicated key"))?;
     assert_eq!(b"value", record.body.as_slice());
     assert_eq!(put.etag, record.etag);
@@ -276,11 +364,12 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
     Ok(())
 }
 
-fn test_config(path: &std::path::Path) -> NodeConfig {
+pub(crate) fn test_config(path: &std::path::Path) -> NodeConfig {
     let slot = Slot(0);
     let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_090));
     let raft_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_091));
     NodeConfig {
+        tls: None,
         slot,
         listen: std::net::Ipv4Addr::LOCALHOST.into(),
         client_addr,
@@ -288,6 +377,8 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         peers: std::collections::BTreeMap::from([(slot, raft_addr)]),
         client_peers: std::collections::BTreeMap::from([(slot, client_addr)]),
         raft_key: RaftKey::from_hex(&"01".repeat(32)).unwrap(),
+        backend: crate::Backend::Memory,
+        retention: Vec::new(),
         storage: StorageOptions {
             name: SharedString::literal("test"),
             data_dir: SharedString::from(path.to_string_lossy()),
@@ -297,6 +388,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         join: false,
         split_keys: Vec::new(),
         snapshot_entries: 8192,
+        snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,
         sql_addr: None,
         snapshot_chunk_delay: Duration::ZERO,
@@ -318,8 +410,8 @@ fn entry(command: KvCommand) -> KvEntry {
     KvEntry { at_ms: 0, command }
 }
 
-fn registered_client(state: &mut KvState, index: u64) -> Result<u64> {
-    match state.apply(index, entry(KvCommand::RegisterSession))? {
+async fn registered_client(state: &mut KvState, index: u64) -> Result<u64> {
+    match state.apply(index, entry(KvCommand::RegisterSession)).await? {
         KvApplyResult::RegisterSession(response) => Ok(response.client_id),
         _ => {
             bail!("session command returned the wrong result")
@@ -349,56 +441,120 @@ fn put_command(client_id: u64, sequence: u64, if_none_match: bool) -> KvCommand 
 }
 
 async fn wait_for_runtime_leader(runtime: &RaftRuntime) -> Result<()> {
-    for _ in 0..100 {
-        if runtime.mode().await == "leader" {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    bail!("single-node Raft runtime did not elect a leader")
+    let mut status = runtime.status();
+    let elected = status.wait_for(|status| status.role == "leader");
+    tokio::time::timeout(WAIT_LIMIT, elected).await??;
+    Ok(())
 }
 
 async fn wait_for_cluster_leader(runtimes: &[Arc<RaftRuntime>], nodes: &[usize]) -> Result<usize> {
-    for _ in 0..500 {
-        let mut leader = None;
-        for node in nodes {
-            if runtimes[*node].mode().await == "leader" && leader.replace(*node).is_some() {
-                leader = None;
-                break;
+    let elected = until_status(runtimes, nodes, || {
+        let mut leaders = nodes.iter().filter(|node| runtimes[**node].mode() == "leader");
+        match (leaders.next(), leaders.next()) {
+            (Some(leader), None) => Some(*leader),
+            _ => None,
+        }
+    });
+    tokio::time::timeout(WAIT_LIMIT, elected)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Raft cluster did not elect exactly one leader"))
+}
+
+/// The applier can finish installing a snapshot after Raft has already
+/// published its index. Leave the runtime parked so no further status arrives.
+#[tokio::test]
+async fn observe_snapshot_install_without_another_raft_update() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_ranges, runtime, state) = Ranges::open_first(&test_config(dir.path())).await?;
+    let nodes = [&*runtime];
+    let wait = until(&nodes, || async { Ok(state.read().await.snapshots_installed > 0) });
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    state.write().await.snapshots_installed = 1;
+    tokio::time::timeout(Duration::from_secs(2), wait).await??;
+    Ok(())
+}
+
+/// Wake promptly on Raft progress, but also recheck state that can change
+/// independently. In particular, Raft can publish a snapshot's index before
+/// the applier installs it. The caller's outer deadline still bounds the wait.
+async fn wait_for_progress(
+    statuses: &mut [tokio::sync::watch::Receiver<crate::runtime::Status>],
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
+    tokio::select! {
+        (result, _, _) = futures_util::future::select_all(changes) => result,
+        () = tokio::time::sleep(Duration::from_millis(50)) => Ok(()),
+    }
+}
+
+/// Wait until `check` holds or the deadline expires.
+pub(super) async fn until<Fut>(
+    runtimes: &[&RaftRuntime],
+    mut check: impl FnMut() -> Fut,
+) -> Result<()>
+where
+    Fut: Future<Output = Result<bool>>,
+{
+    let mut statuses: Vec<_> = runtimes.iter().map(|runtime| runtime.status()).collect();
+    let held = async {
+        loop {
+            for status in &mut statuses {
+                status.borrow_and_update();
             }
+            if check().await? {
+                return Ok::<(), anyhow::Error>(());
+            }
+            wait_for_progress(&mut statuses).await?;
         }
-        if let Some(leader) = leader {
-            return Ok(leader);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    bail!("Raft cluster did not elect exactly one leader")
+    };
+    tokio::time::timeout(WAIT_LIMIT, held).await?
 }
 
-async fn wait_for_replicated_key(states: &[Arc<RwLock<KvState>>]) -> Result<()> {
+/// Recheck after status changes and during quiet periods until a value is available.
+async fn until_status<T>(
+    runtimes: &[Arc<RaftRuntime>],
+    nodes: &[usize],
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let mut statuses: Vec<_> = nodes.iter().map(|node| runtimes[*node].status()).collect();
+    loop {
+        for status in &mut statuses {
+            status.borrow_and_update();
+        }
+        if let Some(value) = check() {
+            return Some(value);
+        }
+        if wait_for_progress(&mut statuses).await.is_err() {
+            return None;
+        }
+    }
+}
+
+async fn wait_for_replicated_key(
+    runtimes: &[Arc<RaftRuntime>],
+    states: &[Arc<RwLock<KvState>>],
+) -> Result<()> {
     let name = KvName::new("test", "key")?;
-    for _ in 0..200 {
-        let mut present = true;
-        for state in states {
-            present &= state.read().await.record(&name)?.is_some();
-        }
-        if present {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    bail!("committed key did not reach every state machine")
-}
-
-async fn wait_for_leader(addr: SocketAddr) -> Result<()> {
-    for _ in 0..100 {
-        let (status, body) = post_json(addr, "Status", "{}")?;
-        if status == 200 && body.contains("\"mode\":\"leader\"") {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    bail!("single-node Raft runtime did not elect a leader")
+    let nodes: Vec<usize> = (0..runtimes.len()).collect();
+    let replicated = until_status(runtimes, &nodes, || {
+        states
+            .iter()
+            .all(|state| {
+                state.try_read().is_ok_and(|state| {
+                    let crate::read_store::ReadStore::Memory(store) = &state.store else {
+                        return false;
+                    };
+                    store
+                        .get(&name.store_key(), store.applied())
+                        .is_ok_and(|record| record.is_some())
+                })
+            })
+            .then_some(())
+    });
+    tokio::time::timeout(WAIT_LIMIT, replicated)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("committed key did not reach every state machine"))
 }
 
 fn post_json(addr: SocketAddr, method: &str, body: &str) -> Result<(u16, String)> {
@@ -464,4 +620,34 @@ fn decode_chunked(mut body: &str) -> Result<String> {
         decoded.push_str(&rest[..len]);
         body = &rest[len + 2..];
     }
+}
+
+#[tokio::test]
+async fn wal_only_node_rejects_backend_changes_before_replay() -> Result<()> {
+    use crate::Backend;
+    use crate::backend::BackendError;
+    use crate::range::RangeError;
+
+    let dir = tempfile::tempdir()?;
+    let local = Backend::default();
+    let shared = Backend::Disk { shared_checkpoints: Some(dir.path().join("shared")) };
+    for (backend, marker, other) in [
+        (local.clone(), "disk", Backend::Memory),
+        (Backend::Memory, "memory", local.clone()),
+        (shared, "shared", local),
+    ] {
+        let home = tempfile::tempdir_in(dir.path())?;
+        let mut config = test_config(home.path());
+        config.backend = backend.clone();
+        drop(Ranges::open(&config).await?);
+        assert_eq!(fs_err::read_to_string(home.path().join("backend"))?, marker);
+        config.backend = other;
+        assert!(matches!(
+            Ranges::open(&config).await,
+            Err(RangeError::Backend(BackendError::Mismatch { .. }))
+        ));
+        config.backend = backend;
+        drop(Ranges::open(&config).await?);
+    }
+    Ok(())
 }

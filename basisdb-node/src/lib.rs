@@ -11,6 +11,7 @@
 
 mod admin;
 mod auth;
+mod backend;
 mod browse;
 mod command;
 mod config;
@@ -19,26 +20,32 @@ mod ingest;
 mod listener;
 mod metrics;
 mod range;
+mod read_store;
 mod recover;
 mod runtime;
 mod service;
 mod session;
 mod snapshot;
+mod sql;
 mod store;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod tls;
 mod token;
 mod transport;
 mod txn;
 mod v1;
+mod value;
 mod versioned;
 mod watch;
 
 pub use auth::RaftKey;
-pub use config::{NodeConfig, STALE_PREFIX, StoreConfig, raft_config};
+pub use backend::Backend;
+pub use config::{NodeConfig, RetentionPolicy, STALE_PREFIX, StoreConfig, raft_config};
 pub use incarnation::{Durability, IncarnationError, IncarnationStore, MemberId, Rollback, Slot};
 pub use recover::{Recovered, force_new_cluster};
+pub use tls::TlsConfig;
 pub use token::{
     AdminToken, ClientAuth, InvalidAdminToken, InvalidTokenDigest, TokenDigest, new_token,
 };

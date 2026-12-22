@@ -8,14 +8,16 @@
 //! API of whichever node leads the range a call routes to, as a client that
 //! follows `NotLeader` would.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use basisdb_proto::generated::basisdb::kv::v1::{CrossRange, RangeResponse, TxnRequest};
 use connectrpc::ErrorCode;
 
 use super::cluster::Cluster;
 use super::group::Group;
-use super::versioned::{put, range, wait_until};
+use super::until;
+use super::versioned::{put, range};
 use crate::range::RangeId;
+use crate::runtime::RaftRuntime;
 
 const SPLITS: [&str; 3] = ["b", "c", "d"];
 /// One key in each range, in range order.
@@ -61,7 +63,9 @@ async fn invariant_each_range_serves_its_own_keys() -> Result<()> {
     // counts its key once the node has applied the write.
     let leader = range_group(&cluster, 1, &all)?.leader().await?;
     let api = cluster.apis[leader].clone();
-    wait_until(|| {
+    let runtimes: Vec<_> = api.ranges.iter().map(|range| range.runtime.clone()).collect();
+    let runtimes: Vec<&RaftRuntime> = runtimes.iter().map(AsRef::as_ref).collect();
+    until(&runtimes, || {
         let api = api.clone();
         async move {
             let status = api.range_statuses().await?;
@@ -128,7 +132,13 @@ async fn invariant_ranges_elect_independently() -> Result<()> {
     let target = (leaders[1] + 1) % 3;
     let moved = range_group(&cluster, 2, &all)?;
     moved.runtime(leaders[1]).transfer_leadership(moved.runtime(target).member().node()).await?;
-    assert_eq!(target, range_group(&cluster, 2, &all)?.leader().await?);
+    // The transfer replies when the old leader steps down, before statuses may reflect it.
+    let runtimes = all.map(|node| moved.runtime(node));
+    until(&runtimes, || async {
+        Ok(all.iter().all(|&node| (moved.runtime(node).mode() == "leader") == (node == target)))
+    })
+    .await
+    .context("range 2 did not elect the transfer target as its sole leader")?;
     for (index, leader) in leaders.iter().enumerate().filter(|(index, _)| *index != 1) {
         let id = index as u64 + 1;
         assert_eq!(*leader, range_group(&cluster, id, &all)?.leader().await?, "range {id}");

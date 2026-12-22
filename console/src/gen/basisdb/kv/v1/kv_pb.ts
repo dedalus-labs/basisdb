@@ -9,13 +9,17 @@
 
 import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { PathSegment } from "./path_pb";
+import { file_basisdb_kv_v1_path } from "./path_pb";
+import type { TypedValue } from "./value_pb";
+import { file_basisdb_kv_v1_value } from "./value_pb";
 import type { Message } from "@bufbuild/protobuf";
 
 /**
  * Describes the file basisdb/kv/v1/kv.proto.
  */
 export const file_basisdb_kv_v1_kv: GenFile = /*@__PURE__*/
-  fileDesc("ChZiYXNpc2RiL2t2L3YxL2t2LnByb3RvEg1iYXNpc2RiLmt2LnYxIiUKFlJlZ2lzdGVyU2Vzc2lvblJlcXVlc3QSCwoDa2V5GAEgASgMIiwKF1JlZ2lzdGVyU2Vzc2lvblJlc3BvbnNlEhEKCWNsaWVudF9pZBgBIAEoBCItCgtIZWFkUmVxdWVzdBIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJIl4KDEhlYWRSZXNwb25zZRIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJEgwKBGV0YWcYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBIMCgRzaXplGAUgASgEIiwKCkdldFJlcXVlc3QSEQoJbmFtZXNwYWNlGAEgASgJEgsKA2tleRgCIAEoCSJrCgtHZXRSZXNwb25zZRIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJEgwKBGV0YWcYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBIMCgRzaXplGAUgASgEEgwKBGJvZHkYBiABKAwiiAEKClB1dFJlcXVlc3QSEQoJY2xpZW50X2lkGAEgASgEEhAKCHNlcXVlbmNlGAIgASgEEhEKCW5hbWVzcGFjZRgDIAEoCRILCgNrZXkYBCABKAkSDAoEYm9keRgFIAEoDBIQCghpZl9tYXRjaBgGIAEoCRIVCg1pZl9ub25lX21hdGNoGAcgASgIIl0KC1B1dFJlc3BvbnNlEhEKCW5hbWVzcGFjZRgBIAEoCRILCgNrZXkYAiABKAkSDAoEZXRhZxgDIAEoCRISCgpnZW5lcmF0aW9uGAQgASgEEgwKBHNpemUYBSABKAQiZgoNRGVsZXRlUmVxdWVzdBIRCgljbGllbnRfaWQYASABKAQSEAoIc2VxdWVuY2UYAiABKAQSEQoJbmFtZXNwYWNlGAMgASgJEgsKA2tleRgEIAEoCRIQCghpZl9tYXRjaBgFIAEoCSJjCg5EZWxldGVSZXNwb25zZRIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJEgwKBGV0YWcYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBIPCgdkZWxldGVkGAUgASgIIg8KDVN0YXR1c1JlcXVlc3QimAEKDlN0YXR1c1Jlc3BvbnNlEg8KB25vZGVfaWQYASABKAQSDAoEbW9kZRgCIAEoCRIRCglrZXlfY291bnQYAyABKAQSEwoLc3RvcmVfYnl0ZXMYBCABKAQSEwoLbGltaXRfYnl0ZXMYBSABKAQSKgoGcmFuZ2VzGAYgAygLMhouYmFzaXNkYi5rdi52MS5SYW5nZVN0YXR1cyKOAQoLUmFuZ2VTdGF0dXMSEAoIcmFuZ2VfaWQYASABKAQSEQoJc3RhcnRfa2V5GAIgASgMEg8KB2VuZF9rZXkYAyABKAwSDAoEbW9kZRgEIAEoCRITCgtsZWFkZXJfc2xvdBgFIAEoBBIRCglrZXlfY291bnQYBiABKAQSEwoLc3RvcmVfYnl0ZXMYByABKAQiOwoVTGlzdE5hbWVzcGFjZXNSZXF1ZXN0EhMKC3N0YXJ0X2FmdGVyGAEgASgJEg0KBWxpbWl0GAIgASgNIiwKCU5hbWVzcGFjZRIMCgRuYW1lGAEgASgJEhEKCWtleV9jb3VudBgCIAEoBCJgChZMaXN0TmFtZXNwYWNlc1Jlc3BvbnNlEiwKCm5hbWVzcGFjZXMYASADKAsyGC5iYXNpc2RiLmt2LnYxLk5hbWVzcGFjZRIYChBuZXh0X3N0YXJ0X2FmdGVyGAIgASgJIlQKC0xpc3RSZXF1ZXN0EhEKCW5hbWVzcGFjZRgBIAEoCRIOCgZwcmVmaXgYAiABKAkSEwoLc3RhcnRfYWZ0ZXIYAyABKAkSDQoFbGltaXQYBCABKA0iVgoMTGlzdFJlc3BvbnNlEiwKB2VudHJpZXMYASADKAsyGy5iYXNpc2RiLmt2LnYxLkhlYWRSZXNwb25zZRIYChBuZXh0X3N0YXJ0X2FmdGVyGAIgASgJImYKCEtleVZhbHVlEgsKA2tleRgBIAEoDBINCgV2YWx1ZRgCIAEoDBIXCg9jcmVhdGVfcmV2aXNpb24YAyABKAQSFAoMbW9kX3JldmlzaW9uGAQgASgEEg8KB3ZlcnNpb24YBSABKAQidgoMUmFuZ2VSZXF1ZXN0EgsKA2tleRgBIAEoDBIRCglyYW5nZV9lbmQYAiABKAwSDQoFbGltaXQYAyABKAQSEAoIcmV2aXNpb24YBCABKAQSEQoJa2V5c19vbmx5GAUgASgIEhIKCmNvdW50X29ubHkYBiABKAgiZAoNUmFuZ2VSZXNwb25zZRIQCghyZXZpc2lvbhgBIAEoBBIkCgNrdnMYAiADKAsyFy5iYXNpc2RiLmt2LnYxLktleVZhbHVlEgwKBG1vcmUYAyABKAgSDQoFY291bnQYBCABKAQiNAoFUHV0T3ASCwoDa2V5GAEgASgMEg0KBXZhbHVlGAIgASgMEg8KB3ByZXZfa3YYAyABKAgiNwoLUHV0T3BSZXN1bHQSKAoHcHJldl9rdhgBIAEoCzIXLmJhc2lzZGIua3YudjEuS2V5VmFsdWUiQAoNRGVsZXRlUmFuZ2VPcBILCgNrZXkYASABKAwSEQoJcmFuZ2VfZW5kGAIgASgMEg8KB3ByZXZfa3YYAyABKAgiUQoTRGVsZXRlUmFuZ2VPcFJlc3VsdBIPCgdkZWxldGVkGAEgASgEEikKCHByZXZfa3ZzGAIgAygLMhcuYmFzaXNkYi5rdi52MS5LZXlWYWx1ZSLTAQoIQXRvbWljT3ASCwoDa2V5GAEgASgMEjIKCG11dGF0aW9uGAIgASgOMiAuYmFzaXNkYi5rdi52MS5BdG9taWNPcC5NdXRhdGlvbhINCgVwYXJhbRgDIAEoDCJ3CghNdXRhdGlvbhIYChRNVVRBVElPTl9VTlNQRUNJRklFRBAAEhAKDE1VVEFUSU9OX0FERBABEhAKDE1VVEFUSU9OX01BWBACEhAKDE1VVEFUSU9OX01JThADEhsKF01VVEFUSU9OX0FQUEVORF9JRl9GSVRTEAQiEAoOQXRvbWljT3BSZXN1bHQimAMKB0NvbXBhcmUSLQoGcmVzdWx0GAEgASgOMh0uYmFzaXNkYi5rdi52MS5Db21wYXJlLlJlc3VsdBItCgZ0YXJnZXQYAiABKA4yHS5iYXNpc2RiLmt2LnYxLkNvbXBhcmUuVGFyZ2V0EgsKA2tleRgDIAEoDBIRCgd2ZXJzaW9uGAQgASgESAASGQoPY3JlYXRlX3JldmlzaW9uGAUgASgESAASFgoMbW9kX3JldmlzaW9uGAYgASgESAASDwoFdmFsdWUYByABKAxIABIRCglyYW5nZV9lbmQYCCABKAwiVQoGUmVzdWx0EhAKDFJFU1VMVF9FUVVBTBAAEhIKDlJFU1VMVF9HUkVBVEVSEAESDwoLUkVTVUxUX0xFU1MQAhIUChBSRVNVTFRfTk9UX0VRVUFMEAMiUQoGVGFyZ2V0EhIKDlRBUkdFVF9WRVJTSU9OEAASEQoNVEFSR0VUX0NSRUFURRABEg4KClRBUkdFVF9NT0QQAhIQCgxUQVJHRVRfVkFMVUUQA0IOCgx0YXJnZXRfdW5pb24i4wEKAk9wEjQKDXJlcXVlc3RfcmFuZ2UYASABKAsyGy5iYXNpc2RiLmt2LnYxLlJhbmdlUmVxdWVzdEgAEisKC3JlcXVlc3RfcHV0GAIgASgLMhQuYmFzaXNkYi5rdi52MS5QdXRPcEgAEjwKFHJlcXVlc3RfZGVsZXRlX3JhbmdlGAMgASgLMhwuYmFzaXNkYi5rdi52MS5EZWxldGVSYW5nZU9wSAASMQoOcmVxdWVzdF9hdG9taWMYBCABKAsyFy5iYXNpc2RiLmt2LnYxLkF0b21pY09wSABCCQoHcmVxdWVzdCKBAgoIT3BSZXN1bHQSNgoOcmVzcG9uc2VfcmFuZ2UYASABKAsyHC5iYXNpc2RiLmt2LnYxLlJhbmdlUmVzcG9uc2VIABIyCgxyZXNwb25zZV9wdXQYAiABKAsyGi5iYXNpc2RiLmt2LnYxLlB1dE9wUmVzdWx0SAASQwoVcmVzcG9uc2VfZGVsZXRlX3JhbmdlGAMgASgLMiIuYmFzaXNkYi5rdi52MS5EZWxldGVSYW5nZU9wUmVzdWx0SAASOAoPcmVzcG9uc2VfYXRvbWljGAQgASgLMh0uYmFzaXNkYi5rdi52MS5BdG9taWNPcFJlc3VsdEgAQgoKCHJlc3BvbnNlIqIBCgpUeG5SZXF1ZXN0EicKB2NvbXBhcmUYASADKAsyFi5iYXNpc2RiLmt2LnYxLkNvbXBhcmUSIgoHc3VjY2VzcxgCIAMoCzIRLmJhc2lzZGIua3YudjEuT3ASIgoHZmFpbHVyZRgDIAMoCzIRLmJhc2lzZGIua3YudjEuT3ASEQoJY2xpZW50X2lkGAQgASgEEhAKCHNlcXVlbmNlGAUgASgEIl4KC1R4blJlc3BvbnNlEhAKCHJldmlzaW9uGAEgASgEEhEKCXN1Y2NlZWRlZBgCIAEoCBIqCglyZXNwb25zZXMYAyADKAsyFy5iYXNpc2RiLmt2LnYxLk9wUmVzdWx0IkYKDFdhdGNoUmVxdWVzdBILCgNrZXkYASABKAwSEQoJcmFuZ2VfZW5kGAIgASgMEhYKDnN0YXJ0X3JldmlzaW9uGAMgASgEIpIBCgVFdmVudBIsCgR0eXBlGAEgASgOMh4uYmFzaXNkYi5rdi52MS5FdmVudC5FdmVudFR5cGUSIwoCa3YYAiABKAsyFy5iYXNpc2RiLmt2LnYxLktleVZhbHVlIjYKCUV2ZW50VHlwZRISCg5FVkVOVF9UWVBFX1BVVBAAEhUKEUVWRU5UX1RZUEVfREVMRVRFEAEiRwoNV2F0Y2hSZXNwb25zZRIQCghyZXZpc2lvbhgBIAEoBBIkCgZldmVudHMYAiADKAsyFC5iYXNpc2RiLmt2LnYxLkV2ZW50IjQKDkNvbXBhY3RSZXF1ZXN0EhAKCHJldmlzaW9uGAEgASgEEhAKCHJhbmdlX2lkGAIgASgEIiMKD0NvbXBhY3RSZXNwb25zZRIQCghyZXZpc2lvbhgBIAEoBCI/CglOb3RMZWFkZXISDAoEc2xvdBgBIAEoBBISCgpjbGllbnRfdXJsGAIgASgJEhAKCHJhbmdlX2lkGAMgASgEIh8KCkNyb3NzUmFuZ2USEQoJcmFuZ2VfaWRzGAEgAygEMuoGCglLdlNlcnZpY2USYAoPUmVnaXN0ZXJTZXNzaW9uEiUuYmFzaXNkYi5rdi52MS5SZWdpc3RlclNlc3Npb25SZXF1ZXN0GiYuYmFzaXNkYi5rdi52MS5SZWdpc3RlclNlc3Npb25SZXNwb25zZRI/CgRIZWFkEhouYmFzaXNkYi5rdi52MS5IZWFkUmVxdWVzdBobLmJhc2lzZGIua3YudjEuSGVhZFJlc3BvbnNlEjwKA0dldBIZLmJhc2lzZGIua3YudjEuR2V0UmVxdWVzdBoaLmJhc2lzZGIua3YudjEuR2V0UmVzcG9uc2USPAoDUHV0EhkuYmFzaXNkYi5rdi52MS5QdXRSZXF1ZXN0GhouYmFzaXNkYi5rdi52MS5QdXRSZXNwb25zZRJFCgZEZWxldGUSHC5iYXNpc2RiLmt2LnYxLkRlbGV0ZVJlcXVlc3QaHS5iYXNpc2RiLmt2LnYxLkRlbGV0ZVJlc3BvbnNlEkUKBlN0YXR1cxIcLmJhc2lzZGIua3YudjEuU3RhdHVzUmVxdWVzdBodLmJhc2lzZGIua3YudjEuU3RhdHVzUmVzcG9uc2USXQoOTGlzdE5hbWVzcGFjZXMSJC5iYXNpc2RiLmt2LnYxLkxpc3ROYW1lc3BhY2VzUmVxdWVzdBolLmJhc2lzZGIua3YudjEuTGlzdE5hbWVzcGFjZXNSZXNwb25zZRI/CgRMaXN0EhouYmFzaXNkYi5rdi52MS5MaXN0UmVxdWVzdBobLmJhc2lzZGIua3YudjEuTGlzdFJlc3BvbnNlEkIKBVJhbmdlEhsuYmFzaXNkYi5rdi52MS5SYW5nZVJlcXVlc3QaHC5iYXNpc2RiLmt2LnYxLlJhbmdlUmVzcG9uc2USPAoDVHhuEhkuYmFzaXNkYi5rdi52MS5UeG5SZXF1ZXN0GhouYmFzaXNkYi5rdi52MS5UeG5SZXNwb25zZRJECgVXYXRjaBIbLmJhc2lzZGIua3YudjEuV2F0Y2hSZXF1ZXN0GhwuYmFzaXNkYi5rdi52MS5XYXRjaFJlc3BvbnNlMAESSAoHQ29tcGFjdBIdLmJhc2lzZGIua3YudjEuQ29tcGFjdFJlcXVlc3QaHi5iYXNpc2RiLmt2LnYxLkNvbXBhY3RSZXNwb25zZWIGcHJvdG8z");
+  fileDesc("ChZiYXNpc2RiL2t2L3YxL2t2LnByb3RvEg1iYXNpc2RiLmt2LnYxIiUKFlJlZ2lzdGVyU2Vzc2lvblJlcXVlc3QSCwoDa2V5GAEgASgMIiwKF1JlZ2lzdGVyU2Vzc2lvblJlc3BvbnNlEhEKCWNsaWVudF9pZBgBIAEoBCItCgtIZWFkUmVxdWVzdBIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJIl4KDEhlYWRSZXNwb25zZRIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJEgwKBGV0YWcYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBIMCgRzaXplGAUgASgEIiwKCkdldFJlcXVlc3QSEQoJbmFtZXNwYWNlGAEgASgJEgsKA2tleRgCIAEoCSJrCgtHZXRSZXNwb25zZRIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJEgwKBGV0YWcYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBIMCgRzaXplGAUgASgEEgwKBGJvZHkYBiABKAwiiAEKClB1dFJlcXVlc3QSEQoJY2xpZW50X2lkGAEgASgEEhAKCHNlcXVlbmNlGAIgASgEEhEKCW5hbWVzcGFjZRgDIAEoCRILCgNrZXkYBCABKAkSDAoEYm9keRgFIAEoDBIQCghpZl9tYXRjaBgGIAEoCRIVCg1pZl9ub25lX21hdGNoGAcgASgIIl0KC1B1dFJlc3BvbnNlEhEKCW5hbWVzcGFjZRgBIAEoCRILCgNrZXkYAiABKAkSDAoEZXRhZxgDIAEoCRISCgpnZW5lcmF0aW9uGAQgASgEEgwKBHNpemUYBSABKAQiZgoNRGVsZXRlUmVxdWVzdBIRCgljbGllbnRfaWQYASABKAQSEAoIc2VxdWVuY2UYAiABKAQSEQoJbmFtZXNwYWNlGAMgASgJEgsKA2tleRgEIAEoCRIQCghpZl9tYXRjaBgFIAEoCSJjCg5EZWxldGVSZXNwb25zZRIRCgluYW1lc3BhY2UYASABKAkSCwoDa2V5GAIgASgJEgwKBGV0YWcYAyABKAkSEgoKZ2VuZXJhdGlvbhgEIAEoBBIPCgdkZWxldGVkGAUgASgIIg8KDVN0YXR1c1JlcXVlc3Qi/QEKDlN0YXR1c1Jlc3BvbnNlEg8KB25vZGVfaWQYASABKAQSDAoEbW9kZRgCIAEoCRIRCglrZXlfY291bnQYAyABKAQSEwoLc3RvcmVfYnl0ZXMYBCABKAQSEwoLbGltaXRfYnl0ZXMYBSABKAQSKgoGcmFuZ2VzGAYgAygLMhouYmFzaXNkYi5rdi52MS5SYW5nZVN0YXR1cxIVCg1hcHBsaWVkX2luZGV4GAcgASgEEhwKFGNvbXBhY3Rpb25fd2F0ZXJtYXJrGAggASgEEhsKE3NuYXBzaG90c19pbnN0YWxsZWQYCSABKAQSEQoJdXB0aW1lX21zGAogASgEIuABCgtSYW5nZVN0YXR1cxIQCghyYW5nZV9pZBgBIAEoBBIRCglzdGFydF9rZXkYAiABKAwSDwoHZW5kX2tleRgDIAEoDBIMCgRtb2RlGAQgASgJEhMKC2xlYWRlcl9zbG90GAUgASgEEhEKCWtleV9jb3VudBgGIAEoBBITCgtzdG9yZV9ieXRlcxgHIAEoBBIVCg1hcHBsaWVkX2luZGV4GAggASgEEhwKFGNvbXBhY3Rpb25fd2F0ZXJtYXJrGAkgASgEEhsKE3NuYXBzaG90c19pbnN0YWxsZWQYCiABKAQiOwoVTGlzdE5hbWVzcGFjZXNSZXF1ZXN0EhMKC3N0YXJ0X2FmdGVyGAEgASgJEg0KBWxpbWl0GAIgASgNIiwKCU5hbWVzcGFjZRIMCgRuYW1lGAEgASgJEhEKCWtleV9jb3VudBgCIAEoBCJgChZMaXN0TmFtZXNwYWNlc1Jlc3BvbnNlEiwKCm5hbWVzcGFjZXMYASADKAsyGC5iYXNpc2RiLmt2LnYxLk5hbWVzcGFjZRIYChBuZXh0X3N0YXJ0X2FmdGVyGAIgASgJIlQKC0xpc3RSZXF1ZXN0EhEKCW5hbWVzcGFjZRgBIAEoCRIOCgZwcmVmaXgYAiABKAkSEwoLc3RhcnRfYWZ0ZXIYAyABKAkSDQoFbGltaXQYBCABKA0iVgoMTGlzdFJlc3BvbnNlEiwKB2VudHJpZXMYASADKAsyGy5iYXNpc2RiLmt2LnYxLkhlYWRSZXNwb25zZRIYChBuZXh0X3N0YXJ0X2FmdGVyGAIgASgJIpYBCghLZXlWYWx1ZRILCgNrZXkYASABKAwSDQoFdmFsdWUYAiABKAwSFwoPY3JlYXRlX3JldmlzaW9uGAMgASgEEhQKDG1vZF9yZXZpc2lvbhgEIAEoBBIPCgd2ZXJzaW9uGAUgASgEEi4KC3R5cGVkX3ZhbHVlGAYgASgLMhkuYmFzaXNkYi5rdi52MS5UeXBlZFZhbHVlInYKDFJhbmdlUmVxdWVzdBILCgNrZXkYASABKAwSEQoJcmFuZ2VfZW5kGAIgASgMEg0KBWxpbWl0GAMgASgEEhAKCHJldmlzaW9uGAQgASgEEhEKCWtleXNfb25seRgFIAEoCBISCgpjb3VudF9vbmx5GAYgASgIImQKDVJhbmdlUmVzcG9uc2USEAoIcmV2aXNpb24YASABKAQSJAoDa3ZzGAIgAygLMhcuYmFzaXNkYi5rdi52MS5LZXlWYWx1ZRIMCgRtb3JlGAMgASgIEg0KBWNvdW50GAQgASgEIrwBCgVQdXRPcBILCgNrZXkYASABKAwSDQoFdmFsdWUYAiABKAwSDwoHcHJldl9rdhgDIAEoCBIuCgt0eXBlZF92YWx1ZRgEIAEoCzIZLmJhc2lzZGIua3YudjEuVHlwZWRWYWx1ZRImCgdrZXlfcmVmGAUgASgLMhUuYmFzaXNkYi5rdi52MS5LZXlSZWYSLgoLdmFsdWVfcGF0Y2gYBiABKAsyGS5iYXNpc2RiLmt2LnYxLlZhbHVlUGF0Y2giNwoLUHV0T3BSZXN1bHQSKAoHcHJldl9rdhgBIAEoCzIXLmJhc2lzZGIua3YudjEuS2V5VmFsdWUiQAoNRGVsZXRlUmFuZ2VPcBILCgNrZXkYASABKAwSEQoJcmFuZ2VfZW5kGAIgASgMEg8KB3ByZXZfa3YYAyABKAgiUQoTRGVsZXRlUmFuZ2VPcFJlc3VsdBIPCgdkZWxldGVkGAEgASgEEikKCHByZXZfa3ZzGAIgAygLMhcuYmFzaXNkYi5rdi52MS5LZXlWYWx1ZSK8AgoIQXRvbWljT3ASCwoDa2V5GAEgASgMEjIKCG11dGF0aW9uGAIgASgOMiAuYmFzaXNkYi5rdi52MS5BdG9taWNPcC5NdXRhdGlvbhINCgVwYXJhbRgDIAEoDBIuCgtqc29uX3VwZGF0ZRgEIAEoCzIZLmJhc2lzZGIua3YudjEuSnNvblVwZGF0ZSKvAQoITXV0YXRpb24SGAoUTVVUQVRJT05fVU5TUEVDSUZJRUQQABIQCgxNVVRBVElPTl9BREQQARIQCgxNVVRBVElPTl9NQVgQAhIQCgxNVVRBVElPTl9NSU4QAxIbChdNVVRBVElPTl9BUFBFTkRfSUZfRklUUxAEEhwKGE1VVEFUSU9OX0FERF9VNjRfQ0hFQ0tFRBAFEhgKFE1VVEFUSU9OX1VQREFURV9KU09OEAYiVAoOQXRvbWljT3BSZXN1bHQSFAoHY291bnRlchgBIAEoBEgAiAEBEhQKB21heGltdW0YAiABKARIAYgBAUIKCghfY291bnRlckIKCghfbWF4aW11bSLyAwoHQ29tcGFyZRItCgZyZXN1bHQYASABKA4yHS5iYXNpc2RiLmt2LnYxLkNvbXBhcmUuUmVzdWx0Ei0KBnRhcmdldBgCIAEoDjIdLmJhc2lzZGIua3YudjEuQ29tcGFyZS5UYXJnZXQSCwoDa2V5GAMgASgMEhEKB3ZlcnNpb24YBCABKARIABIZCg9jcmVhdGVfcmV2aXNpb24YBSABKARIABIWCgxtb2RfcmV2aXNpb24YBiABKARIABIPCgV2YWx1ZRgHIAEoDEgAEhEKCXJhbmdlX2VuZBgIIAEoDBIoCgRwYXRoGAkgAygLMhouYmFzaXNkYi5rdi52MS5QYXRoU2VnbWVudBIuCgt0eXBlZF92YWx1ZRgKIAEoCzIZLmJhc2lzZGIua3YudjEuVHlwZWRWYWx1ZSJVCgZSZXN1bHQSEAoMUkVTVUxUX0VRVUFMEAASEgoOUkVTVUxUX0dSRUFURVIQARIPCgtSRVNVTFRfTEVTUxACEhQKEFJFU1VMVF9OT1RfRVFVQUwQAyJRCgZUYXJnZXQSEgoOVEFSR0VUX1ZFUlNJT04QABIRCg1UQVJHRVRfQ1JFQVRFEAESDgoKVEFSR0VUX01PRBACEhAKDFRBUkdFVF9WQUxVRRADQg4KDHRhcmdldF91bmlvbiLjAQoCT3ASNAoNcmVxdWVzdF9yYW5nZRgBIAEoCzIbLmJhc2lzZGIua3YudjEuUmFuZ2VSZXF1ZXN0SAASKwoLcmVxdWVzdF9wdXQYAiABKAsyFC5iYXNpc2RiLmt2LnYxLlB1dE9wSAASPAoUcmVxdWVzdF9kZWxldGVfcmFuZ2UYAyABKAsyHC5iYXNpc2RiLmt2LnYxLkRlbGV0ZVJhbmdlT3BIABIxCg5yZXF1ZXN0X2F0b21pYxgEIAEoCzIXLmJhc2lzZGIua3YudjEuQXRvbWljT3BIAEIJCgdyZXF1ZXN0IoECCghPcFJlc3VsdBI2Cg5yZXNwb25zZV9yYW5nZRgBIAEoCzIcLmJhc2lzZGIua3YudjEuUmFuZ2VSZXNwb25zZUgAEjIKDHJlc3BvbnNlX3B1dBgCIAEoCzIaLmJhc2lzZGIua3YudjEuUHV0T3BSZXN1bHRIABJDChVyZXNwb25zZV9kZWxldGVfcmFuZ2UYAyABKAsyIi5iYXNpc2RiLmt2LnYxLkRlbGV0ZVJhbmdlT3BSZXN1bHRIABI4Cg9yZXNwb25zZV9hdG9taWMYBCABKAsyHS5iYXNpc2RiLmt2LnYxLkF0b21pY09wUmVzdWx0SABCCgoIcmVzcG9uc2UiogEKClR4blJlcXVlc3QSJwoHY29tcGFyZRgBIAMoCzIWLmJhc2lzZGIua3YudjEuQ29tcGFyZRIiCgdzdWNjZXNzGAIgAygLMhEuYmFzaXNkYi5rdi52MS5PcBIiCgdmYWlsdXJlGAMgAygLMhEuYmFzaXNkYi5rdi52MS5PcBIRCgljbGllbnRfaWQYBCABKAQSEAoIc2VxdWVuY2UYBSABKAQiXgoLVHhuUmVzcG9uc2USEAoIcmV2aXNpb24YASABKAQSEQoJc3VjY2VlZGVkGAIgASgIEioKCXJlc3BvbnNlcxgDIAMoCzIXLmJhc2lzZGIua3YudjEuT3BSZXN1bHQiRgoMV2F0Y2hSZXF1ZXN0EgsKA2tleRgBIAEoDBIRCglyYW5nZV9lbmQYAiABKAwSFgoOc3RhcnRfcmV2aXNpb24YAyABKAQikgEKBUV2ZW50EiwKBHR5cGUYASABKA4yHi5iYXNpc2RiLmt2LnYxLkV2ZW50LkV2ZW50VHlwZRIjCgJrdhgCIAEoCzIXLmJhc2lzZGIua3YudjEuS2V5VmFsdWUiNgoJRXZlbnRUeXBlEhIKDkVWRU5UX1RZUEVfUFVUEAASFQoRRVZFTlRfVFlQRV9ERUxFVEUQASJHCg1XYXRjaFJlc3BvbnNlEhAKCHJldmlzaW9uGAEgASgEEiQKBmV2ZW50cxgCIAMoCzIULmJhc2lzZGIua3YudjEuRXZlbnQiNAoOQ29tcGFjdFJlcXVlc3QSEAoIcmV2aXNpb24YASABKAQSEAoIcmFuZ2VfaWQYAiABKAQiIwoPQ29tcGFjdFJlc3BvbnNlEhAKCHJldmlzaW9uGAEgASgEIj8KCU5vdExlYWRlchIMCgRzbG90GAEgASgEEhIKCmNsaWVudF91cmwYAiABKAkSEAoIcmFuZ2VfaWQYAyABKAQiHwoKQ3Jvc3NSYW5nZRIRCglyYW5nZV9pZHMYASADKAQiNAoGS2V5UmVmEg4KBnByZWZpeBgBIAEoDBIKCgJvcBgCIAEoDRIOCgZvZmZzZXQYAyABKBIiQAoJSnNvbkNoZWNrEg0KBWZpZWxkGAEgASgJEg0KBXZhbHVlGAIgASgMEhUKDWFsbG93X21pc3NpbmcYAyABKAgioQEKCkpzb25VcGRhdGUSKAoGY2hlY2tzGAEgAygLMhguYmFzaXNkYi5rdi52MS5Kc29uQ2hlY2sSDwoHY291bnRlchgCIAEoCRINCgVkZWx0YRgDIAEoBBIPCgdtYXhpbXVtGAQgASgJEg0KBWZsb29yGAUgASgEEgsKA3NldBgGIAEoDBISCgVsaW1pdBgHIAEoBEgAiAEBQggKBl9saW1pdCIkCgpWYWx1ZVBhdGNoEgoKAm9wGAEgASgNEgoKAmF0GAIgASgNIhEKD0pzb25HdWFyZEZhaWxlZDLqBgoJS3ZTZXJ2aWNlEmAKD1JlZ2lzdGVyU2Vzc2lvbhIlLmJhc2lzZGIua3YudjEuUmVnaXN0ZXJTZXNzaW9uUmVxdWVzdBomLmJhc2lzZGIua3YudjEuUmVnaXN0ZXJTZXNzaW9uUmVzcG9uc2USPwoESGVhZBIaLmJhc2lzZGIua3YudjEuSGVhZFJlcXVlc3QaGy5iYXNpc2RiLmt2LnYxLkhlYWRSZXNwb25zZRI8CgNHZXQSGS5iYXNpc2RiLmt2LnYxLkdldFJlcXVlc3QaGi5iYXNpc2RiLmt2LnYxLkdldFJlc3BvbnNlEjwKA1B1dBIZLmJhc2lzZGIua3YudjEuUHV0UmVxdWVzdBoaLmJhc2lzZGIua3YudjEuUHV0UmVzcG9uc2USRQoGRGVsZXRlEhwuYmFzaXNkYi5rdi52MS5EZWxldGVSZXF1ZXN0Gh0uYmFzaXNkYi5rdi52MS5EZWxldGVSZXNwb25zZRJFCgZTdGF0dXMSHC5iYXNpc2RiLmt2LnYxLlN0YXR1c1JlcXVlc3QaHS5iYXNpc2RiLmt2LnYxLlN0YXR1c1Jlc3BvbnNlEl0KDkxpc3ROYW1lc3BhY2VzEiQuYmFzaXNkYi5rdi52MS5MaXN0TmFtZXNwYWNlc1JlcXVlc3QaJS5iYXNpc2RiLmt2LnYxLkxpc3ROYW1lc3BhY2VzUmVzcG9uc2USPwoETGlzdBIaLmJhc2lzZGIua3YudjEuTGlzdFJlcXVlc3QaGy5iYXNpc2RiLmt2LnYxLkxpc3RSZXNwb25zZRJCCgVSYW5nZRIbLmJhc2lzZGIua3YudjEuUmFuZ2VSZXF1ZXN0GhwuYmFzaXNkYi5rdi52MS5SYW5nZVJlc3BvbnNlEjwKA1R4bhIZLmJhc2lzZGIua3YudjEuVHhuUmVxdWVzdBoaLmJhc2lzZGIua3YudjEuVHhuUmVzcG9uc2USRAoFV2F0Y2gSGy5iYXNpc2RiLmt2LnYxLldhdGNoUmVxdWVzdBocLmJhc2lzZGIua3YudjEuV2F0Y2hSZXNwb25zZTABEkgKB0NvbXBhY3QSHS5iYXNpc2RiLmt2LnYxLkNvbXBhY3RSZXF1ZXN0Gh4uYmFzaXNkYi5rdi52MS5Db21wYWN0UmVzcG9uc2ViBnByb3RvMw", [file_basisdb_kv_v1_path, file_basisdb_kv_v1_value]);
 
 /**
  * @generated from message basisdb.kv.v1.RegisterSessionRequest
@@ -382,12 +386,40 @@ export type StatusResponse = Message<"basisdb.kv.v1.StatusResponse"> & {
   limitBytes: bigint;
 
   /**
-   * Every range this node hosts, in key order. The fields above describe
-   * the first.
+   * Every range this node hosts, in key order. The other fields but
+   * uptime_ms describe the first.
    *
    * @generated from field: repeated basisdb.kv.v1.RangeStatus ranges = 6;
    */
   ranges: RangeStatus[];
+
+  /**
+   * The log index of the last entry this node applied.
+   *
+   * @generated from field: uint64 applied_index = 7;
+   */
+  appliedIndex: bigint;
+
+  /**
+   * Reads below this revision are refused as compacted.
+   *
+   * @generated from field: uint64 compaction_watermark = 8;
+   */
+  compactionWatermark: bigint;
+
+  /**
+   * Snapshots this node installed from a leader since it started.
+   *
+   * @generated from field: uint64 snapshots_installed = 9;
+   */
+  snapshotsInstalled: bigint;
+
+  /**
+   * Milliseconds since this node process started serving.
+   *
+   * @generated from field: uint64 uptime_ms = 10;
+   */
+  uptimeMs: bigint;
 };
 
 /**
@@ -441,6 +473,27 @@ export type RangeStatus = Message<"basisdb.kv.v1.RangeStatus"> & {
    * @generated from field: uint64 store_bytes = 7;
    */
   storeBytes: bigint;
+
+  /**
+   * The log index of the last entry this node applied in the range.
+   *
+   * @generated from field: uint64 applied_index = 8;
+   */
+  appliedIndex: bigint;
+
+  /**
+   * Reads below this revision of the range are refused as compacted.
+   *
+   * @generated from field: uint64 compaction_watermark = 9;
+   */
+  compactionWatermark: bigint;
+
+  /**
+   * Snapshots of the range this node installed from a leader since it started.
+   *
+   * @generated from field: uint64 snapshots_installed = 10;
+   */
+  snapshotsInstalled: bigint;
 };
 
 /**
@@ -608,6 +661,13 @@ export type KeyValue = Message<"basisdb.kv.v1.KeyValue"> & {
    * @generated from field: uint64 version = 5;
    */
   version: bigint;
+
+  /**
+   * Set for document values. Byte values retain the existing value field.
+   *
+   * @generated from field: basisdb.kv.v1.TypedValue typed_value = 6;
+   */
+  typedValue?: TypedValue | undefined;
 };
 
 /**
@@ -725,6 +785,27 @@ export type PutOp = Message<"basisdb.kv.v1.PutOp"> & {
    * @generated from field: bool prev_kv = 3;
    */
   prevKv: boolean;
+
+  /**
+   * Mutually exclusive with a nonempty value.
+   *
+   * @generated from field: basisdb.kv.v1.TypedValue typed_value = 4;
+   */
+  typedValue?: TypedValue | undefined;
+
+  /**
+   * Mutually exclusive with a literal key.
+   *
+   * @generated from field: basisdb.kv.v1.KeyRef key_ref = 5;
+   */
+  keyRef?: KeyRef | undefined;
+
+  /**
+   * With key_ref and a byte value, write a prior JSON maximum at this offset.
+   *
+   * @generated from field: basisdb.kv.v1.ValuePatch value_patch = 6;
+   */
+  valuePatch?: ValuePatch | undefined;
 };
 
 /**
@@ -826,6 +907,11 @@ export type AtomicOp = Message<"basisdb.kv.v1.AtomicOp"> & {
    * @generated from field: bytes param = 3;
    */
   param: Uint8Array;
+
+  /**
+   * @generated from field: basisdb.kv.v1.JsonUpdate json_update = 4;
+   */
+  jsonUpdate?: JsonUpdate | undefined;
 };
 
 /**
@@ -871,6 +957,21 @@ export enum AtomicOp_Mutation {
    * @generated from enum value: MUTATION_APPEND_IF_FITS = 4;
    */
   APPEND_IF_FITS = 4,
+
+  /**
+   * Add an exact eight-byte little-endian unsigned param to an eight-byte
+   * counter (zero if missing). Overflow and invalid counters abort the Txn.
+   *
+   * @generated from enum value: MUTATION_ADD_U64_CHECKED = 5;
+   */
+  ADD_U64_CHECKED = 5,
+
+  /**
+   * Update an existing JSON object using json_update.
+   *
+   * @generated from enum value: MUTATION_UPDATE_JSON = 6;
+   */
+  UPDATE_JSON = 6,
 }
 
 /**
@@ -883,6 +984,19 @@ export const AtomicOp_MutationSchema: GenEnum<AtomicOp_Mutation> = /*@__PURE__*/
  * @generated from message basisdb.kv.v1.AtomicOpResult
  */
 export type AtomicOpResult = Message<"basisdb.kv.v1.AtomicOpResult"> & {
+  /**
+   * The new counter value, present only for MUTATION_ADD_U64_CHECKED.
+   *
+   * @generated from field: optional uint64 counter = 1;
+   */
+  counter?: bigint | undefined;
+
+  /**
+   * Present when a JSON update supplies a maximum field.
+   *
+   * @generated from field: optional uint64 maximum = 2;
+   */
+  maximum?: bigint | undefined;
 };
 
 /**
@@ -946,6 +1060,20 @@ export type Compare = Message<"basisdb.kv.v1.Compare"> & {
    * @generated from field: bytes range_end = 8;
    */
   rangeEnd: Uint8Array;
+
+  /**
+   * Only TARGET_VALUE accepts a path. An empty path selects the whole value.
+   *
+   * @generated from field: repeated basisdb.kv.v1.PathSegment path = 9;
+   */
+  path: PathSegment[];
+
+  /**
+   * A typed TARGET_VALUE operand, mutually exclusive with target_union.
+   *
+   * @generated from field: basisdb.kv.v1.TypedValue typed_value = 10;
+   */
+  typedValue?: TypedValue | undefined;
 };
 
 /**
@@ -1368,6 +1496,153 @@ export type CrossRange = Message<"basisdb.kv.v1.CrossRange"> & {
  */
 export const CrossRangeSchema: GenMessage<CrossRange> = /*@__PURE__*/
   messageDesc(file_basisdb_kv_v1_kv, 38);
+
+/**
+ * Append an eight-byte big-endian unsigned integer to prefix. The integer
+ * is the earlier checked add's result plus offset, with overflow rejected.
+ *
+ * @generated from message basisdb.kv.v1.KeyRef
+ */
+export type KeyRef = Message<"basisdb.kv.v1.KeyRef"> & {
+  /**
+   * @generated from field: bytes prefix = 1;
+   */
+  prefix: Uint8Array;
+
+  /**
+   * Zero-based index in the same transaction branch.
+   *
+   * @generated from field: uint32 op = 2;
+   */
+  op: number;
+
+  /**
+   * @generated from field: sint64 offset = 3;
+   */
+  offset: bigint;
+};
+
+/**
+ * Describes the message basisdb.kv.v1.KeyRef.
+ * Use `create(KeyRefSchema)` to create a new message.
+ */
+export const KeyRefSchema: GenMessage<KeyRef> = /*@__PURE__*/
+  messageDesc(file_basisdb_kv_v1_kv, 39);
+
+/**
+ * @generated from message basisdb.kv.v1.JsonCheck
+ */
+export type JsonCheck = Message<"basisdb.kv.v1.JsonCheck"> & {
+  /**
+   * @generated from field: string field = 1;
+   */
+  field: string;
+
+  /**
+   * @generated from field: bytes value = 2;
+   */
+  value: Uint8Array;
+
+  /**
+   * @generated from field: bool allow_missing = 3;
+   */
+  allowMissing: boolean;
+};
+
+/**
+ * Describes the message basisdb.kv.v1.JsonCheck.
+ * Use `create(JsonCheckSchema)` to create a new message.
+ */
+export const JsonCheckSchema: GenMessage<JsonCheck> = /*@__PURE__*/
+  messageDesc(file_basisdb_kv_v1_kv, 40);
+
+/**
+ * Check and update an existing byte value containing a JSON object.
+ *
+ * @generated from message basisdb.kv.v1.JsonUpdate
+ */
+export type JsonUpdate = Message<"basisdb.kv.v1.JsonUpdate"> & {
+  /**
+   * @generated from field: repeated basisdb.kv.v1.JsonCheck checks = 1;
+   */
+  checks: JsonCheck[];
+
+  /**
+   * @generated from field: string counter = 2;
+   */
+  counter: string;
+
+  /**
+   * @generated from field: uint64 delta = 3;
+   */
+  delta: bigint;
+
+  /**
+   * @generated from field: string maximum = 4;
+   */
+  maximum: string;
+
+  /**
+   * @generated from field: uint64 floor = 5;
+   */
+  floor: bigint;
+
+  /**
+   * A JSON object of literal fields to set, disjoint from computed fields.
+   *
+   * @generated from field: bytes set = 6;
+   */
+  set: Uint8Array;
+
+  /**
+   * @generated from field: optional uint64 limit = 7;
+   */
+  limit?: bigint | undefined;
+};
+
+/**
+ * Describes the message basisdb.kv.v1.JsonUpdate.
+ * Use `create(JsonUpdateSchema)` to create a new message.
+ */
+export const JsonUpdateSchema: GenMessage<JsonUpdate> = /*@__PURE__*/
+  messageDesc(file_basisdb_kv_v1_kv, 41);
+
+/**
+ * @generated from message basisdb.kv.v1.ValuePatch
+ */
+export type ValuePatch = Message<"basisdb.kv.v1.ValuePatch"> & {
+  /**
+   * @generated from field: uint32 op = 1;
+   */
+  op: number;
+
+  /**
+   * @generated from field: uint32 at = 2;
+   */
+  at: number;
+};
+
+/**
+ * Describes the message basisdb.kv.v1.ValuePatch.
+ * Use `create(ValuePatchSchema)` to create a new message.
+ */
+export const ValuePatchSchema: GenMessage<ValuePatch> = /*@__PURE__*/
+  messageDesc(file_basisdb_kv_v1_kv, 42);
+
+/**
+ * An existing-object check failed, before the transaction wrote anything.
+ *
+ * @generated from message basisdb.kv.v1.JsonGuardFailed
+ */
+export type JsonGuardFailed = Message<"basisdb.kv.v1.JsonGuardFailed"> & {
+};
+
+/**
+ * Describes the message basisdb.kv.v1.JsonGuardFailed.
+ * Use `create(JsonGuardFailedSchema)` to create a new message.
+ */
+export const JsonGuardFailedSchema: GenMessage<JsonGuardFailed> = /*@__PURE__*/
+  messageDesc(file_basisdb_kv_v1_kv, 43);
 
 /**
  * KvService is BasisDB's first implemented source dialect. The target

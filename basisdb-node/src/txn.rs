@@ -12,8 +12,11 @@
 
 use std::ops::Bound;
 
+use basisdb_mvcc::json_update::{JsonCheck, JsonMaximum, JsonUpdate};
+use basisdb_mvcc::txn::{ValuePatch, check_refs};
 use basisdb_mvcc::{
-    Compare, CompareResult, KeyRange, MAX_VALUE_BYTES, Mutation, Op, Response, Target, Txn, Value,
+    Compare, CompareResult, KeyRange, KeyRef, MAX_VALUE_BYTES, Mutation, Op, Response, Target, Txn,
+    Value,
 };
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::compare::TargetUnion;
 use basisdb_proto::generated::basisdb::kv::v1::__buffa::oneof::op::Request;
@@ -22,19 +25,22 @@ use basisdb_proto::generated::basisdb::kv::v1::{
     AtomicOp, AtomicOpResult, Compare as WireCompare, DeleteRangeOpResult, Op as WireOp, OpResult,
     PutOpResult, TxnRequest, TxnResponse, atomic_op, compare,
 };
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
-use crate::command::{KvApplyResult, KvCommand, KvState, conflict_error, version_error};
+use crate::command::{KvApplyResult, KvCommand, KvState, conflict_error, storage_error};
+use crate::read_store::WriteStore;
 use crate::service::{KvApi, admit_puts};
 use crate::session::{MutationRequest, MutationResult};
 use crate::v1::{validate_mutation_request, validate_value};
+use crate::value::{path_of, value_of};
 use crate::versioned::{key_range, page_limit, range_response, validate_key, wire_key_value};
 
-/// Ops across both branches, and compares. With `MAX_TXN_BYTES`, the JSON
-/// of a transaction, about four bytes per byte, fits one 2 MiB Raft message;
-/// `propose` refuses the rare one that would not.
+/// Ops across both branches, and compares. With `MAX_TXN_BYTES`, the
+/// encoded entry of any transaction fits one Raft message, and `propose`
+/// refuses any entry that would not.
 pub(crate) const MAX_TXN_OPS: usize = 1024;
 /// Key, range end and value bytes across the compares and both branches.
 pub(crate) const MAX_TXN_BYTES: usize = 256 * 1024;
@@ -49,11 +55,23 @@ pub(crate) struct TxnCommand {
 }
 
 impl TxnCommand {
+    /// SQL reads only the commit decision. Empty report vectors suppress
+    /// per-operation response construction without changing the applied ops.
+    pub(crate) fn write(txn: Txn) -> Self {
+        Self { txn, success: Vec::new(), failure: Vec::new() }
+    }
+
     /// Every key the transaction compares, reads or writes, as ranges.
     fn key_ranges(&self) -> Vec<KeyRange> {
         let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {
-            Op::Put { key, .. } | Op::Atomic { key, .. } => {
+            Op::Put { key, .. }
+            | Op::Atomic { key, .. }
+            | Op::CounterAdd { key, .. }
+            | Op::JsonUpdate { key, .. } => {
                 (Bound::Included(key.clone()), Bound::Included(key.clone()))
+            }
+            Op::PutRef { key, .. } | Op::PutRefPatched { key, .. } => {
+                (Bound::Included(key.encode(0)), Bound::Included(key.encode(u64::MAX)))
             }
             Op::DeleteRange { keys } | Op::Range { keys, .. } => keys.clone(),
         });
@@ -101,9 +119,13 @@ pub(crate) fn admit(request: &TxnRequest) -> Result<(TxnCommand, usize), Connect
         .flatten()
         .map(|op| match op {
             Op::Put { key, value } => key.len() + value.payload_bytes(),
-            // The value an append grows is unknown until apply, so it counts as the largest.
-            Op::Atomic { key, mutation: Mutation::AppendIfFits, .. } => key.len() + MAX_VALUE_BYTES,
+            // These results are sized at apply, so charge for the largest value.
+            Op::Atomic { key, mutation: Mutation::AppendIfFits, .. }
+            | Op::JsonUpdate { key, .. } => key.len() + MAX_VALUE_BYTES,
             Op::Atomic { key, param, .. } => key.len() + param.len(),
+            Op::CounterAdd { key, .. } => key.len() + 8,
+            Op::PutRef { key, value } => key.prefix.len() + 8 + value.payload_bytes(),
+            Op::PutRefPatched { key, bytes, .. } => key.prefix.len() + 8 + bytes.len(),
             Op::DeleteRange { .. } | Op::Range { .. } => 0,
         })
         .sum();
@@ -122,7 +144,21 @@ fn compare_of(wire: &WireCompare, bytes: &mut usize) -> Result<Compare, ConnectE
         None => return Err(ConnectError::invalid_argument("compare result is unknown")),
     };
     // As in etcd, a missing target value compares as zero, or as no bytes.
+    let path = path_of(&wire.path, bytes)?;
+    if (!path.is_empty() || wire.typed_value.is_set())
+        && wire.target.as_known() != Some(compare::Target::TARGET_VALUE)
+    {
+        return Err(ConnectError::invalid_argument(
+            "only value compares accept a path or typed operand",
+        ));
+    }
     let target = match (wire.target.as_known(), &wire.target_union) {
+        (Some(compare::Target::TARGET_VALUE), None) if wire.typed_value.is_set() => {
+            Target::Value(value_of(&wire.typed_value, bytes)?)
+        }
+        (_, Some(_)) if wire.typed_value.is_set() => {
+            return Err(ConnectError::invalid_argument("compare has both byte and typed operands"));
+        }
         (Some(compare::Target::TARGET_VERSION), None) => Target::Version(0),
         (Some(compare::Target::TARGET_VERSION), Some(TargetUnion::Version(version))) => {
             Target::Version(*version)
@@ -147,30 +183,79 @@ fn compare_of(wire: &WireCompare, bytes: &mut usize) -> Result<Compare, ConnectE
             ));
         }
     };
+    let target = match target {
+        Target::Value(value) if !path.is_empty() => Target::Field { path, value },
+        target => target,
+    };
     Ok(Compare { keys, target, result })
 }
 
 fn branch(wire: &[WireOp], bytes: &mut usize) -> Result<(Vec<Op>, Vec<Report>), ConnectError> {
-    wire.iter()
-        .map(|op| op_of(op, bytes))
-        .collect::<Result<Vec<_>, _>>()
-        .map(|ops| ops.into_iter().unzip())
+    let (ops, reports): (Vec<_>, Vec<_>) =
+        wire.iter().map(|op| op_of(op, bytes)).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    check_refs(&ops).map_err(|error| conflict_error(&error))?;
+    Ok((ops, reports))
 }
 
 fn op_of(wire: &WireOp, bytes: &mut usize) -> Result<(Op, Report), ConnectError> {
     match &wire.request {
         Some(Request::RequestPut(put)) => {
-            validate_key(&put.key)?;
-            validate_value(&put.value)?;
-            *bytes += put.key.len() + put.value.len();
-            let op = Op::Put { key: put.key.clone(), value: Value::Bytes(put.value.clone()) };
+            let key_ref = if let Some(key) = put.key_ref.as_option() {
+                if !put.key.is_empty() {
+                    return Err(ConnectError::invalid_argument(
+                        "put has both a literal key and a key reference",
+                    ));
+                }
+                let key = KeyRef { prefix: key.prefix.clone(), op: key.op, offset: key.offset };
+                if key.prefix.len() > crate::versioned::MAX_STORE_KEY_BYTES - 8 {
+                    return Err(ConnectError::invalid_argument(
+                        "computed key exceeds the key size limit",
+                    ));
+                }
+                // Include the expanded suffix and space for the reference's wire fields.
+                *bytes += key.prefix.len() + 8 + 12;
+                Some(key)
+            } else {
+                validate_key(&put.key)?;
+                *bytes += put.key.len();
+                None
+            };
+            let value = if put.typed_value.is_set() {
+                if !put.value.is_empty() {
+                    return Err(ConnectError::invalid_argument(
+                        "put has both byte and typed values",
+                    ));
+                }
+                value_of(&put.typed_value, bytes)?
+            } else {
+                validate_value(&put.value)?;
+                *bytes += put.value.len();
+                Value::Bytes(put.value.clone())
+            };
+            let op = match (key_ref, put.value_patch.as_option(), value) {
+                (Some(key), Some(patch), Value::Bytes(value)) => {
+                    *bytes += 12;
+                    Op::PutRefPatched {
+                        key,
+                        bytes: value,
+                        patch: ValuePatch { op: patch.op, at: patch.at },
+                    }
+                }
+                (_, Some(_), _) => {
+                    return Err(ConnectError::invalid_argument(
+                        "value patch needs a referenced key and byte value",
+                    ));
+                }
+                (Some(key), None, value) => Op::PutRef { key, value },
+                (None, None, value) => Op::Put { key: put.key.clone(), value },
+            };
             Ok((op, Report { prev_kv: put.prev_kv, ..Report::default() }))
         }
         Some(Request::RequestAtomic(atomic)) => {
             validate_key(&atomic.key)?;
             validate_value(&atomic.param)?;
             *bytes += atomic.key.len() + atomic.param.len();
-            Ok((atomic_of(atomic)?, Report::default()))
+            Ok((atomic_of(atomic, bytes)?, Report::default()))
         }
         Some(Request::RequestDeleteRange(delete)) => {
             *bytes += delete.key.len() + delete.range_end.len();
@@ -196,17 +281,77 @@ fn op_of(wire: &WireOp, bytes: &mut usize) -> Result<(Op, Report), ConnectError>
     }
 }
 
-fn atomic_of(wire: &AtomicOp) -> Result<Op, ConnectError> {
+fn atomic_of(wire: &AtomicOp, bytes: &mut usize) -> Result<Op, ConnectError> {
+    if let Some(update) = wire.json_update.as_option() {
+        if wire.mutation.as_known() != Some(atomic_op::Mutation::MUTATION_UPDATE_JSON)
+            || !wire.param.is_empty()
+        {
+            return Err(ConnectError::invalid_argument(
+                "json_update requires the JSON mutation and no byte parameter",
+            ));
+        }
+        return json_update(wire.key.clone(), update, bytes);
+    }
     let mutation = match wire.mutation.as_known() {
+        Some(atomic_op::Mutation::MUTATION_ADD_U64_CHECKED) => {
+            let bytes = wire.param.as_slice().try_into().map_err(|_| {
+                ConnectError::invalid_argument("checked counter add needs an eight-byte parameter")
+            })?;
+            return Ok(Op::CounterAdd { key: wire.key.clone(), delta: u64::from_le_bytes(bytes) });
+        }
         Some(atomic_op::Mutation::MUTATION_ADD) => Mutation::Add,
         Some(atomic_op::Mutation::MUTATION_MAX) => Mutation::Max,
         Some(atomic_op::Mutation::MUTATION_MIN) => Mutation::Min,
         Some(atomic_op::Mutation::MUTATION_APPEND_IF_FITS) => Mutation::AppendIfFits,
-        Some(atomic_op::Mutation::MUTATION_UNSPECIFIED) | None => {
+        Some(
+            atomic_op::Mutation::MUTATION_UNSPECIFIED | atomic_op::Mutation::MUTATION_UPDATE_JSON,
+        )
+        | None => {
             return Err(ConnectError::invalid_argument("an atomic op names no known mutation"));
         }
     };
     Ok(Op::Atomic { key: wire.key.clone(), mutation, param: wire.param.clone() })
+}
+
+fn json_update(
+    key: Vec<u8>,
+    wire: &basisdb_proto::generated::basisdb::kv::v1::JsonUpdate,
+    bytes: &mut usize,
+) -> Result<Op, ConnectError> {
+    if wire.checks.len() > 32 || (wire.maximum.is_empty() && wire.floor != 0) {
+        return Err(ConnectError::invalid_argument("invalid JSON update"));
+    }
+    *bytes += wire.counter.len() + wire.maximum.len() + wire.set.len() + 24;
+    let checks = wire
+        .checks
+        .iter()
+        .map(|check| {
+            *bytes += check.field.len() + check.value.len() + 8;
+            JsonCheck {
+                field: check.field.clone(),
+                value: check.value.clone(),
+                allow_missing: check.allow_missing,
+            }
+        })
+        .collect();
+    if *bytes > MAX_TXN_BYTES {
+        return Err(ConnectError::invalid_argument(
+            "JSON update exceeds the transaction byte limit",
+        ));
+    }
+    let update = JsonUpdate {
+        checks,
+        counter: wire.counter.clone(),
+        delta: wire.delta,
+        limit: wire.limit,
+        maximum: (!wire.maximum.is_empty())
+            .then(|| JsonMaximum { field: wire.maximum.clone(), floor: wire.floor }),
+        set: wire.set.clone(),
+    };
+    if !update.valid() {
+        return Err(ConnectError::invalid_argument("invalid JSON fields in update"));
+    }
+    Ok(Op::JsonUpdate { key, update })
 }
 
 impl KvApi {
@@ -229,12 +374,13 @@ impl KvApi {
 impl KvState {
     /// Apply a transaction at `index`. With a session, a retried sequence
     /// returns the first result.
-    pub(crate) fn apply_txn(
+    pub(crate) async fn apply_txn(
         &mut self,
         index: LogIndex,
         client_id: u64,
         sequence: u64,
         command: TxnCommand,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
         let request = (client_id != 0).then(|| MutationRequest::Txn(command.clone()));
         if let Some(request) = &request {
@@ -246,19 +392,34 @@ impl KvState {
             }
         }
         let TxnCommand { txn, success, failure } = command;
-        let before = self.store.applied();
+        let store = self.read_store();
+        let before = store.applied();
         let previous =
             [previous_keys(&txn.success, &success), previous_keys(&txn.failure, &failure)];
-        let outcome = self.store.apply(index, txn).map_err(|conflict| conflict_error(&conflict))?;
+        let outcome = self.apply_operations(index, txn, writer).await?;
         let (reports, previous) =
             if outcome.succeeded { (success, &previous[0]) } else { (failure, &previous[1]) };
         let mut responses = Vec::with_capacity(reports.len());
         for ((response, report), keys) in outcome.responses.into_iter().zip(reports).zip(previous) {
-            let prev = match keys {
-                Some(keys) => self.store.scan(keys, before, usize::MAX).map_err(version_error)?.kvs,
+            let generated = match &response {
+                Response::PutRef(key) if report.prev_kv => {
+                    Some((Bound::Included(key.clone()), Bound::Included(key.clone())))
+                }
+                _ => None,
+            };
+            let prev = match keys.as_ref().or(generated.as_ref()) {
+                Some(keys) => {
+                    store
+                        .pin(before)
+                        .map_err(storage_error)?
+                        .scan(keys, usize::MAX)
+                        .await
+                        .map_err(storage_error)?
+                        .kvs
+                }
                 None => Vec::new(),
             };
-            responses.push(op_result(index, response, report, prev)?);
+            responses.push(op_result(index, response, report, prev));
         }
         self.changes.publish(outcome.events);
         let response = TxnResponse {
@@ -289,7 +450,7 @@ fn previous_keys(ops: &[Op], reports: &[Report]) -> Vec<Option<KeyRange>> {
                 Some((Bound::Included(key.clone()), Bound::Included(key.clone())))
             }
             Op::DeleteRange { keys } if report.prev_kv => Some(keys.clone()),
-            Op::Put { .. } | Op::Atomic { .. } | Op::DeleteRange { .. } | Op::Range { .. } => None,
+            _ => None,
         })
         .collect()
 }
@@ -299,14 +460,21 @@ fn op_result(
     response: Response,
     report: Report,
     previous: Vec<basisdb_mvcc::KeyValue>,
-) -> Result<OpResult, ConnectError> {
-    let mut previous =
-        previous.into_iter().map(|kv| wire_key_value(kv, false)).collect::<Result<Vec<_>, _>>()?;
+) -> OpResult {
+    let mut previous = previous.into_iter().map(|kv| wire_key_value(kv, false)).collect::<Vec<_>>();
     let response = match response {
-        Response::Put => {
+        Response::Put | Response::PutRef(_) => {
             WireResponse::from(PutOpResult { prev_kv: previous.pop().into(), ..Default::default() })
         }
         Response::Atomic => WireResponse::from(AtomicOpResult::default()),
+        Response::CounterAdd(counter) => {
+            WireResponse::from(AtomicOpResult { counter: Some(counter), ..Default::default() })
+        }
+        Response::JsonUpdate { counter, maximum } => WireResponse::from(AtomicOpResult {
+            counter: Some(counter),
+            maximum,
+            ..Default::default()
+        }),
         Response::DeleteRange { deleted } => WireResponse::from(DeleteRangeOpResult {
             deleted,
             prev_kvs: previous,
@@ -321,8 +489,8 @@ fn op_result(
                 count,
                 report.keys_only,
                 report.count_only,
-            )?)
+            ))
         }
     };
-    Ok(OpResult { response: Some(response), ..Default::default() })
+    OpResult { response: Some(response), ..Default::default() }
 }

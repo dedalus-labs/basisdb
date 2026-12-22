@@ -26,7 +26,10 @@
             [knossos.model :as model]
             [org.httpkit.client :as http])
   (:import (java.nio.charset StandardCharsets)
-           (java.util Base64))
+           (java.security KeyStore)
+           (java.security.cert CertificateFactory)
+           (javax.net.ssl SSLContext KeyManagerFactory TrustManagerFactory)
+           (java.util Arrays Base64))
   (:gen-class))
 
 (def dir "/opt/basisdb")
@@ -38,6 +41,8 @@
 (def pidfile (str dir "/basisdb.pid"))
 (def kv-service "basisdb.kv.v1.KvService")
 (def kv-namespace "jepsen")
+;; The prefix of every key the KV workload writes, which picks its range.
+(def kv-prefix (str kv-namespace "\u0000"))
 (def raft-key "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 ;; Fixed test tokens; the generated config holds only their SHA-256 digests.
 (def client-token "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
@@ -157,14 +162,45 @@
       {logfile     "basisdb.log"
        config-file "basisdb.toml"})))
 
+(def tls? (= "1" (System/getenv "BASISDB_TLS")))
+
+(def tls-context
+  (delay
+    (let [password (.toCharArray "test-only")
+          identity (KeyStore/getInstance "PKCS12")
+          roots (KeyStore/getInstance "PKCS12")
+          keys (KeyManagerFactory/getInstance (KeyManagerFactory/getDefaultAlgorithm))
+          trust (TrustManagerFactory/getInstance (TrustManagerFactory/getDefaultAlgorithm))
+          context (SSLContext/getInstance "TLS")]
+      (with-open [input (io/input-stream "/certs/client.p12")]
+        (.load identity input password))
+      (.load roots nil nil)
+      (with-open [input (io/input-stream "/certs/peer-ca.crt")]
+        (.setCertificateEntry roots "peer-ca"
+          (.generateCertificate (CertificateFactory/getInstance "X.509") input)))
+      (.init keys identity password)
+      (.init trust roots)
+      (.init context (.getKeyManagers keys) (.getTrustManagers trust) nil)
+      context)))
+
+(defn tls-options
+  [test node]
+  (when tls?
+    (let [engine (.createSSLEngine ^SSLContext @tls-context node (int (:client-port test)))
+          parameters (.getSSLParameters engine)]
+      (.setEndpointIdentificationAlgorithm parameters "HTTPS")
+      (.setSSLParameters engine parameters)
+      (.setUseClientMode engine true)
+      {:sslengine engine})))
+
 (defn rpc-url
   [test node method]
-  (str "http://" node ":" (:client-port test) "/" kv-service "/" method))
+  (str (if tls? "https://" "http://") node ":" (:client-port test) "/" kv-service "/" method))
 
 (defn rpc!
   [test node method body]
   (let [{:keys [status body error]} @(http/post (rpc-url test node method)
-                                                (merge rpc-timeouts
+                                                (merge rpc-timeouts (tls-options test node)
                                                        {:headers {"content-type"  "application/json"
                                                                   "authorization" (str "Bearer " client-token)}
                                                         :body    (json/generate-string body)}))
@@ -224,37 +260,54 @@
 (declare with-leader-retry!)
 
 (defn register-session!
-  [test leader]
-  (:clientId
-   (with-leader-retry! test leader
-     (fn [node]
-       (rpc! test node "RegisterSession" {})))))
+  "Registers a session in the range holding keys that start with prefix."
+  [test leader prefix]
+  (let [request {:key (.encodeToString (Base64/getEncoder)
+                                       (.getBytes ^String prefix StandardCharsets/UTF_8))}]
+    (:clientId
+     (with-leader-retry! test leader prefix
+       (fn [node]
+         (rpc! test node "RegisterSession" request))))))
 
 (defn status!
   [test node]
   (rpc! test node "Status" {}))
 
+(defn- range-mode
+  "Status reports half-open ranges ordered by their raw byte keys."
+  [status ^bytes key]
+  (let [decoder (Base64/getDecoder)]
+    (some (fn [{:keys [startKey endKey mode]}]
+            (let [start (.decode decoder ^String (or startKey ""))
+                  end   (.decode decoder ^String (or endKey ""))]
+              (when (and (not (pos? (Arrays/compareUnsigned start key)))
+                         (or (zero? (alength end))
+                             (neg? (Arrays/compareUnsigned key end))))
+                mode)))
+          (:ranges status))))
+
 (defn current-leader
-  [test]
-  (some (fn [node]
-          (try+
-            (when (= "leader" (:mode (status! test node)))
-              node)
-            (catch [:type ::rpc-error] _
-              nil)))
-        (:nodes test)))
+  [test ^String prefix]
+  (let [key (.getBytes prefix StandardCharsets/UTF_8)]
+    (some (fn [node]
+            (try+
+              (when (= "leader" (range-mode (status! test node) key))
+                node)
+              (catch [:type ::rpc-error] _
+                nil)))
+          (:nodes test))))
 
 (defn await-leader!
-  [test]
+  [test prefix]
   (loop [attempts 100]
-    (if-let [leader (current-leader test)]
+    (if-let [leader (current-leader test prefix)]
       leader
       (if (pos? attempts)
         (do
           (Thread/sleep 100)
           (recur (dec attempts)))
         (throw+ {:type    ::no-leader
-                 :message "no BasisDB Raft leader elected"})))))
+                 :message "no BasisDB Raft leader elected for the workload range"})))))
 
 (defn not-leader?
   "Whether e is a follower's refusal, which carries a NotLeader error detail."
@@ -300,9 +353,9 @@
        :example (first exceptions)})))
 
 (defn with-leader-retry!
-  [test leader f]
+  [test leader prefix f]
   (loop [attempts 20]
-    (let [node (or @leader (await-leader! test))
+    (let [node (or @leader (await-leader! test prefix))
           result (try+
                    {:type ::ok
                     :value (f node)}
@@ -310,7 +363,8 @@
                      {:type ::error
                       :error e}))]
       (if (= ::ok (:type result))
-        (:value result)
+        (do (reset! leader node)
+            (:value result))
         (let [error (:error result)]
           (if (and (pos? attempts) (recoverable-rpc-error? error))
             (do
@@ -320,7 +374,7 @@
 
 (defn get-value!
   [test leader k]
-  (with-leader-retry! test leader
+  (with-leader-retry! test leader kv-prefix
     (fn [node]
       (rpc! test node "Get" {:namespace kv-namespace
                              :key       (kv-key k)}))))
@@ -337,7 +391,7 @@
 (defn put-value!
   [test leader session sequence k value preconditions]
   (let [op-sequence (next-sequence! sequence)]
-    (with-leader-retry! test leader
+    (with-leader-retry! test leader kv-prefix
       (fn [node]
         (put-value-with-sequence! test node session op-sequence k value preconditions)))))
 
@@ -370,9 +424,9 @@
         (throw+ e)))))
 
 (defn ensure-session!
-  [test leader session]
+  [test leader session prefix]
   (or @session
-      (try+ (reset! session (register-session! test leader))
+      (try+ (reset! session (register-session! test leader prefix))
             (catch [:type ::no-leader] _ nil)
             (catch [:type ::rpc-error] e
               (if (recoverable-rpc-error? e) nil (throw+ e))))))
@@ -385,7 +439,7 @@
   (setup! [_ _test])
 
   (invoke! [_ test op]
-    (if-let [session (ensure-session! test leader session)]
+    (if-let [session (ensure-session! test leader session kv-prefix)]
       (try+
         (let [[k value] (:value op)]
           (case (:f op)
@@ -414,7 +468,7 @@
   []
   (nemesis/node-start-stopper
     (fn [test _nodes]
-      (current-leader test))
+      (current-leader test kv-prefix))
     (fn [test node]
       (db/kill! (:db test) test node)
       [:killed node])
@@ -466,14 +520,19 @@
                   (when nemesis-gen
                     (gen/sleep 5)))}))
 
+(def workloads
+  ;; Resolved when chosen: basisdb.append builds on this namespace's client.
+  {"register" kv-workload
+   "append"   #((requiring-resolve 'basisdb.append/workload) %)})
+
 (defn basisdb-test
   [opts]
   (when (and (:existing-cluster opts) (not= "none" (:nemesis-mode opts)))
     (throw+ {:type ::nemesis-needs-db :nemesis-mode (:nemesis-mode opts)}))
   (merge tests/noop-test
          opts
-         (kv-workload opts)
-         {:name            "basisdb"
+         ((workloads (:workload opts)) opts)
+         {:name            (str "basisdb-" (:workload opts))
           :pure-generators true
           :nemesis         (test-nemesis opts)}
          (when-not (:existing-cluster opts)
@@ -493,6 +552,9 @@
    [nil "--stagger SECONDS" "Average seconds between generated operations"
     :default 0.01
     :parse-fn parse-double]
+   [nil "--workload NAME" "Workload: register (Knossos) or append (Elle, strict serializable)"
+    :default "register"
+    :validate [workloads "must be register or append"]]
    [nil "--nemesis-mode NAME" "Nemesis mode: none or kill-leader"
     :default "none"]
    [nil "--nemesis-interval SECONDS" "Average seconds between nemesis operations"

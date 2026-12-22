@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use basisdb_core::{SharedString, fs};
 use basisdb_node::{
-    AdminToken, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey, Rollback, Slot,
-    StoreConfig, TokenDigest, raft_config,
+    AdminToken, Backend, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey,
+    RetentionPolicy, Rollback, Slot, StoreConfig, TokenDigest, raft_config,
 };
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ReadOnly;
@@ -35,6 +35,45 @@ struct ConfigFile {
     durability: DurabilitySection,
     // Optional only so a missing section can name both modes; there is no default.
     auth: Option<AuthSection>,
+    #[serde(default, skip_serializing_if = "TestingSection::is_default")]
+    testing: TestingSection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls: Option<TlsSection>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TlsSection {
+    certificate: std::path::PathBuf,
+    private_key: std::path::PathBuf,
+    peer_ca: std::path::PathBuf,
+    client_ca: std::path::PathBuf,
+}
+
+/// Limits that only a test moves from their defaults, to their extremes, so
+/// rare paths run often on the one code path.
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TestingSection {
+    /// Applied entries the watch feed holds before a lagging watcher reads the store.
+    #[serde(default = "default_watch_buffer")]
+    watch_buffer: usize,
+}
+
+impl TestingSection {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for TestingSection {
+    fn default() -> Self {
+        Self { watch_buffer: default_watch_buffer() }
+    }
+}
+
+fn default_watch_buffer() -> usize {
+    StoreConfig::default().watch_buffer
 }
 
 /// Who may call the client API and the SQL listener.
@@ -109,17 +148,77 @@ struct NodeSection {
     sql_port: Option<u16>,
 }
 
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BackendKind {
+    #[default]
+    Disk,
+    Memory,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StorageSection {
+    #[serde(default)]
+    backend: BackendKind,
     data_dir: String,
+    #[serde(alias = "run_store_dir")]
+    shared_dir: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefix_retention: Vec<PrefixRetention>,
     #[serde(default = "default_snapshot_entries")]
     snapshot_entries: u64,
+    /// Log entries kept behind each snapshot for followers to catch up from.
+    #[serde(default = "default_snapshot_catch_up_entries")]
+    snapshot_catch_up_entries: u64,
     /// Key and value bytes of every stored version, past which puts are refused.
     #[serde(default = "default_max_store_bytes")]
     max_store_bytes: u64,
     /// Revisions of history kept before automatic compaction discards it.
     #[serde(default = "default_retain_versions")]
     retain_versions: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrefixRetention {
+    prefix: String,
+    retention: String,
+    period: String,
+}
+
+impl PrefixRetention {
+    fn policy(self) -> Result<RetentionPolicy> {
+        let millis = |duration: &str| -> Result<u64> {
+            let split = duration.find(|c: char| !c.is_ascii_digit()).unwrap_or(duration.len());
+            let (count, unit) = duration.split_at(split);
+            let scale = match unit {
+                "ms" => 1,
+                "s" => 1000,
+                "m" => 60 * 1000,
+                "h" => 60 * 60 * 1000,
+                "d" => 24 * 60 * 60 * 1000,
+                "w" => 7 * 24 * 60 * 60 * 1000,
+                _ => return Err(miette::miette!("duration unit must be ms, s, m, h, d, or w")),
+            };
+            let millis = count
+                .parse::<u64>()
+                .into_diagnostic()?
+                .checked_mul(scale)
+                .ok_or_else(|| miette::miette!("retention duration overflows milliseconds"))?;
+            if millis == 0 {
+                return Err(miette::miette!(
+                    "retention durations must be at least one millisecond"
+                ));
+            }
+            Ok(millis)
+        };
+        Ok(RetentionPolicy {
+            prefix: self.prefix.into_bytes(),
+            retain_ms: millis(&self.retention)?,
+            period_ms: millis(&self.period)?,
+        })
+    }
 }
 
 fn default_max_store_bytes() -> u64 {
@@ -134,6 +233,13 @@ const DEFAULT_SNAPSHOT_ENTRIES: u64 = 8192;
 
 fn default_snapshot_entries() -> u64 {
     DEFAULT_SNAPSHOT_ENTRIES
+}
+
+/// Enough for a follower to ride out one snapshot install under steady writes.
+pub(crate) const DEFAULT_SNAPSHOT_CATCH_UP_ENTRIES: u64 = 5000;
+
+fn default_snapshot_catch_up_entries() -> u64 {
+    DEFAULT_SNAPSHOT_CATCH_UP_ENTRIES
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -162,11 +268,30 @@ pub(crate) fn load_node_config(path: &Path) -> Result<NodeConfig> {
     let contents = fs::read_to_string(path)
         .into_diagnostic()
         .with_context(|| format!("reading configuration from `{}`", path.display()))?;
-    parse_node_config(&contents).with_context(|| format!("parsing `{}`", path.display()))
+    parse_node_config_at(&contents, path.parent().unwrap_or(Path::new(".")))
+        .with_context(|| format!("parsing `{}`", path.display()))
 }
 
 fn parse_node_config(contents: &str) -> Result<NodeConfig> {
+    parse_node_config_at(contents, Path::new("."))
+}
+
+fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
     let config: ConfigFile = toml::from_str(contents).into_diagnostic()?;
+    let tls = config
+        .tls
+        .as_ref()
+        .map(|tls| {
+            basisdb_node::TlsConfig::load(
+                &base.join(&tls.certificate),
+                &base.join(&tls.private_key),
+                &base.join(&tls.peer_ca),
+                &base.join(&tls.client_ca),
+            )
+            .map(std::sync::Arc::new)
+            .map_err(|error| miette::miette!("{error:#}"))
+        })
+        .transpose()?;
     let slot = slot(config.node.id)?;
     let client_addr = resolve_peer_addr(&config.node.host, config.node.client_port)?;
     let raft_addr = resolve_peer_addr(&config.node.host, config.node.raft_port)?;
@@ -199,7 +324,27 @@ fn parse_node_config(contents: &str) -> Result<NodeConfig> {
     let (auth, admin_token) = auth(config.auth.as_ref(), binds.iter().flatten(), rollback)?;
     let durability = durability(&config, admin_token)?;
 
+    let retention: Vec<_> = config
+        .storage
+        .prefix_retention
+        .into_iter()
+        .map(PrefixRetention::policy)
+        .collect::<Result<_>>()?;
+    let backend = match (config.storage.backend, config.storage.shared_dir) {
+        (BackendKind::Disk, Some(root)) if root.as_os_str().is_empty() => {
+            return Err(miette::miette!("storage.shared_dir cannot be empty"));
+        }
+        (BackendKind::Disk, shared_checkpoints) => Backend::Disk { shared_checkpoints },
+        (BackendKind::Memory, Some(_)) => {
+            return Err(miette::miette!("storage.shared_dir requires the disk backend"));
+        }
+        (BackendKind::Memory, None) if !retention.is_empty() => {
+            return Err(miette::miette!("prefix retention requires the disk backend"));
+        }
+        (BackendKind::Memory, None) => Backend::Memory,
+    };
     Ok(NodeConfig {
+        tls,
         slot,
         listen,
         client_addr,
@@ -207,6 +352,8 @@ fn parse_node_config(contents: &str) -> Result<NodeConfig> {
         peers,
         client_peers,
         raft_key,
+        backend,
+        retention,
         storage: StorageOptions {
             name: SharedString::from("default"),
             data_dir: SharedString::from(config.storage.data_dir),
@@ -216,12 +363,14 @@ fn parse_node_config(contents: &str) -> Result<NodeConfig> {
         join: config.cluster.join,
         split_keys: config.cluster.split_keys.into_iter().map(String::into_bytes).collect(),
         snapshot_entries: config.storage.snapshot_entries,
+        snapshot_catch_up_entries: config.storage.snapshot_catch_up_entries,
         auth,
         sql_addr,
         snapshot_chunk_delay: Duration::ZERO,
         store: StoreConfig {
             max_bytes: config.storage.max_store_bytes,
             retain_versions: config.storage.retain_versions,
+            watch_buffer: config.testing.watch_buffer,
         },
     })
 }
@@ -346,8 +495,33 @@ fn resolve_peer_addr(host: &str, port: u16) -> Result<SocketAddr> {
 }
 
 #[cfg(test)]
+mod props;
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_partial_tls_configuration() {
+        let config = format!(
+            "{}\n[tls]\ncertificate = \"missing.pem\"\n",
+            include_str!("../../basisdb.example.toml")
+        );
+        assert!(parse_node_config(&config).is_err());
+    }
+
+    #[test]
+    fn resolve_tls_files_from_the_configuration_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.toml");
+        let contents = format!(
+            "{}\n[tls]\ncertificate = \"certificate.pem\"\nprivate_key = \"key.pem\"\npeer_ca = \"peers.pem\"\nclient_ca = \"clients.pem\"\n",
+            include_str!("../../basisdb.example.toml")
+        );
+        fs_err::write(&path, contents).unwrap();
+        let error = load_node_config(&path).unwrap_err();
+        let expected = dir.path().join("certificate.pem").display().to_string();
+        assert!(error.chain().any(|cause| cause.to_string().contains(&expected)), "{error:?}");
+    }
 
     #[test]
     fn invariant_startup_requires_a_configuration_file() {
@@ -363,6 +537,72 @@ mod tests {
 
         assert_eq!(config.slot, Slot(0));
         assert_eq!(config.peers.len(), 1);
+    }
+
+    #[test]
+    fn disk_is_default_and_memory_is_explicit() {
+        let example = include_str!("../../basisdb.example.toml");
+        let parse = |options: &str| {
+            parse_node_config(&example.replace("[storage]", &format!("[storage]\n{options}")))
+        };
+        assert_eq!(parse("").unwrap().backend, Backend::Disk { shared_checkpoints: None });
+        assert_eq!(parse("backend = \"disk\"").unwrap().backend, Backend::default());
+        assert_eq!(parse("backend = \"memory\"").unwrap().backend, Backend::Memory);
+        for key in ["shared_dir", "run_store_dir"] {
+            let config = parse(&format!("{key} = \"/shared\"")).unwrap();
+            assert_eq!(
+                config.backend,
+                Backend::Disk { shared_checkpoints: Some("/shared".into()) }
+            );
+        }
+        for invalid in [
+            "backend = \"ram\"",
+            "backend = \"shared\"",
+            "backend = \"lsm\"",
+            "shared_dir = \"/a\"\nrun_store_dir = \"/b\"",
+            "backed = \"memory\"",
+            "shared_dir = \"\"",
+            "backend = \"memory\"\nshared_dir = \"/shared\"",
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn parse_prefix_retention_durations() {
+        let example = include_str!("../../basisdb.example.toml");
+        let enabled = example
+            .replace("# shared_dir", "shared_dir")
+            .replace("# [[storage.prefix_retention]]", "[[storage.prefix_retention]]")
+            .replace("# prefix =", "prefix =")
+            .replace("# retention =", "retention =")
+            .replace("# period =", "period =");
+        let config = parse_node_config(&enabled).unwrap();
+        let [policy] = config.retention.as_slice() else { panic!("expected one policy") };
+        assert_eq!(policy.prefix, b"logs/");
+        assert_eq!(policy.retain_ms, 30 * 24 * 60 * 60 * 1000);
+        assert_eq!(policy.period_ms, 60 * 60 * 1000);
+        for (duration, expected) in [
+            ("1ms", 1),
+            ("2s", 2000),
+            ("3m", 180_000),
+            ("4h", 14_400_000),
+            ("5d", 432_000_000),
+            ("6w", 3_628_800_000),
+        ] {
+            let valid = enabled.replace("period = \"1h\"", &format!("period = \"{duration}\""));
+            assert_eq!(parse_node_config(&valid).unwrap().retention[0].period_ms, expected);
+        }
+        for duration in ["", "1", "-1h", "1month", "1.5h", "18446744073709551615w"] {
+            let invalid = enabled.replace("period = \"1h\"", &format!("period = \"{duration}\""));
+            assert!(parse_node_config(&invalid).is_err(), "accepted {duration}");
+        }
+        let zero = enabled.replace("period = \"1h\"", "period = \"0ms\"");
+        assert!(parse_node_config(&zero).is_err());
+        let local = enabled.replace("shared_dir =", "# shared_dir =");
+        assert_eq!(parse_node_config(&local).unwrap().backend, Backend::default());
+        let memory = local.replace("[storage]", "[storage]\nbackend = \"memory\"");
+        assert!(parse_node_config(&memory).is_err());
     }
 
     #[test]

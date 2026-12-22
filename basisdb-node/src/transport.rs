@@ -9,6 +9,7 @@
 //! transfer, so neither a large append nor a transfer delays heartbeats or votes.
 //! Every range on a node shares these streams, and each message names its range.
 
+mod queue;
 mod snapshot;
 
 use std::collections::BTreeMap;
@@ -25,31 +26,40 @@ use basisdb_proto::generated::basisdb::raft::v1::{
 };
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{
-    ConnectError, InboundStream, Limits, RequestContext, Response, Router as ConnectRouter,
-    ServiceResult,
+    ConnectError, ErrorCode, InboundStream, Limits, RequestContext, Response,
+    Router as ConnectRouter, ServiceResult,
 };
 use dedalus_raft::raft::{Message, Payload};
 use dedalus_raft::{NodeId, SnapshotOutcome};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use tokio::sync::{mpsc, watch};
+use thiserror::Error;
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::{Duration, Instant, sleep};
 use tracing::{debug, warn};
 
+use self::queue::{Queued, next_batch};
 use crate::RaftKey;
+use crate::auth::RaftSigner;
 use crate::incarnation::{MemberId, Slot};
 use crate::range::{RangeId, Ranges};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a peer may leave an HTTP/2 ping unanswered before its message stream is torn down.
 const RAFT_RPC_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_RAFT_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Keep the existing coalescing target. A larger append travels alone.
+const COALESCE_BYTES: usize = 2 * 1024 * 1024;
+/// An unresponsive peer must not retain a full queue of large commands.
+const QUEUED_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 /// Room in an `Envelope` for its signature and protobuf framing.
 const ENVELOPE_OVERHEAD_BYTES: usize = 1024;
-/// The largest command one message carries: base64 grows it by a third, and
-/// 64 KiB stays free for the message around it.
-pub(crate) const MAX_COMMAND_BYTES: usize = (MAX_RAFT_MESSAGE_BYTES - 64 * 1024) / 4 * 3;
+/// One command must fit its envelope even at the largest timestamp.
+/// The native batch is followed by two empty report vectors and wrapped
+/// with a command tag, zero client and sequence numbers and a timestamp.
+pub(crate) const MAX_COMMAND_BYTES: usize = basisdb_mvcc::txn::MAX_BATCH_BYTES + 32;
+/// Commands are base64 in the JSON payload. Reserve space for Raft fields.
+const MAX_RAFT_MESSAGE_BYTES: usize = MAX_COMMAND_BYTES.div_ceil(3) * 4 + 64 * 1024;
 pub(crate) const MAX_IN_FLIGHT_PER_PEER: usize = 16;
 /// Messages waiting for a peer's stream, as etcd bounds its stream channel.
 const MAX_QUEUED_MESSAGES: usize = 4096;
@@ -60,6 +70,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How a snapshot transfer to a follower ended.
 pub(crate) type SnapshotReport = (NodeId, SnapshotOutcome);
+/// Where a range takes the outcomes of its snapshot transfers.
+pub(crate) type Reporter = Box<dyn Fn(SnapshotReport) + Send + Sync>;
 
 /// One Raft message and the range whose group it belongs to.
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,20 +83,29 @@ pub(crate) struct RangeMessage {
 type RaftClient = RaftServiceClient<SharedHttp2Connection>;
 
 struct Peer {
+    capacity: Arc<Semaphore>,
     addr: SocketAddr,
+    /// Taken from the peer's own signed messages rather than from the log, a
+    /// snapshot or the config, so it routes messages but does not make the
+    /// slot known.
+    advertised: bool,
     /// Appends, in order. Dropping a sender ends its stream task.
-    appends: mpsc::Sender<RangeMessage>,
+    appends: mpsc::Sender<Queued>,
     /// Every other message, so none waits behind an append, as etcd's rafthttp streams `MsgApp` apart.
-    control: mpsc::Sender<RangeMessage>,
+    control: mpsc::Sender<Queued>,
 }
 
 /// Routes by slot, so a member's messages reach whichever incarnation serves its slot.
 pub(crate) struct PeerTransport {
     peers: RwLock<BTreeMap<Slot, Peer>>,
     key: RaftKey,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    /// This node's advertised Raft address, which every envelope and snapshot
+    /// header carries so a peer that has not learned it can still reply.
+    raft_addr: SocketAddr,
     snapshot_chunk_delay: Duration,
     /// Where each range's snapshot transfer outcomes go, for its runtime to report to Raft.
-    snapshot_reports: RwLock<BTreeMap<RangeId, mpsc::UnboundedSender<SnapshotReport>>>,
+    snapshot_reports: RwLock<BTreeMap<RangeId, Reporter>>,
     /// Messages dropped at a full peer queue since boot.
     dropped: AtomicU64,
     /// Messages dropped for a range this node does not host, since boot.
@@ -94,10 +115,17 @@ pub(crate) struct PeerTransport {
 }
 
 impl PeerTransport {
-    pub(crate) fn new(key: RaftKey, snapshot_chunk_delay: Duration) -> Self {
+    pub(crate) fn new(
+        key: RaftKey,
+        raft_addr: SocketAddr,
+        snapshot_chunk_delay: Duration,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> Self {
         Self {
             peers: RwLock::new(BTreeMap::new()),
             key,
+            tls,
+            raft_addr,
             snapshot_chunk_delay,
             snapshot_reports: RwLock::new(BTreeMap::new()),
             dropped: AtomicU64::new(0),
@@ -107,13 +135,11 @@ impl PeerTransport {
     }
 
     /// Where `range`'s snapshot transfer outcomes arrive.
-    pub(crate) fn register(&self, range: RangeId) -> mpsc::UnboundedReceiver<SnapshotReport> {
-        let (sender, receiver) = mpsc::unbounded_channel();
+    pub(crate) fn register(&self, range: RangeId, reporter: Reporter) {
         match self.snapshot_reports.write() {
-            Ok(mut reports) => reports.insert(range, sender),
+            Ok(mut reports) => reports.insert(range, reporter),
             Err(_poisoned) => std::process::abort(),
         };
-        receiver
     }
 
     fn report(&self, range: RangeId, report: SnapshotReport) {
@@ -121,26 +147,61 @@ impl PeerTransport {
             Ok(reports) => reports,
             Err(_poisoned) => std::process::abort(),
         };
-        // A runtime stops listening only once it has failed, when no report matters.
-        if let Some(sender) = reports.get(&range) {
-            let _ = sender.send(report);
+        if let Some(reporter) = reports.get(&range) {
+            reporter(report);
         }
+    }
+
+    /// Keep a late test replica unreachable, including from queued appends.
+    #[cfg(test)]
+    pub(crate) fn withhold_route(&self, slot: Slot) {
+        write_peers(&self.peers).remove(&slot);
     }
 
     /// Route messages for `slot` to `addr` over fresh streams, replacing any earlier
     /// ones, so a member that rejoins at the same address is never sent down a
     /// connection to the process it replaced.
     pub(crate) fn add(&self, slot: Slot, addr: SocketAddr) {
-        let (appends, outbox) = mpsc::channel(MAX_QUEUED_MESSAGES);
-        tokio::spawn(stream_messages(addr, self.key.clone(), outbox));
-        let (control, outbox) = mpsc::channel(MAX_QUEUED_MESSAGES);
-        tokio::spawn(stream_messages(addr, self.key.clone(), outbox));
-        let peer = Peer { addr, appends, control };
+        let peer = self.connect(addr, false);
         write_peers(&self.peers).insert(slot, peer);
     }
 
+    /// Route `slot` to `addr`, the address its own signed message advertised,
+    /// while nothing else routes it. A slot the log, a snapshot or the config
+    /// routed keeps that route, and the next `add` replaces this one.
+    pub(crate) fn route_reply(&self, slot: Slot, addr: SocketAddr) {
+        let routed = |peer: Option<&Peer>| peer.is_some_and(|p| !p.advertised || p.addr == addr);
+        if routed(read_peers(&self.peers).get(&slot)) {
+            return;
+        }
+        let mut peers = write_peers(&self.peers);
+        if !routed(peers.get(&slot)) {
+            debug!(%slot, %addr, "routing replies to a peer at the address it advertised");
+            peers.insert(slot, self.connect(addr, true));
+        }
+    }
+
+    fn connect(&self, addr: SocketAddr, advertised: bool) -> Peer {
+        let (appends, outbox) = mpsc::channel(MAX_QUEUED_MESSAGES);
+        tokio::spawn(stream_messages(addr, self.sealer(), outbox, self.tls.clone()));
+        let (control, outbox) = mpsc::channel(MAX_QUEUED_MESSAGES);
+        tokio::spawn(stream_messages(addr, self.sealer(), outbox, self.tls.clone()));
+        Peer {
+            addr,
+            advertised,
+            appends,
+            control,
+            capacity: Arc::new(Semaphore::new(QUEUED_COMMAND_BYTES)),
+        }
+    }
+
+    fn sealer(&self) -> Sealer {
+        Sealer { key: self.key.clone(), raft_addr: self.raft_addr }
+    }
+
+    /// Whether the log, a snapshot or the config routes the slot of `id`.
     pub(crate) fn contains(&self, id: NodeId) -> bool {
-        read_peers(&self.peers).contains_key(&MemberId::from(id).slot())
+        read_peers(&self.peers).get(&MemberId::from(id).slot()).is_some_and(|peer| !peer.advertised)
     }
 
     /// Queue without waiting; Raft treats a dropped message as loss and retries.
@@ -151,11 +212,7 @@ impl PeerTransport {
             warn!(to = to.0, "dropping Raft message for a node with no known address");
             return;
         };
-        let lane = match message.payload {
-            Payload::AppendRequest(_) => &peer.appends,
-            _ => &peer.control,
-        };
-        if lane.try_send(RangeMessage { range, message }).is_err() {
+        if !peer.enqueue(RangeMessage { range, message }) {
             let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             debug!(to = to.0, dropped, "dropping Raft message at a full peer queue");
         }
@@ -186,21 +243,29 @@ fn write_peers(peers: &RwLock<BTreeMap<Slot, Peer>>) -> RwLockWriteGuard<'_, BTr
 }
 
 /// A client over one HTTP/2 connection, dialed on its first call.
-fn client(addr: SocketAddr, keep_alive_timeout: Duration) -> RaftClient {
-    let uri = peer_uri(addr);
-    let connection = Http2Connection::builder()
+fn client(
+    addr: SocketAddr,
+    keep_alive_timeout: Duration,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) -> RaftClient {
+    let uri = peer_uri(addr, tls.is_some());
+    let builder = Http2Connection::builder()
         .tcp_connect_timeout(CONNECT_TIMEOUT)
         .establishment_timeout(CONNECT_TIMEOUT)
         .keep_alive_interval(RAFT_RPC_TIMEOUT)
         .keep_alive_timeout(keep_alive_timeout)
-        .keep_alive_while_idle(true)
-        .lazy_plaintext(uri.clone())
-        .shared(CALLS_PER_CONNECTION);
+        .keep_alive_while_idle(true);
+    let connection = match tls {
+        Some(tls) => builder.lazy_tls(uri.clone(), tls),
+        None => builder.lazy_plaintext(uri.clone()),
+    }
+    .shared(CALLS_PER_CONNECTION);
     RaftServiceClient::new(connection, ClientConfig::new(uri))
 }
 
-fn peer_uri(addr: SocketAddr) -> Uri {
-    match format!("http://{addr}").parse() {
+fn peer_uri(addr: SocketAddr, tls: bool) -> Uri {
+    let scheme = if tls { "https" } else { "http" };
+    match format!("{scheme}://{addr}").parse() {
         Ok(uri) => uri,
         // Every socket address prints as a valid URI authority.
         Err(_) => std::process::abort(),
@@ -209,11 +274,18 @@ fn peer_uri(addr: SocketAddr) -> Uri {
 
 /// Keep one `Stream` call open to `addr`, reconnecting with backoff, until the queue closes.
 /// Each attempt dials afresh, so a broken connection is never reused.
-async fn stream_messages(addr: SocketAddr, key: RaftKey, mut outbox: mpsc::Receiver<RangeMessage>) {
+async fn stream_messages(
+    addr: SocketAddr,
+    sealer: Sealer,
+    mut outbox: mpsc::Receiver<Queued>,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) {
     let mut backoff = MIN_BACKOFF;
     loop {
         let started = Instant::now();
-        let Err(error) = carry(&client(addr, RAFT_RPC_TIMEOUT), &key, &mut outbox).await else {
+        let Err(error) =
+            carry(&client(addr, RAFT_RPC_TIMEOUT, tls.clone()), &sealer, &mut outbox).await
+        else {
             return;
         };
         warn!(error = %format!("{error:#}"), %addr, "Raft message stream to a peer ended");
@@ -231,20 +303,26 @@ async fn stream_messages(addr: SocketAddr, key: RaftKey, mut outbox: mpsc::Recei
 /// fail when either side ends the call first.
 async fn carry(
     client: &RaftClient,
-    key: &RaftKey,
-    outbox: &mut mpsc::Receiver<RangeMessage>,
+    sealer: &Sealer,
+    outbox: &mut mpsc::Receiver<Queued>,
 ) -> Result<()> {
     let mut held = None;
     // Dial only once there is something to send, so a node never dials itself.
-    let Some(mut batch) = next_batch(outbox, &mut held).await else {
+    let Some(mut batch) = next_batch(outbox, &mut held).await? else {
         return Ok(());
     };
     let (frames, mut body) = mpsc::channel::<Envelope>(1);
     let call = client.stream(futures_util::stream::poll_fn(move |cx| body.poll_recv(cx)));
     let pump = async {
         loop {
-            frames.send(seal(key, &batch)?).await.context("the request body closed")?;
-            let Some(next) = next_batch(outbox, &mut held).await else {
+            let frame = if batch.len() == 1 && batch[0].get().len() > COALESCE_BYTES {
+                let sealer = sealer.clone();
+                tokio::task::spawn_blocking(move || sealer.seal(&batch)).await??
+            } else {
+                sealer.seal(&batch)?
+            };
+            frames.send(frame).await.context("the request body closed")?;
+            let Some(next) = next_batch(outbox, &mut held).await? else {
                 return Ok(());
             };
             batch = next;
@@ -259,66 +337,71 @@ async fn carry(
     }
 }
 
-/// Wait for one message, then take whatever else is queued that fits one envelope.
-/// A message that does not fit waits in `held` for the next envelope.
-async fn next_batch(
-    outbox: &mut mpsc::Receiver<RangeMessage>,
-    held: &mut Option<Box<RawValue>>,
-) -> Option<Vec<Box<RawValue>>> {
-    let mut batch = Vec::from_iter(held.take());
-    while batch.is_empty() {
-        batch.extend(encode(&outbox.recv().await?));
+/// What a node signs its envelopes with and advertises in them.
+#[derive(Clone)]
+struct Sealer {
+    key: RaftKey,
+    raft_addr: SocketAddr,
+}
+
+impl Sealer {
+    fn seal(&self, batch: &[Box<RawValue>]) -> Result<Envelope> {
+        let messages = serde_json::to_vec(batch).context("encoding Raft messages")?;
+        let sender_raft_addr = self.raft_addr.to_string();
+        let mut signer = self.key.signer().context("signing Raft messages")?;
+        sign_envelope(&mut signer, &sender_raft_addr, &messages);
+        let signature = signer.finish();
+        Ok(Envelope { messages, signature, sender_raft_addr, ..Default::default() })
     }
-    // A JSON array's brackets, then each element and its comma.
-    let mut len = 1 + batch.iter().map(|message| message.get().len() + 1).sum::<usize>();
-    while let Ok(message) = outbox.try_recv() {
-        let Some(encoded) = encode(&message) else {
-            continue;
+}
+
+/// The address, then a newline no address contains, then the messages, so
+/// neither can be moved into the other under one signature.
+fn sign_envelope(signer: &mut RaftSigner, sender_raft_addr: &str, messages: &[u8]) {
+    signer.update(sender_raft_addr.as_bytes());
+    signer.update(b"\n");
+    signer.update(messages);
+}
+
+#[derive(Debug, Error)]
+enum EnvelopeError {
+    #[error("invalid Raft signature")]
+    Signature,
+    #[error("sender_raft_addr {addr:?} is not an IP address and port")]
+    SenderAddress { addr: String },
+    #[error("invalid Raft messages")]
+    Messages(#[source] serde_json::Error),
+}
+
+impl From<EnvelopeError> for ConnectError {
+    fn from(error: EnvelopeError) -> Self {
+        let code = match &error {
+            EnvelopeError::Signature => ErrorCode::Unauthenticated,
+            EnvelopeError::SenderAddress { .. } | EnvelopeError::Messages(_) => {
+                ErrorCode::InvalidArgument
+            }
         };
-        len += encoded.get().len() + 1;
-        if len > MAX_RAFT_MESSAGE_BYTES {
-            *held = Some(encoded);
-            break;
-        }
-        batch.push(encoded);
+        Self::new(code, format!("{:#}", anyhow::Error::new(error)))
     }
-    Some(batch)
 }
 
-fn encode(message: &RangeMessage) -> Option<Box<RawValue>> {
-    let encoded = match serde_json::value::to_raw_value(message) {
-        Ok(encoded) => encoded,
-        Err(error) => {
-            warn!(%error, to = message.message.to.0, "failed to encode Raft message");
-            return None;
-        }
-    };
-    if encoded.get().len() + 2 > MAX_RAFT_MESSAGE_BYTES {
-        warn!(
-            to = message.message.to.0,
-            "dropping Raft message over the {MAX_RAFT_MESSAGE_BYTES}-byte limit"
-        );
-        return None;
-    }
-    Some(encoded)
-}
-
-fn seal(key: &RaftKey, batch: &[Box<RawValue>]) -> Result<Envelope> {
-    let messages = serde_json::to_vec(batch).context("encoding Raft messages")?;
-    let signature = key.signature(&messages).context("signing Raft messages")?;
-    Ok(Envelope { messages, signature, ..Default::default() })
-}
-
-/// Verify an envelope's signature, then decode the messages it carries.
+/// Verify an envelope's signature, then decode the sender's address and the
+/// messages it carries.
 fn open(
     envelope: &EnvelopeView<'_>,
-    verify: impl FnOnce(&[u8], &str) -> bool,
-) -> Result<Vec<RangeMessage>, ConnectError> {
-    if !verify(envelope.messages, envelope.signature) {
-        return Err(ConnectError::unauthenticated("invalid Raft signature"));
+    key: &RaftKey,
+) -> Result<(SocketAddr, Vec<RangeMessage>), EnvelopeError> {
+    let mut signer = key.signer().ok_or(EnvelopeError::Signature)?;
+    sign_envelope(&mut signer, envelope.sender_raft_addr, envelope.messages);
+    if !signer.verify(envelope.signature) {
+        return Err(EnvelopeError::Signature);
     }
-    serde_json::from_slice(envelope.messages)
-        .map_err(|error| ConnectError::invalid_argument(format!("invalid Raft messages: {error}")))
+    let sender = envelope
+        .sender_raft_addr
+        .parse()
+        .map_err(|_| EnvelopeError::SenderAddress { addr: envelope.sender_raft_addr.to_owned() })?;
+    let messages = serde_json::from_slice(envelope.messages).map_err(EnvelopeError::Messages)?;
+    Ok((sender, messages))
 }
 
 struct RaftServer {
@@ -336,8 +419,9 @@ pub(crate) fn raft_app(ranges: Arc<Ranges>) -> AxumRouter {
 }
 
 impl RaftServer {
-    async fn step(
+    fn step(
         &self,
+        sender: SocketAddr,
         RangeMessage { range, message }: RangeMessage,
     ) -> Result<(), ConnectError> {
         // The request is only valid beside the snapshot bytes it describes.
@@ -355,11 +439,11 @@ impl RaftServer {
         };
         // A stream carries messages for every incarnation of this slot, so one
         // for a retired incarnation is lost alone rather than ending the stream.
-        if let Err(error) = range.runtime.validate_message(&message) {
+        if let Err(error) = range.runtime.validate_message(&message, sender) {
             debug!(%error, from = message.from.0, "dropping invalid Raft message");
             return Ok(());
         }
-        range.runtime.step(message).await.map_err(|error| ConnectError::internal(error.to_string()))
+        range.runtime.step(message).map_err(|error| ConnectError::internal(error.to_string()))
     }
 }
 
@@ -384,10 +468,16 @@ impl RaftService for RaftServer {
                 return Response::ok(Ack::default());
             };
             let envelope = envelope?;
-            let messages =
-                open(envelope.view(), |body, signature| transport.key.verify(body, signature))?;
+            let (sender, messages) = if envelope.view().messages.len() > COALESCE_BYTES {
+                let key = transport.key.clone();
+                tokio::task::spawn_blocking(move || open(envelope.view(), &key))
+                    .await
+                    .map_err(|error| ConnectError::internal(error.to_string()))??
+            } else {
+                open(envelope.view(), &transport.key)?
+            };
             for message in messages {
-                self.step(message).await?;
+                self.step(sender, message)?;
             }
         }
     }

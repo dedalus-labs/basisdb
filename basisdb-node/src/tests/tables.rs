@@ -3,19 +3,18 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-use std::collections::BTreeSet;
-use std::time::Duration;
-
 use anyhow::{Result, bail};
-use basisdb_columnar::exec::execute;
-use basisdb_columnar::plan::Scalar;
 use basisdb_columnar::segment::Segment;
+use basisdb_mvcc::Value;
+use basisdb_sql::catalog::TableSchema;
+use basisdb_sql::kv::Kv;
 use basisdb_sql::serve::Catalog;
-use basisdb_sql::{SqlError, bind, lower, parse};
+use basisdb_sql::session::{Output, execute};
+use basisdb_sql::{SqlError, bind, parse};
 use tokio::sync::RwLock;
 
 use super::cluster::Cluster;
-use super::{request, wait_for_cluster_leader};
+use super::{request, until, wait_for_cluster_leader};
 use crate::ingest::MAX_INGEST_BYTES;
 use crate::range::RangeId;
 use crate::tables::{SEAL_ROWS, SegmentCache};
@@ -54,7 +53,6 @@ async fn invariant_ingested_rows_replicate_and_survive_snapshots() -> Result<()>
         ("docs", "{}\n[1]\n", "Line 2 is a JSON value but not an object."),
         ("Docs", "{}\n", "must match ^[a-z][a-z0-9_]{0,62}$"),
         ("docs", &"\n".repeat(MAX_INGEST_BYTES + 1), "1 MiB"),
-        ("docs", &format!("{{{}}}\n", "\t".repeat(MAX_INGEST_BYTES - 3)), "log entry"),
     ] {
         let path = format!("/v1/tables/{table}/ingest?client_id={client_id}&sequence=1");
         let (status, reply) = request(cluster.configs[0].client_addr, "POST", &path, body)?;
@@ -66,7 +64,9 @@ async fn invariant_ingested_rows_replicate_and_survive_snapshots() -> Result<()>
     assert_eq!(ROWS, sql_count(&*cluster.apis[leader], "docs").await?);
     let missing = parse("SELECT count(*) FROM missing")?;
     let tables = cluster.apis[leader].tables().await?;
-    let unknown = bind(&missing[0], &|table| tables.contains(table)).unwrap_err();
+    let unknown =
+        bind(&missing[0], &|table| tables.contains(table).then_some(TableSchema::Documents))
+            .unwrap_err();
     assert_eq!(("42P01", SqlError::UnknownTable("missing".into())), (unknown.sqlstate(), unknown));
 
     let follower = (0..3).find(|node| *node != leader).unwrap_or_default();
@@ -93,7 +93,7 @@ async fn invariant_ingested_rows_replicate_and_survive_snapshots() -> Result<()>
         bail!("the follower took no snapshot");
     };
     assert_eq!(Some(ROWS), restored.tables.get("docs").map(Vec::len));
-    let restored = RwLock::new(restored);
+    let restored = std::sync::Arc::new(RwLock::new(restored));
     let reopened = SegmentCache::new(cluster.configs[follower].for_range(RangeId(1)).tables_dir());
     let segments = reopened.scan("docs", &restored).await?;
     assert_eq!(ROWS, segments.iter().map(Segment::rows).sum::<usize>());
@@ -146,16 +146,14 @@ async fn invariant_retried_ingest_applies_once() -> Result<()> {
     Ok(())
 }
 
-/// `SELECT count(*)` on `table`, planned and run against the node's catalog.
-async fn sql_count(catalog: &impl Catalog, table: &str) -> Result<usize> {
+/// `SELECT count(*)` on `table`, run as the node's SQL listener runs it.
+async fn sql_count(db: &(impl Catalog + Kv), table: &str) -> Result<usize> {
     let statement = parse(&format!("SELECT count(*) FROM {table}"))?;
-    let tables: BTreeSet<String> = catalog.tables().await?;
-    let plan = lower(&bind(&statement[0], &|name| tables.contains(name))?)?;
-    let segments = catalog.scan(table).await?;
-    let result = execute(&plan, &segments)?;
-    match result.rows.as_slice() {
+    let output = execute(db, &statement[0]).await?;
+    let Output::Rows { rows, .. } = output else { bail!("count(*) returned {output:?}") };
+    match rows.as_slice() {
         [row] => match row.as_slice() {
-            [Scalar::Int(count)] => Ok(usize::try_from(*count)?),
+            [Value::Int(count)] => Ok(usize::try_from(*count)?),
             other => bail!("count(*) returned {other:?}"),
         },
         other => bail!("count(*) returned {} rows", other.len()),
@@ -206,12 +204,8 @@ async fn rows(cache: &SegmentCache, cluster: &Cluster, node: usize) -> Result<us
 }
 
 async fn wait_for_rows(cluster: &Cluster, node: usize) -> Result<()> {
-    for _ in 0..500 {
-        let applied = cluster.states[node].read().await.tables.get("docs").map_or(0, Vec::len);
-        if applied == ROWS {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    bail!("node {node} did not apply every ingested row")
+    until(&[&cluster.runtimes[node]], || async {
+        Ok(cluster.states[node].read().await.tables.get("docs").map_or(0, Vec::len) == ROWS)
+    })
+    .await
 }

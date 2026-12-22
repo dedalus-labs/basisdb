@@ -3,88 +3,98 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Taking and installing state-machine snapshots (dissertation chapter 5).
+//! The snapshot file, and snapshots a peer sends (dissertation chapter 5).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::Ordering;
 
-use dedalus_raft::raft::{Message, Persistent};
-use dedalus_raft::{NodeId, SnapshotMeta};
-use tokio::sync::MutexGuard;
-use tracing::info;
+use dedalus_raft::LogIndex;
+use dedalus_raft::raft::Message;
 
+use super::identity::lock_std;
+use super::inputs::{Input, Received};
 use super::{RaftRuntime, RuntimeError};
-use crate::auth::RaftSigner;
-use crate::config::StoreConfig;
 use crate::snapshot;
+use crate::store::sync_dir;
 
-impl RaftRuntime {
-    /// Step the request for `snapshot/incoming`; decode and swap its state in only if Raft accepts it
-    /// (Figure 5.3 step 8: reset the state machine from the snapshot).
-    pub(crate) async fn install_snapshot(&self, message: Message) -> Result<(), RuntimeError> {
-        self.ensure_healthy()?;
-        let mut machine = self.machine.lock().await;
-        let was_leader = machine.node.is_leader();
-        let mut effects = machine.node.step(message);
-        let installed = || {
-            let dir = self.config.snapshot_dir();
-            let install = match effects.install_snapshot.take() {
-                Some(meta) => {
-                    let (_, restored) = snapshot::read_file(&snapshot::incoming_path(&dir))?;
-                    info!(index = meta.index, term = meta.term, "installed Raft snapshot");
-                    for (id, addr) in &restored.peers {
-                        self.transport.add(*id, *addr);
-                    }
-                    for (slot, addr) in &restored.clients {
-                        self.route_client(*slot, *addr);
-                    }
-                    Some((meta, restored))
-                }
-                None => None,
+/// The snapshot file and the index it covers. The image writer and the Ready loop both put
+/// files in place, and the lock is held only for the rename, so an older image never replaces
+/// a newer snapshot.
+pub(super) struct SnapshotFile {
+    pub(super) dir: PathBuf,
+    pub(super) gc: Option<super::snapshot_gc::SnapshotGc>,
+    index: StdMutex<LogIndex>,
+}
+
+impl SnapshotFile {
+    pub(super) fn new(dir: PathBuf, index: LogIndex) -> Self {
+        Self { dir, index: StdMutex::new(index), gc: None }
+    }
+
+    /// Rename the synced snapshot `file` through `index` into place unless a newer one is
+    /// there, then sync the directory so the rename survives a crash.
+    pub(super) fn place(&self, file: &Path, index: LogIndex) -> Result<(), RuntimeError> {
+        {
+            let mut current = lock_std(&self.index);
+            if *current >= index {
+                return Ok(());
+            }
+            let digest = if let Some(gc) = &self.gc {
+                let digest = super::snapshot_gc::SnapshotGc::digest(file)?
+                    .ok_or(snapshot::SnapshotError::StoreMismatch)?;
+                let previous =
+                    super::snapshot_gc::SnapshotGc::digest(&snapshot::current_path(&self.dir))?;
+                gc.protect(previous, digest)?;
+                Some(digest)
+            } else {
+                None
             };
-            // The job writes the state as the current file, after any compaction queued before it.
-            snapshot::remove_incoming(&dir)?;
-            self.dispatch_install(&mut machine, effects, was_leader, install)
-        };
-        installed().map_err(|error| self.fail(error))
-    }
-
-    /// Serialize receivers, which all stream into the same `incoming` file.
-    pub(crate) async fn lock_incoming(&self) -> MutexGuard<'_, ()> {
-        self.incoming.lock().await
-    }
-
-    pub(crate) fn snapshot_dir(&self) -> PathBuf {
-        self.config.snapshot_dir()
-    }
-
-    pub(crate) fn tables_dir(&self) -> PathBuf {
-        self.config.tables_dir()
-    }
-
-    pub(crate) fn store_config(&self) -> StoreConfig {
-        self.config.store
-    }
-
-    pub(crate) fn node_id(&self) -> NodeId {
-        self.member.node()
-    }
-
-    pub(crate) fn signer(&self) -> Option<RaftSigner> {
-        self.config.raft_key.signer()
+            snapshot::place(&self.dir, file)?;
+            sync_dir(&self.dir).map_err(snapshot::SnapshotError::Io)?;
+            if let (Some(gc), Some(digest)) = (&self.gc, digest) {
+                gc.protect(None, digest)?;
+            }
+            *current = index;
+        }
+        sync_dir(&self.dir).map_err(snapshot::SnapshotError::Io)?;
+        Ok(())
     }
 }
 
-/// Bring the log up to a snapshot file written before a crash kept the WAL from following.
-pub(crate) fn restore_snapshot(
-    persistent: &mut Persistent,
-    meta: SnapshotMeta,
-) -> Result<(), RuntimeError> {
-    let log = persistent.log.snapshot_index();
-    if meta.index < log {
-        return Err(RuntimeError::SnapshotBehindLog { snapshot: meta.index, log });
+impl RaftRuntime {
+    /// Decode the received file and hand it to the Ready loop with the request. Raft decides
+    /// whether to install it (Figure 5.3 step 8: reset the state machine from the snapshot).
+    pub(crate) async fn install_snapshot(
+        &self,
+        message: Message,
+        incoming: snapshot::Incoming,
+        bundle: Option<snapshot::Bundle>,
+    ) -> Result<(), RuntimeError> {
+        if self.failed() {
+            return Err(RuntimeError::Failed);
+        }
+        let gc = self.snapshot.gc.clone();
+        let hold = super::snapshot_gc::SnapshotGc::acquire(gc.clone()).await?;
+        // Keep the file and GC hold alive even if the RPC is cancelled during extraction.
+        let (incoming, state) = tokio::task::spawn_blocking(move || {
+            let local = gc.as_ref().and_then(super::snapshot_gc::SnapshotGc::local_directory);
+            let mut state = match (local, bundle) {
+                (Some(root), Some(bundle)) => bundle.extract(incoming.path(), root)?,
+                (None, None) => snapshot::read_file(incoming.path())?.1,
+                _ => return Err(snapshot::SnapshotError::StoreMismatch),
+            };
+            state.snapshot_hold = hold.map(std::sync::Arc::new);
+            Ok((incoming, state))
+        })
+        .await
+        .map_err(|_| RuntimeError::WorkerPanicked)??;
+        self.config.backend.check_image(&state)?;
+        self.send(Input::Install(Box::new(Received { message, state, file: incoming })))
     }
-    if meta.index > log {
-        persistent.log.install_snapshot(meta.index, meta.term, meta.configuration);
+
+    /// A file for one snapshot receive.
+    pub(crate) fn incoming(&self, dir: &Path) -> snapshot::Incoming {
+        snapshot::Incoming::new(dir, self.next_rx.fetch_add(1, Ordering::Relaxed))
     }
-    Ok(())
 }

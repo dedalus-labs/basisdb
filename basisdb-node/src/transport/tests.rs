@@ -38,16 +38,17 @@ fn invariant_largest_command_fits_one_raft_message() {
         table: table.clone(),
         lines: vec![line],
     };
-    let padding = MAX_COMMAND_BYTES - serde_json::to_vec(&ingest(String::new())).unwrap().len();
-    let ingest = ingest("a".repeat(padding));
-    assert_eq!(MAX_COMMAND_BYTES, serde_json::to_vec(&ingest).unwrap().len());
+    // A large command still has to leave space for every Raft field.
+    // Test the exact byte ceiling separately from the ordinary ingest.
+    assert_fits(Command(vec![u8::MAX; MAX_COMMAND_BYTES]));
+    let ingest = ingest("a".repeat(crate::ingest::MAX_INGEST_BYTES));
     for command in [put, ingest] {
         let entry = KvEntry { at_ms: u64::MAX, command };
-        assert_fits(Command(serde_json::to_vec(&entry).unwrap()));
+        assert_fits(Command(postcard::to_stdvec(&entry).unwrap()));
     }
 }
 
-fn assert_fits(command: Command) {
+fn append(command: Command) -> RangeMessage {
     let message = Message {
         from: NodeId(u64::MAX),
         to: NodeId(u64::MAX),
@@ -64,9 +65,42 @@ fn assert_fits(command: Command) {
         }),
     };
 
-    let encoded = serde_json::to_vec(&message).unwrap();
+    RangeMessage { range: RangeId(u64::MAX), message }
+}
 
+fn assert_fits(command: Command) {
+    assert!(command.0.len() <= MAX_COMMAND_BYTES);
+    let encoded = serde_json::to_vec(&[append(command)]).unwrap();
     assert!(encoded.len() <= MAX_RAFT_MESSAGE_BYTES, "encoded {} bytes", encoded.len());
+}
+
+#[test]
+fn full_append_budget_preserves_control_capacity() -> Result<()> {
+    let (appends, mut outbox) = mpsc::channel(2);
+    let (control, mut urgent) = mpsc::channel(1);
+    let peer = Peer {
+        addr: (Ipv4Addr::LOCALHOST, 1).into(),
+        advertised: false,
+        capacity: Arc::new(Semaphore::new(8)),
+        appends,
+        control,
+    };
+    assert!(peer.enqueue(append(Command(vec![0; 8]))));
+    assert!(!peer.enqueue(append(Command(vec![0]))));
+    let message = Message {
+        from: NodeId(1),
+        to: NodeId(2),
+        term: 3,
+        payload: Payload::Heartbeat { commit: 1 },
+    };
+    assert!(peer.enqueue(RangeMessage { range: RangeId(1), message }));
+    urgent.try_recv()?;
+    let queued = outbox.try_recv()?;
+    assert_eq!(peer.capacity.available_permits(), 0);
+    drop(queued);
+    assert_eq!(peer.capacity.available_permits(), 8);
+    assert!(peer.enqueue(append(Command(vec![0; 8]))));
+    Ok(())
 }
 
 /// Scenario: a peer holding a different key opens both RPCs against a node.
@@ -79,16 +113,21 @@ async fn invariant_peer_rpcs_refuse_bad_signatures() -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
     let (ranges, _, _) = Ranges::open_first(&lone_config(dir.path(), addr)?).await?;
     let server = tokio::spawn(axum::serve(listener, raft_app(ranges)).into_future());
-    let peer = client(addr, RAFT_RPC_TIMEOUT);
+    let peer = client(addr, RAFT_RPC_TIMEOUT, None);
     let wrong = RaftKey::from_hex(&"02".repeat(32))?;
 
-    let forged = seal(&wrong, &[])?;
-    let unsigned = Envelope { messages: b"[]".to_vec(), ..Default::default() };
+    let forged = Sealer { key: wrong.clone(), raft_addr: addr }.seal(&[])?;
+    let unsigned = Envelope {
+        messages: b"[]".to_vec(),
+        sender_raft_addr: addr.to_string(),
+        ..Default::default()
+    };
     for envelope in [forged, unsigned] {
         let refused = peer.stream(stream_iter([envelope])).await;
         assert_eq!(Some(ErrorCode::Unauthenticated), refused.err().map(|error| error.code));
     }
-    let header = b"{\"range\":1,\"from\":1,\"term\":1}\n".to_vec();
+    let header = format!("{{\"range\":1,\"from\":1,\"raft_addr\":\"{addr}\",\"term\":1}}\n");
+    let header = header.into_bytes();
     let mut signer = wrong.signer().ok_or_else(|| anyhow!("no signer"))?;
     signer.update(&header);
     for signature in [signer.finish(), String::new()] {
@@ -98,6 +137,36 @@ async fn invariant_peer_rpcs_refuse_bad_signatures() -> anyhow::Result<()> {
         ];
         let refused = peer.install_snapshot(stream_iter(chunks)).await;
         assert_eq!(Some(ErrorCode::Unauthenticated), refused.err().map(|error| error.code));
+    }
+    server.abort();
+    Ok(())
+}
+
+/// Scenario: a peer holding the cluster's key sends envelopes whose advertised
+/// address is missing or is not an IP address and port. Witness: each is
+/// refused as an invalid argument, so no message from a sender this node
+/// could not answer steps Raft.
+#[tokio::test]
+async fn invariant_envelopes_without_a_sender_address_are_refused() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let config = lone_config(dir.path(), addr)?;
+    let (ranges, _, _) = Ranges::open_first(&config).await?;
+    let server = tokio::spawn(axum::serve(listener, raft_app(ranges)).into_future());
+    let peer = client(addr, RAFT_RPC_TIMEOUT, None);
+
+    for sender_raft_addr in ["", "node-4:19091"] {
+        let mut signer = config.raft_key.signer().ok_or_else(|| anyhow!("no signer"))?;
+        sign_envelope(&mut signer, sender_raft_addr, b"[]");
+        let envelope = Envelope {
+            messages: b"[]".to_vec(),
+            signature: signer.finish(),
+            sender_raft_addr: sender_raft_addr.to_owned(),
+            ..Default::default()
+        };
+        let refused = peer.stream(stream_iter([envelope])).await;
+        assert_eq!(Some(ErrorCode::InvalidArgument), refused.err().map(|error| error.code));
     }
     server.abort();
     Ok(())
@@ -117,7 +186,8 @@ async fn invariant_messages_from_one_peer_arrive_in_send_order() -> anyhow::Resu
         RaftServiceExt::register(recorder, ConnectRouter::new()).into_axum_service(),
     );
     let server = tokio::spawn(axum::serve(listener, app).into_future());
-    let transport = PeerTransport::new(key, Duration::ZERO);
+    let transport =
+        PeerTransport::new(key, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Duration::ZERO, None);
     let to = MemberId::first(Slot(1)).node();
     transport.add(Slot(1), addr);
 
@@ -153,9 +223,8 @@ impl RaftService for Recorder {
     ) -> ServiceResult<Ack> {
         while let Some(envelope) = envelopes.next().await {
             let envelope = envelope?;
-            for message in
-                open(envelope.view(), |body, signature| self.key.verify(body, signature))?
-            {
+            let (_, messages) = open(envelope.view(), &self.key)?;
+            for message in messages {
                 let _ = self.received.send(message);
             }
         }
@@ -189,6 +258,7 @@ fn heartbeat(to: NodeId, term: u64) -> Message {
 fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<NodeConfig> {
     let slot = Slot(0);
     Ok(NodeConfig {
+        tls: None,
         slot,
         listen: std::net::Ipv4Addr::LOCALHOST.into(),
         client_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -196,6 +266,8 @@ fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<N
         peers: BTreeMap::from([(slot, raft_addr)]),
         client_peers: BTreeMap::new(),
         raft_key: RaftKey::from_hex(&"01".repeat(32))?,
+        backend: crate::Backend::Memory,
+        retention: Vec::new(),
         storage: StorageOptions {
             name: SharedString::literal("test"),
             data_dir: SharedString::from(dir.to_string_lossy()),
@@ -205,6 +277,7 @@ fn lone_config(dir: &std::path::Path, raft_addr: SocketAddr) -> anyhow::Result<N
         join: false,
         split_keys: Vec::new(),
         snapshot_entries: 8192,
+        snapshot_catch_up_entries: 0,
         auth: crate::ClientAuth::Open,
         sql_addr: None,
         snapshot_chunk_delay: Duration::ZERO,

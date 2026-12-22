@@ -34,7 +34,7 @@ A failed call returns a non-200 status and a Connect error body:
 | `not_found` | 404 | The key does not exist. |
 | `aborted` | 409 | The request lost a race with another request or a leader change. |
 | `resource_exhausted` | 429 | A limit was reached, such as the value size or the proposal queue. |
-| `unavailable` | 503 | The node could not commit or confirm in time. The outcome of a write is unknown. |
+| `unavailable` | 503 | The node could not commit or confirm in time, or a disk error stopped it. The outcome of a write is unknown. |
 | `internal` | 500 | A bug. Report it with the node's log. |
 
 ### Tokens
@@ -128,6 +128,28 @@ Choose split keys that keep together the keys one call touches, such as everythi
 `o/<org>/` prefix. Calls that name no key take a `range_id`, where 0 is range 1: `Compact` and
 every `AdminService` call except `Rejoin`. Tables live in range 1. `Status` lists every range with
 its span, leader and size.
+
+#### Choosing ranges
+
+Split keys are fixed for the life of a cluster: a cluster cannot change them once it holds data.
+Choose them so that no key ever needs to move.
+
+- **Keep each call in one range.** A `Txn`, a `Range` and a `Watch` each stay inside one range.
+  Put the keys one call touches under one prefix, keep an index under a prefix of its own, and
+  watch one prefix rather than a parent that spans ranges.
+- **Keep revisions in their range.** A revision is a position in one range's log. Compare and
+  pass it only between calls on the same range.
+- **Spread time-ordered keys.** Keys that grow with time, such as UUIDv7 or timestamp IDs, all land
+  in the last range. Put a hash bucket before the ID, as in `o/<org>/s/<2-hex-digit hash>/<id>/`,
+  and split at bucket boundaries so writes spread across every range.
+- **Register sessions in the range you write.** A session belongs to one range. Pass
+  `RegisterSession` a `key` in that range. A session from another range is refused as unknown.
+- **Size by range count.** Each range has its own WAL and fsync stream, its own applier and its
+  own tick. About 16 ranges per 3-node group is comfortable, and 64 is the most to plan for.
+
+One range on one node, with local NVMe and 100-row inserts per transaction, commits about 1,200
+transactions per second from 16 clients and about 2,200 from 64. A 3-node range adds one network
+round trip to each commit. Throughput grows with the number of ranges.
 
 ### Sessions and retries
 
@@ -351,19 +373,24 @@ $ curl -sS http://127.0.0.1:19090/basisdb.kv.v1.KvService/ListNamespaces \
 ### Status
 
 Returns this node's id, its Raft role (`leader`, `follower`, `candidate` or `precandidate`), its
-live key count, the key and value bytes of every version its store holds (`storeBytes`), and its
-`[storage] max_store_bytes` (`limitBytes`, 4 GiB by default). A leader refuses a write that would
+live key count, stored bytes (`storeBytes`), and `[storage] max_store_bytes`
+(`limitBytes`, 4 GiB by default). Disk counts live sorted runs and memtables.
+Memory counts the key and value bytes of retained versions. A leader refuses a write that would
 take `storeBytes` past `limitBytes`, so every node of a cluster should share one limit. Deletes and
-`Compact` are always admitted, so a full database can free space. `ranges` lists each range this
-node hosts with its span (`startKey` up to `endKey`, which the last range leaves empty), its role
-here, its leader's node id, and its own key count and bytes. The top-level fields describe range 1.
-Every node answers from local state, without a read index.
+`Compact` are always admitted, so a full database can free space. It also reports the log index of
+the last entry the node applied (`appliedIndex`), the revision below which reads are refused as
+compacted (`compactionWatermark`), how many snapshots the node installed from a leader since it
+started (`snapshotsInstalled`), and the milliseconds since it started (`uptimeMs`). `ranges` lists
+each range this node hosts with its span (`startKey` up to `endKey`, which the last range leaves
+empty), its role here, its leader's node id, and its own key count, bytes, applied index, compaction
+watermark and snapshot installs. Each range numbers its own revisions. The top-level fields
+other than `uptimeMs` describe range 1. Every node answers from local state, without a read index.
 
 ```console
 $ curl -sS http://127.0.0.1:19090/basisdb.kv.v1.KvService/Status \
     -H "Authorization: Bearer $CLIENT_TOKEN" \
     -H 'Content-Type: application/json' -d '{}'
-{"nodeId":"4294967297","mode":"leader","keyCount":"1","storeBytes":"19","limitBytes":"4294967296","ranges":[{"rangeId":"1","mode":"leader","leaderSlot":"1","keyCount":"1","storeBytes":"19"}]}
+{"nodeId":"4294967297","mode":"leader","keyCount":"1","storeBytes":"19","limitBytes":"4294967296","ranges":[{"rangeId":"1","mode":"leader","leaderSlot":"1","keyCount":"1","storeBytes":"19","appliedIndex":"3"}],"appliedIndex":"3","uptimeMs":"1754"}
 ```
 
 `Status` has no error cases of its own.
@@ -504,6 +531,31 @@ admin_token = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
 | `aborted` | Another configuration change or a leadership transfer is in progress. |
 | `unavailable` | The new member did not catch up in time. |
 
+### Digest
+
+Returns the SHA-256 of every live key a read at `revision` sees on this node, its value and its
+create and mod revisions and version, in key order, with the log index the node has applied. Any
+node answers from its own state, so two replicas that report the same `digest` at one revision hold
+the same keys there. `revision` 0 reads at the latest revision the node applied.
+
+With the one key above at revision 3:
+
+```console
+$ curl -sS http://127.0.0.1:19090/basisdb.admin.v1.AdminService/Digest \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H 'Content-Type: application/json' -d '{"revision":"3"}'
+{"digest":"1e810ec086ccaa437c85cb4f79c65eae7c45b701af390e86f62a5b9fb6fb2ebd","applied":"3"}
+
+$ curl -sS http://127.0.0.1:19090/basisdb.admin.v1.AdminService/Digest \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H 'Content-Type: application/json' -d '{"revision":"9"}'
+{"code":"out_of_range","message":"revision 9 is ahead of applied 3"}
+```
+
+| Code | When |
+|---|---|
+| `out_of_range` | `revision` is ahead of what the node applied, or below the compaction watermark. |
+
 ## Versioned KV
 
 `Range`, `Txn`, `Watch` and `Compact` follow etcd's v3 KV API, on the same keys as the v1 calls.
@@ -562,6 +614,46 @@ at the transaction's revision, so its `revision` must be 0, and its `count` is t
 returned. With a `clientId` from `RegisterSession` and a `sequence`, a retried transaction returns
 its first result instead of applying twice, as `Put` does.
 
+#### Keys from earlier operations
+
+Use `MUTATION_ADD_U64_CHECKED` to allocate sequence numbers and write their records in one
+transaction. The operation takes an eight-byte little-endian unsigned increment in `param` and
+returns the new total in `responseAtomic.counter`. The counter uses the same encoding. An absent
+counter starts at zero. A value with the wrong type or width, or an addition that overflows, aborts
+the transaction.
+
+A `requestPut` can supply `keyRef` in place of `key`. The reference names a zero-based `op` index
+of an earlier checked add in the same branch. BasisDB adds the signed `offset` to the counter
+result and appends the result as eight big-endian bytes to `prefix`, so lexicographic key order
+matches sequence order. The counter and the entire encoded key span for each prefix must belong
+to one Raft range. Reference arithmetic outside the unsigned 64-bit range or a generated key
+that conflicts with another write aborts the chosen branch before any writes.
+
+For example, increment a stream head by 2 and write records at the new head minus 1 and the new
+head. Starting from 100, this writes records 101 and 102 together with the new head of 102.
+Concurrent appends reserve disjoint intervals when they use the same head and exclusively own
+the record prefix. Include a session and sequence when retrying an append of unknown outcome.
+
+#### Guarded JSON updates
+
+`MUTATION_UPDATE_JSON` operates on an existing byte value containing a JSON object.
+Its `jsonUpdate` names a counter field to advance by `delta`, an optional inclusive
+`limit`, and an optional maximum field to raise to at least `floor`. The counter
+can be an unsigned JSON number or a canonical decimal string. The update preserves
+that representation. A missing maximum starts at zero.
+
+Each check names a top-level field and supplies a JSON scalar to match. Set
+`allowMissing` when an absent field also satisfies the check. An absent object
+or failed check refuses the transaction with a `JsonGuardFailed` error detail.
+The literal fields in `set` must be distinct from the computed fields. Other fields
+keep their values.
+
+The atomic result carries `counter` and, when requested, `maximum`. A later
+`keyRef` can use the counter. A byte put with a referenced key can use `valuePatch`
+to write an earlier JSON maximum as eight big-endian bytes at a fixed offset.
+The key reference and value patch must both name earlier operations in the same
+branch. Bad offsets, overflow and conflicting writes abort the transaction.
+
 #### Atomic mutations
 
 A `requestAtomic` combines a key's value with `param` when the transaction's entry applies, so
@@ -571,11 +663,12 @@ costs one entry per add.
 | `mutation` | Value afterwards |
 |---|---|
 | `MUTATION_ADD` | The sum, wrapping at `param`'s width. An absent key counts as 0. |
+| `MUTATION_ADD_U64_CHECKED` | The checked eight-byte sum, returned as `responseAtomic.counter`. |
 | `MUTATION_MAX` | The larger, or `param` when the key is absent. |
 | `MUTATION_MIN` | The smaller, or `param` when the key is absent. |
 | `MUTATION_APPEND_IF_FITS` | The value followed by `param`, unless that passes 65,536 bytes, which leaves the value as it was. |
 
-The integer mutations read the value and `param` as little-endian unsigned integers as long as
+The wrapping add, max and min read the value and `param` as little-endian unsigned integers as long as
 `param`, padding the value with zero bytes or truncating it to that length. Adding 1 as eight bytes,
 then reading the counter in the same entry:
 
@@ -647,6 +740,38 @@ $ curl -sS http://127.0.0.1:19092/basisdb.kv.v1.KvService/Range \
 | `out_of_range` | `revision` is ahead of what the node applied (`revision 9 is ahead of applied 5`), or below the compaction watermark (`revision 2 is compacted; the compaction watermark is 3`). |
 | `unavailable` | The read index was not confirmed in time. |
 
+### Document field comparisons
+
+A transaction's `Compare` may select a field with `path`, a sequence of
+map-key steps (`{"key":"balance"}`) and zero-based list-index steps
+(`{"index":"0"}`). Only `TARGET_VALUE` accepts a path. An empty path
+compares the whole value.
+
+Use `typedValue` on a compare or transaction put for a document value.
+Its kind is one of `nullValue` (presence selects null), `boolValue`,
+`intValue` (signed 64-bit), `floatValue`, `stringValue`, `bytesValue`,
+`listValue` (with `values`) or `mapValue` (with `fields`).
+For example, `{"mapValue":{"fields":{"balance":{"intValue":"25"}}}}`
+stores an account document. Reads, previous-value responses and watch events
+return document values in `typedValue`. Existing byte values use `value`.
+
+A balance guard uses `target: "TARGET_VALUE"`, `path: [{"key":"balance"}]`,
+`result: "RESULT_GREATER"` and `typedValue: {"intValue":"9"}` to require
+an integer balance of at least ten. Operands follow the value type order
+null, boolean, integer, float, string, bytes, list, map, then order within
+that type. Integers and floats remain distinct types.
+
+A missing field, wrong container type or out-of-bounds index fails every
+field comparison, including inequality. An explicit null can equal a null
+operand. Metadata comparisons retain their existing missing-key rules.
+Paths accept at most 64 segments. Typed values accept at most 64 nested
+containers and 64 KiB including structural accounting. All paths and
+operands count toward the transaction's existing 256 KiB limit.
+
+A compare must choose either its existing byte operand or `typedValue`.
+A put with `typedValue` must leave `value` empty. A failed guard selects
+the transaction's failure branch before any success-branch write occurs.
+
 ### Watch
 
 Streams every put and delete in a range from `startRevision` on, one message per revision, in
@@ -671,7 +796,9 @@ $ perl -e 'print pack("CN/a*", 0, $ARGV[0])' '{"key":"cy9yLw==","rangeEnd":"cy9y
 
 A watcher that falls behind, because it reads slowly or the node writes other ranges faster than it
 reads, or because the node replaces its state from a snapshot, catches up from the stored history
-and then follows new writes again. It never skips or repeats a write. A watch ends only when
+and then follows new writes again. A watcher falls behind once it trails the node's feed by
+`[testing] watch_buffer` entries, 4,096 by default; tests set it as low as 4 so catch-up runs often.
+It never skips or repeats a write. A watch ends only when
 compaction passes the next revision it needs, when the connection drops, or when the node shuts
 down. To resume, watch again from the revision after the last one received.
 

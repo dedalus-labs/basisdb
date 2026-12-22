@@ -3,20 +3,24 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! A follower's refusal names the leader's client API as a typed detail.
+//! Leader contact, elections and routing on followers.
 
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use basisdb_proto::generated::basisdb::kv::v1::NotLeader;
 use buffa::Message as _;
+use dedalus_raft::RaftNode;
+use dedalus_raft::raft::{Message, Payload};
+
+use crate::config::raft_config;
+use crate::incarnation::{MemberId, Slot};
 
 use super::cluster::Cluster;
 use super::versioned::ALL;
-use super::{post_json, wait_for_cluster_leader};
+use super::{post_json, until, wait_for_cluster_leader};
 
 /// Scenario: three nodes elect a leader, and a client registers a session on
 /// a follower. Witness: the follower refuses with `failed_precondition` and a
@@ -48,8 +52,8 @@ async fn refusal_from_current_leader(
 ) -> Result<(&crate::config::NodeConfig, String, NotLeader)> {
     for _ in 0..10 {
         let leader = wait_for_cluster_leader(&cluster.runtimes, &ALL).await?;
-        let follower = cluster.configs[(leader + 1) % ALL.len()].client_addr;
-        let (message, not_leader) = refusal(follower).await?;
+        let follower = (leader + 1) % ALL.len();
+        let (message, not_leader) = refusal(cluster, follower).await?;
         let expected = &cluster.configs[leader];
         if not_leader.slot == u64::from(expected.slot.0) {
             return Ok((expected, message, not_leader));
@@ -59,26 +63,62 @@ async fn refusal_from_current_leader(
 }
 
 /// The follower's refusal message and detail, once the follower has heard from the leader.
-async fn refusal(follower: SocketAddr) -> Result<(String, NotLeader)> {
-    for _ in 0..200 {
-        let (status, body) = post_json(follower, "RegisterSession", "{}")?;
-        let error: serde_json::Value = serde_json::from_str(&body).context(body.clone())?;
-        if status != 400 || error["code"] != "failed_precondition" {
-            bail!("the follower did not refuse as not leader: {status} {body}");
-        }
-        let detail = error["details"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|detail| detail["type"] == "basisdb.kv.v1.NotLeader")
-            .with_context(|| format!("the refusal has no NotLeader detail: {body}"))?;
-        let value = detail["value"].as_str().unwrap_or_default();
-        let not_leader = NotLeader::decode_from_slice(&STANDARD_NO_PAD.decode(value)?)?;
-        if !not_leader.client_url.is_empty() {
-            let message = error["message"].as_str().unwrap_or_default().to_owned();
-            return Ok((message, not_leader));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+async fn refusal(cluster: &Cluster, follower: usize) -> Result<(String, NotLeader)> {
+    let addr = cluster.configs[follower].client_addr;
+    until(&[&cluster.runtimes[follower]], || async { Ok(refused(addr)?.is_some()) }).await?;
+    refused(addr)?.context("the follower never named the leader")
+}
+
+/// The follower's refusal, or nothing while it cannot name the leader's client API yet.
+fn refused(follower: SocketAddr) -> Result<Option<(String, NotLeader)>> {
+    let (status, body) = post_json(follower, "RegisterSession", "{}")?;
+    let error: serde_json::Value = serde_json::from_str(&body).context(body.clone())?;
+    if status != 400 || error["code"] != "failed_precondition" {
+        bail!("the follower did not refuse as not leader: {status} {body}");
     }
-    bail!("the follower never named the leader")
+    let detail = error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|detail| detail["type"] == "basisdb.kv.v1.NotLeader")
+        .with_context(|| format!("the refusal has no NotLeader detail: {body}"))?;
+    let value = detail["value"].as_str().unwrap_or_default();
+    let not_leader = NotLeader::decode_from_slice(&STANDARD_NO_PAD.decode(value)?)?;
+    if not_leader.client_url.is_empty() {
+        return Ok(None);
+    }
+    let message = error["message"].as_str().unwrap_or_default().to_owned();
+    Ok(Some((message, not_leader)))
+}
+
+/// A busy disk can defer responses for several heartbeat periods. A peer
+/// hearing every fourth heartbeat must stay a follower. Losing all contact
+/// must still start a new election within the configured upper bound.
+#[test]
+fn tolerate_delayed_heartbeats_without_masking_leader_loss() {
+    let config = raft_config(Slot(0));
+    let interval = config.heartbeat_interval;
+    let deadline = config.election_timeout.1;
+    let voters = [0, 1, 2].map(|slot| MemberId::first(Slot(slot)).node());
+    let mut follower = RaftNode::new(config, &voters);
+    let heartbeat = Message {
+        from: voters[1],
+        to: voters[0],
+        term: 1,
+        payload: Payload::Heartbeat { commit: 0 },
+    };
+    for _ in 0..3 {
+        let response = follower.step(heartbeat.clone());
+        assert!(matches!(response.messages[0].payload, Payload::HeartbeatResponse));
+        for _ in 0..4 * interval {
+            assert!(follower.tick().messages.is_empty(), "premature election");
+        }
+    }
+    assert!((0..deadline).any(|_| {
+        follower
+            .tick()
+            .messages
+            .iter()
+            .any(|m| matches!(m.payload, Payload::PreVoteRequest(_) | Payload::VoteRequest(_)))
+    }));
 }

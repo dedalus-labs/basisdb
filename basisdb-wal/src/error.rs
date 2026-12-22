@@ -106,15 +106,15 @@ pub enum Corruption {
         /// Unexpected magic number.
         found: u32,
     },
-    /// The record uses an unsupported format version.
-    #[error("unsupported version {found}")]
-    UnsupportedVersion {
-        /// Unsupported on-disk version.
-        found: u16,
-    },
     /// The record uses kind zero.
     #[error("reserved record kind")]
     ReservedRecordKind,
+    /// The log breaks at bytes a later record says a sync had already covered.
+    #[error("damage before offset {synced}, which a completed sync covered")]
+    SyncedDamage {
+        /// How far the completed sync reached, by a record past the damage.
+        synced: u64,
+    },
     /// The record header checksum does not match its fields.
     #[error("header checksum mismatch")]
     HeaderChecksum,
@@ -140,6 +140,16 @@ pub enum Corruption {
     /// The final record ends before its declared length.
     #[error("incomplete record")]
     IncompleteRecord,
+    /// A sealed segment holds bytes past its last record's end.
+    #[error("data after the last record")]
+    DataAfterEnd,
+}
+
+impl Corruption {
+    /// Whether a write the crash cut short could leave this, unlike a configuration mismatch.
+    pub(crate) fn is_damage(&self) -> bool {
+        !matches!(self, Self::RecordTooLarge { .. } | Self::SegmentTooLarge { .. })
+    }
 }
 
 /// WAL operation result.

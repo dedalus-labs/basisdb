@@ -7,10 +7,6 @@ debug/
 # Rustup local state
 .rustup/
 
-# Cargo config overrides
-.cargo/config.toml
-.cargo/config
-
 # Profiling
 flamegraph.svg
 perf.data
@@ -53,3 +49,6 @@ node_modules/
 **/.agent/
 **/.claude/
 **/.mcp.json
+
+# Property test example databases
+.hegel/
