@@ -21,6 +21,8 @@ catalogs, and delivery order.
 
 ## Style
 
+- [`style/rust.md`](style/rust.md): how BasisDB Rust fails, recovers, locks,
+  waits, encodes and names things, each rule with the failure it prevents.
 - [`style/shell.md`](style/shell.md): how BasisDB shell scripts are laid out,
   take input, name their values, clean up after themselves and get checked.
 
