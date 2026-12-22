@@ -387,6 +387,14 @@ mode on loopback needs neither. The session accepts the `SET`, `SHOW` and
 loading, and the parts of `pg_catalog` and `information_schema` that ORMs
 and migration tools read, and nothing more.
 
+Startup completes only on a node that can read document tables or row
+tables. The two may lie in ranges with different leaders, so either is
+enough. Any other node ends startup after authentication with the error a
+query there would return, made fatal: `57P03`, with a message that names the
+leader when one is known. The check covers startup only. When leadership
+moves later, the session stays open, and a statement that needs a range led
+elsewhere returns `57P03`.
+
 ### Current protocol limits
 
 A simple-query message shares one transaction up to each explicit commit
@@ -433,5 +441,6 @@ applications depend on them:
 | Conformance 1 | A captured query returns the rows Postgres returns | lab | pending |
 | Conformance 2 | SQL answers match Postgres | `tests/sql/diff.sh` | pending |
 | Semantics shared with SQLite | SQL answers match SQLite | cluster driver | checked |
+| Protocol | SQL startup completes only on a node that can read a table | `basisdb/tests/probes.rs` | checked |
 | Protocol | A prepared statement answers as its simple query does | `basisdb-sqltest` property | pending |
 | Transactions | A single statement reruns its serialization failures until its deadline | cluster driver | pending |

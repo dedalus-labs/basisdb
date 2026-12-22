@@ -32,7 +32,7 @@ use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{QueryResponse, Response, Tag};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{ClientInfo, ClientPortalStore, NoopHandler, PgWireServerHandlers};
-use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use tokio::net::TcpListener;
@@ -276,10 +276,10 @@ impl<D: Catalog + Kv> PgWireServerHandlers for Handler<D> {
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
         Arc::new(match &self.login {
-            Login::Trust => Startup::Trust(NoopHandler),
+            Login::Trust => Startup::Trust(Arc::clone(&self.db)),
             Login::Password(password) => {
                 Startup::Password(Box::new(CleartextPasswordAuthStartupHandler::new(
-                    Verifier(Arc::clone(password)),
+                    Verifier { db: Arc::clone(&self.db), password: Arc::clone(password) },
                     DefaultServerParameterProvider::default(),
                 )))
             }
@@ -288,13 +288,24 @@ impl<D: Catalog + Kv> PgWireServerHandlers for Handler<D> {
 }
 
 /// The startup flow a [`Login`] selects.
-enum Startup {
-    Trust(NoopHandler),
-    Password(Box<CleartextPasswordAuthStartupHandler<Verifier, DefaultServerParameterProvider>>),
+enum Startup<D> {
+    Trust(Arc<D>),
+    Password(Box<CleartextPasswordAuthStartupHandler<Verifier<D>, DefaultServerParameterProvider>>),
+}
+
+/// Refuses a session on a node that can read neither document tables nor row tables, with the
+/// error its first query would meet.
+async fn admit<D: Catalog + Kv>(db: &D) -> PgWireResult<()> {
+    let (Err(_), Err(error)) = tokio::join!(db.tables(), db.snapshot()) else {
+        return Ok(());
+    };
+    // Only a fatal error closes the connection instead of leaving it ready for queries.
+    let info = ErrorInfo::new("FATAL".into(), error.sqlstate().into(), error.to_string());
+    Err(PgWireError::UserError(Box::new(info)))
 }
 
 #[async_trait]
-impl StartupHandler for Startup {
+impl<D: Catalog + Kv> StartupHandler for Startup<D> {
     async fn on_startup<CI>(
         &self,
         client: &mut CI,
@@ -306,23 +317,29 @@ impl StartupHandler for Startup {
         PgWireError: From<<CI as Sink<PgWireBackendMessage>>::Error>,
     {
         match self {
-            Self::Trust(handler) => handler.on_startup(client, message).await,
+            Self::Trust(db) => {
+                admit(&**db).await?;
+                NoopHandler.on_startup(client, message).await
+            }
             Self::Password(handler) => handler.on_startup(client, message).await,
         }
     }
 }
 
 /// Adapts a [`Password`] to pgwire, whose cleartext flow asks it to verify.
-struct Verifier(Arc<dyn Password>);
+struct Verifier<D> {
+    db: Arc<D>,
+    password: Arc<dyn Password>,
+}
 
-impl Debug for Verifier {
+impl<D> Debug for Verifier<D> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Verifier")
     }
 }
 
 #[async_trait]
-impl AuthSource for Verifier {
+impl<D: Catalog + Kv> AuthSource for Verifier<D> {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<StoredPassword> {
         // The password is kept only as a digest, so there is none to return.
         Err(PgWireError::InvalidPassword(login.user().unwrap_or_default().to_owned()))
@@ -333,11 +350,12 @@ impl AuthSource for Verifier {
         login: &LoginInfo,
         presented_password: &[u8],
     ) -> PgWireResult<Option<()>> {
-        if self.0.verify(presented_password) {
-            Ok(None)
-        } else {
-            Err(PgWireError::InvalidPassword(login.user().unwrap_or_default().to_owned()))
+        if !self.password.verify(presented_password) {
+            return Err(PgWireError::InvalidPassword(login.user().unwrap_or_default().to_owned()));
         }
+        // Only a verified client learns which node leads.
+        admit(&*self.db).await?;
+        Ok(None)
     }
 }
 
