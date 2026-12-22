@@ -24,9 +24,9 @@ Before you commit, run these checks, which CI runs too, and fix what they report
     cargo test --workspace --locked
     ci/check-headers.sh
 
-Neither `--workspace` nor CI reaches the standalone crates under `bench/` and
-`benchmarks/`. Run the first three in the crate's own directory, without
-`--workspace`.
+The Cargo commands do not build or test the standalone crates under `bench/`
+and `benchmarks/`, here or in CI. For those, run the first three in the
+crate's own directory, without `--workspace`.
 
 When a review settles a question the guide leaves open, add the answer to
 `docs/style/rust.md` in the same change, with a BasisDB example.
