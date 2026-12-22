@@ -37,6 +37,7 @@ toml = { workspace = true }
 fs-err = { workspace = true }
 hegeltest = { workspace = true }
 tempfile = { workspace = true }
+tokio-postgres = "0.7"
 
 # dist-workspace.toml distributes no package unless it opts in.
 [package.metadata.dist]
