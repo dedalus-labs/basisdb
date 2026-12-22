@@ -84,6 +84,8 @@ impl Exprs<'_> {
         clauses: &[FunctionArgumentClause],
     ) -> Result<LExpr, SqlError> {
         let [Arg(e)] = args else { return Err(unsupported("array_agg arguments")) };
+        let columns = self.columns;
+        let _input = columns.references.enter();
         let value = Self::row(self.columns, "array_agg").bind(e)?;
         let element = match value.ty() {
             LType::Int => Element::Int8,

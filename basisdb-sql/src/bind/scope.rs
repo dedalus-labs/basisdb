@@ -27,6 +27,7 @@ pub(super) struct Scope<'a> {
     pub fields: Vec<Field>,
     pub lookup: Option<Lookup<'a>>,
     pub outer: Option<&'a Scope<'a>>,
+    pub references: super::expr::aggregate::References,
 }
 
 impl Scope<'_> {
@@ -48,6 +49,12 @@ impl Scope<'_> {
             if let Some((index, field)) = found.next() {
                 if found.next().is_some() {
                     return Err(SqlError::Ambiguous(name));
+                }
+                for (level, frame) in std::iter::successors(Some(self), |frame| frame.outer)
+                    .take(depth + 1)
+                    .enumerate()
+                {
+                    frame.references.record(level == depth);
                 }
                 return Ok(if depth == 0 {
                     LExpr::Column { index, ty: field.ty }
@@ -332,7 +339,7 @@ pub(super) fn bind<'a>(
     for TableWithJoins { relation, joins } in from {
         let (mut left, fields) =
             scan(relation, lookup, from.len() > 1 || !joins.is_empty(), None, outer)?;
-        let mut local = Scope { fields, lookup: Some(lookup), outer };
+        let mut local = Scope { fields, lookup: Some(lookup), outer, ..Scope::default() };
         for clause in joins {
             if clause.global {
                 return Err(unsupported("GLOBAL JOIN"));
