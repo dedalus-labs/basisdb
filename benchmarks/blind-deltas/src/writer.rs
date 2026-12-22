@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! One writer thread: it picks operations from its shard, applies them in the
-//! cell's mode and commits them in groups.
-
 use std::collections::HashMap;
 use std::mem;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -28,7 +25,6 @@ pub enum Phase {
     Stop,
 }
 
-/// The phase every writer of a run reads before each operation.
 pub struct Signal(AtomicU8);
 
 impl Signal {
@@ -51,8 +47,8 @@ impl Signal {
     }
 }
 
-/// What one writer hands back: its latencies inside the measured window, in
-/// nanoseconds, and every argument it applied to a sampled key, in order.
+/// What one writer hands back: its latencies and operation count inside the
+/// measured window, and every argument it applied to a sampled key, in order.
 pub struct Tally {
     latencies: Histogram<u64>,
     model: HashMap<Key, Vec<u64>>,
@@ -68,13 +64,13 @@ impl Tally {
     }
 }
 
-/// The operations staged but not yet committed.
+/// The writes a writer has made but not yet committed. `values` holds each
+/// pending read-modify-write result, so a second update to a key in the same
+/// group reads the first instead of the stale committed value.
 #[derive(Default)]
 struct Pending {
     batch: WriteBatch,
     started: Vec<Instant>,
-    /// Read-modify-write results, which a later update in the group reads
-    /// instead of the stale committed value.
     values: HashMap<Key, Vec<u8>>,
 }
 
@@ -103,21 +99,19 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// Writes until the signal says stop, then commits what is staged.
     pub fn run(mut self, signal: &Signal) -> Result<Tally> {
-        let group_size = self.cell.durability().group_size();
-        let options = self.cell.durability().write_options();
+        let (dataset, durability) = (self.cell.dataset(), self.cell.durability());
+        let options = durability.write_options();
         loop {
             let phase = signal.phase();
             if phase == Phase::Stop {
-                // A synced write of an empty batch would still sync the log.
                 if !self.pending.started.is_empty() {
                     self.commit(&options, phase)?;
                 }
                 return Ok(self.tally);
             }
             let key = self.keys.pick(&mut self.rng);
-            let argument = match self.cell.dataset() {
+            let argument: u64 = match dataset {
                 Dataset::Counters => self.rng.random(),
                 Dataset::Postings => {
                     self.next_document += self.shard.count();
@@ -125,36 +119,29 @@ impl<'a> Writer<'a> {
                 }
             };
             self.pending.started.push(Instant::now());
-            self.stage(key, argument)?;
+            match self.cell.mode() {
+                Mode::Blind => self.pending.batch.merge(key.bytes(), argument.to_le_bytes()),
+                Mode::Rmw => {
+                    let next = if let Some(value) = self.pending.values.get(&key) {
+                        dataset.apply(value, argument)?
+                    } else {
+                        let current = self.db.get_pinned(key.bytes())?;
+                        let current = current.ok_or(Error::MissingKey { id: key.id() })?;
+                        dataset.apply(&current, argument)?
+                    };
+                    self.pending.batch.put(key.bytes(), &next);
+                    self.pending.values.insert(key, next);
+                }
+            }
             if key.is_sampled() {
                 self.tally.model.entry(key).or_default().push(argument);
             }
-            if self.pending.started.len() == group_size {
+            if self.pending.started.len() == durability.group_size() {
                 self.commit(&options, phase)?;
             }
         }
     }
 
-    fn stage(&mut self, key: Key, argument: u64) -> Result<()> {
-        match self.cell.mode() {
-            Mode::Blind => self.pending.batch.merge(key.bytes(), argument.to_le_bytes()),
-            Mode::Rmw => {
-                let dataset = self.cell.dataset();
-                let next = if let Some(value) = self.pending.values.get(&key) {
-                    dataset.apply(value, argument)?
-                } else {
-                    let current = self.db.get_pinned(key.bytes())?;
-                    let current = current.ok_or(Error::MissingKey { id: key.id() })?;
-                    dataset.apply(&current, argument)?
-                };
-                self.pending.batch.put(key.bytes(), &next);
-                self.pending.values.insert(key, next);
-            }
-        }
-        Ok(())
-    }
-
-    /// Commits the staged group, which counts only inside the measured window.
     fn commit(&mut self, options: &WriteOptions, phase: Phase) -> Result<()> {
         self.db.write_opt(mem::take(&mut self.pending.batch), options)?;
         let done = Instant::now();

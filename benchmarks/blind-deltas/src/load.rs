@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! The bulk load: a fully compacted database of base values.
-
 use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
@@ -27,7 +25,7 @@ pub struct Load {
     dataset: Dataset,
     #[arg(long)]
     key_count: u64,
-    /// SST files to write.
+    /// SST files to write. More files mean smaller ones.
     #[arg(long)]
     files: u64,
     #[arg(long, default_value_t = 8)]
@@ -44,8 +42,10 @@ pub struct Loaded {
 }
 
 impl Load {
-    /// Writes the keys into sorted SST files and ingests them at the bottom
-    /// level, so every run starts fully compacted.
+    /// Writes the keys with their base values into `files` sorted SST files,
+    /// `threads` at a time, and ingests them into a new database at `dir`.
+    /// Ingested files go straight to the bottom level, so the load leaves the
+    /// database fully compacted, the same state for every run.
     pub fn run(&self) -> Result<Loaded> {
         let started = Instant::now();
         let staging = self.dir.join("staging");
@@ -56,7 +56,21 @@ impl Load {
             let writers: Vec<_> = (0..self.threads)
                 .map(|first| {
                     let paths = &paths;
-                    scope.spawn(move || self.write_files(first, paths))
+                    scope.spawn(move || -> Result<()> {
+                        let options = store::options(self.dataset);
+                        let files = (0..self.files).zip(paths);
+                        for (file, path) in files.skip(first).step_by(self.threads) {
+                            let mut writer = SstFileWriter::create(&options);
+                            writer.open(path)?;
+                            let start = file * self.key_count / self.files;
+                            let end = (file + 1) * self.key_count / self.files;
+                            for key in (start..end).map(Key::new) {
+                                writer.put(key.bytes(), self.dataset.base_value(key))?;
+                            }
+                            writer.finish()?;
+                        }
+                        Ok(())
+                    })
                 })
                 .collect();
             writers
@@ -78,21 +92,5 @@ impl Load {
             seconds: started.elapsed().as_secs_f64(),
             live_sst_bytes: store::live_sst_bytes(&db)?,
         })
-    }
-
-    /// Writes one thread's files: `first` and every `threads`-th after it.
-    fn write_files(&self, first: usize, paths: &[PathBuf]) -> Result<()> {
-        let options = store::options(self.dataset);
-        for (file, path) in (0..self.files).zip(paths).skip(first).step_by(self.threads) {
-            let mut writer = SstFileWriter::create(&options);
-            writer.open(path)?;
-            let start = file * self.key_count / self.files;
-            let end = (file + 1) * self.key_count / self.files;
-            for key in (start..end).map(Key::new) {
-                writer.put(key.bytes(), self.dataset.base_value(key))?;
-            }
-            writer.finish()?;
-        }
-        Ok(())
     }
 }

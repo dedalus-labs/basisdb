@@ -17,7 +17,6 @@ use crate::outcome::Outcome;
 
 type Metric = fn(&Outcome) -> f64;
 
-/// The measured columns of the first table.
 const COLUMNS: [(&str, Metric); 8] = [
     ("ops/s", |run| run.speed().ops_per_second()),
     ("p50 us", |run| run.speed().p50_us()),
@@ -34,7 +33,6 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Reads a results file, refusing a failed run or a workload with one mode.
     pub fn read(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)?;
         let runs: Vec<Outcome> =
@@ -91,7 +89,6 @@ impl fmt::Display for Summary {
     }
 }
 
-/// One workload and durability in both modes, a row of the second table.
 struct Comparison {
     workload: String,
     rmw: Runs,
@@ -135,15 +132,15 @@ impl fmt::Display for Comparison {
     }
 }
 
-/// The runs of one cell, at least one, slowest first.
+/// A cell is every run with the same workload, size, durability and mode.
 struct Runs(Vec<Outcome>);
 
 impl Runs {
-    /// The run with the median throughput.
     fn median(&self) -> &Outcome {
         &self.0[self.0.len() / 2]
     }
 
+    /// The median, lowest and highest of one metric across the runs.
     fn spread(&self, metric: Metric) -> Spread {
         let mut values: Vec<f64> = self.0.iter().map(metric).collect();
         values.sort_by(f64::total_cmp);
@@ -168,7 +165,6 @@ struct Spread {
     high: f64,
 }
 
-/// One decimal below ten, and whole with thousands separated above.
 struct Number(f64);
 
 impl fmt::Display for Number {

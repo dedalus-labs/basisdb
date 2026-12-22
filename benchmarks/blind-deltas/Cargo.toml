@@ -24,10 +24,8 @@ thiserror = "=2.0.21"
 [dev-dependencies]
 tempfile = "=3.27.0"
 
-# The workspace's Clippy lints, which a crate outside it cannot inherit.
 [lints.clippy]
 pedantic = { level = "warn", priority = -2 }
-# Allowed pedantic lints
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
@@ -35,7 +33,6 @@ must_use_candidate = "allow"
 similar_names = "allow"
 too_many_arguments = "allow"
 too_many_lines = "allow"
-# Disallowed restriction lints
 dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"

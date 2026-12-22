@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Everything that stops a load, a run or a summary.
-
 use std::num::TryFromIntError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

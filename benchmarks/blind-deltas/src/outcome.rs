@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! What one run reports: one JSON line in the results file.
-
 use hdrhistogram::Histogram;
 use rocksdb::DB;
 use serde::{Deserialize, Serialize};
@@ -23,6 +21,8 @@ pub struct Outcome {
     speed: Speed,
     #[serde(flatten)]
     usage: Usage,
+    /// The cumulative compaction line of the store's statistics dump, the
+    /// total bytes compactions read and wrote since the database opened.
     compaction: String,
     live_sst_bytes: Option<u64>,
     #[serde(flatten)]
@@ -32,7 +32,6 @@ pub struct Outcome {
 impl Outcome {
     pub fn collect(cell: &Cell, window: &Window, tallies: &[Tally], db: &DB) -> Result<Self> {
         let speed = Speed::measure(window, tallies)?;
-        // Compaction outlives the window, so its totals follow the check, as in the recorded runs.
         let check = Check::read(db, cell.dataset(), tallies)?;
         let stats = db.property_value("rocksdb.stats")?.unwrap_or_default();
         let compaction = stats
@@ -70,8 +69,6 @@ impl Outcome {
     }
 }
 
-/// The operations committed in the window, and their latency from the start
-/// of an operation to the end of the write that committed it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Speed {
     ops: u64,
@@ -111,7 +108,6 @@ impl Speed {
     }
 }
 
-/// The sampled keys read back after the window.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Check {
     checked_keys: usize,

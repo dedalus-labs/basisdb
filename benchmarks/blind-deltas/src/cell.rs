@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! One cell of the matrix: a workload, a size, a durability and a write mode.
-
 use clap::{Args, ValueEnum};
 use rocksdb::WriteOptions;
 use serde::{Deserialize, Serialize};
@@ -97,7 +95,6 @@ impl Cell {
         self.run << 32 | shard.index()
     }
 
-    /// The cell's name without its mode, which both sides of a comparison share.
     pub fn workload(&self) -> String {
         format!("{:?}-{:?} {} {:?}", self.dataset, self.keys, self.size, self.durability)
     }

@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Drives the `blind-deltas` binary through its command line, on databases
-//! small enough to load in a moment.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -32,11 +29,9 @@ fn refusal(output: &Output) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
-/// A loaded database of 8,192 keys and a place for its runs.
 struct Loaded {
     dir: TempDir,
     dataset: &'static str,
-    /// The keys a run picks from.
     key_count: &'static str,
 }
 
@@ -53,7 +48,6 @@ impl Loaded {
         self.dir.path().join(name)
     }
 
-    /// Runs one cell for a second on a copy of `from`, left behind at `to`.
     fn run(&self, [from, to]: [&str; 2], [durability, mode]: [&str; 2]) -> Result<Output> {
         let stats = fs::read_to_string("/proc/diskstats")?;
         let device = stats.split_whitespace().nth(2).context("the host has no block device")?;
@@ -79,8 +73,6 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().context("a temporary path is not UTF-8")
 }
 
-/// Invariant: the README publishes what the checked-in results say.
-/// Witness: each table `summarize` prints from them appears in the README.
 #[test]
 fn readme_tables_match_the_results() -> Result<()> {
     let summary = stdout(blind_deltas(&["summarize", RESULTS])?)?;
@@ -93,9 +85,6 @@ fn readme_tables_match_the_results() -> Result<()> {
     Ok(())
 }
 
-/// Invariant: a blind write leaves the same value as a read-modify-write.
-/// Witness: in every durability, both modes leave each sampled key at the
-/// value computed without the merge operator.
 #[test]
 fn both_modes_leave_the_expected_values() -> Result<()> {
     for dataset in ["counters", "postings"] {
@@ -114,9 +103,6 @@ fn both_modes_leave_the_expected_values() -> Result<()> {
     Ok(())
 }
 
-/// Invariant: only a read-modify-write reads the key it writes.
-/// Witness: when the load wrote half the keys a run picks from, the
-/// read-modify-write stops at a missing key and the blind write does not.
 #[test]
 fn a_blind_write_reads_no_key() -> Result<()> {
     let mut loaded = Loaded::new("counters")?;
@@ -127,9 +113,6 @@ fn a_blind_write_reads_no_key() -> Result<()> {
     Ok(())
 }
 
-/// Invariant: a run whose values differ from the model fails.
-/// Witness: a run on a database an earlier run wrote to holds that run's
-/// adds as well, so it reports mismatches and exits with an error.
 #[test]
 fn a_wrong_value_fails_the_run() -> Result<()> {
     let loaded = Loaded::new("counters")?;
@@ -141,8 +124,6 @@ fn a_wrong_value_fails_the_run() -> Result<()> {
     Ok(())
 }
 
-/// Invariant: a device the kernel does not know fails the run at once.
-/// Witness: the run names the device and leaves no copy of the database.
 #[test]
 fn an_unknown_device_fails_the_run() -> Result<()> {
     let loaded = Loaded::new("counters")?;
@@ -152,9 +133,6 @@ fn an_unknown_device_fails_the_run() -> Result<()> {
     Ok(())
 }
 
-/// Invariant: the summary never hides a failed run or a missing mode.
-/// Witness: it refuses the checked-in results once one run reports a
-/// mismatch, and once every blind run is gone.
 #[test]
 fn the_summary_refuses_bad_results() -> Result<()> {
     let dir = TempDir::new()?;

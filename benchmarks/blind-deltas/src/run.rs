@@ -22,7 +22,7 @@ use crate::host::{Snapshot, Window};
 use crate::keys::Shard;
 use crate::outcome::Outcome;
 use crate::store;
-use crate::writer::{Phase, Signal, Tally, Writer};
+use crate::writer::{Phase, Signal, Writer};
 
 #[derive(Args)]
 pub struct Run {
@@ -31,7 +31,7 @@ pub struct Run {
     /// The loaded database, left unchanged.
     #[arg(long)]
     pristine: PathBuf,
-    /// Where the run's copy goes, which must not exist.
+    /// Where the run's copy goes. It must not exist.
     #[arg(long)]
     dir: PathBuf,
     /// The block device under `dir`, as /proc/diskstats names it.
@@ -50,14 +50,16 @@ pub struct Run {
 
 impl Run {
     pub fn run(&self) -> Result<Outcome> {
-        // A wrong device name fails here, before any writer starts.
         Snapshot::take(&self.device)?;
         let mut options = store::options(self.cell.dataset());
         options.set_disable_auto_compactions(true);
         let pristine = DB::open(&options, &self.pristine)?;
-        // A checkpoint hard-links the SST files, so compacting the copy leaves the original alone.
+        // A checkpoint hard-links the immutable SST files, so the copy is instant
+        // and the run's compactions never touch the pristine files.
         Checkpoint::new(&pristine)?.create_checkpoint(&self.dir)?;
-        drop(pristine);
+        drop((pristine, options));
+        // Reads every SST file in `dir` once, so the run starts with the whole
+        // database in the page cache.
         if self.prewarm {
             for entry in fs::read_dir(&self.dir)? {
                 let path = entry?.path();
@@ -67,31 +69,26 @@ impl Run {
             }
         }
         let db = DB::open(&store::options(self.cell.dataset()), &self.dir)?;
-        let (window, tallies) = self.drive(&db)?;
-        Outcome::collect(&self.cell, &window, &tallies, &db)
-    }
-
-    /// Runs the writers through the warmup and the measured window.
-    fn drive(&self, db: &DB) -> Result<(Window, Vec<Tally>)> {
         let writers = Shard::split(self.writers)
-            .map(|shard| Writer::new(db, &self.cell, shard))
+            .map(|shard| Writer::new(&db, &self.cell, shard))
             .collect::<Result<Vec<_>>>()?;
         let signal = Signal::new();
-        thread::scope(|scope| {
+        let (start, end, tallies) = thread::scope(|scope| {
             let running: Vec<_> =
                 writers.into_iter().map(|writer| scope.spawn(|| writer.run(&signal))).collect();
             thread::sleep(Duration::from_secs(self.warmup_seconds));
-            // The scope waits for the writers, so they stop before any error returns.
             let start = Snapshot::take(&self.device);
             signal.enter(Phase::Measure);
             thread::sleep(Duration::from_secs(self.measure_seconds));
             signal.enter(Phase::Stop);
             let end = Snapshot::take(&self.device);
-            let tallies = running
+            let tallies: Result<Vec<_>> = running
                 .into_iter()
                 .map(|writer| writer.join().map_err(|_| Error::WriterPanicked)?)
-                .collect::<Result<_>>()?;
-            Ok((Window::between(start?, end?), tallies))
-        })
+                .collect();
+            (start, end, tallies)
+        });
+        let (tallies, window) = (tallies?, Window::between(start?, end?));
+        Outcome::collect(&self.cell, &window, &tallies, &db)
     }
 }

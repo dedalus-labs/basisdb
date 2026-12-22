@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! The key space, how it splits between writers and how a writer picks keys.
-
 use clap::ValueEnum;
 use rand::RngExt;
 use rand::rngs::SmallRng;
@@ -19,8 +17,9 @@ const ZIPF_EXPONENT: f64 = 0.99;
 /// One key in this many is in the model the check compares against.
 const SAMPLE_ONE_IN: u64 = 64;
 
-/// A prime above any shard's key count, so multiplying by it modulo the count
-/// scatters the hot Zipf ranks without collisions.
+/// A prime larger than any shard's key count, so multiplying by it modulo
+/// the count is a bijection. It scatters the hot ranks of a Zipf shard
+/// across the key space instead of packing them into adjacent blocks.
 const SCRAMBLE: u128 = 2_654_435_761;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,13 +34,14 @@ impl Key {
         self.0
     }
 
-    /// Big-endian, so byte order is id order.
     pub fn bytes(self) -> [u8; 8] {
         self.0.to_be_bytes()
     }
 
-    /// Whether the key is in the model, by a hash that covers every shard and rank.
+    /// Whether the key is in the model. The hash spreads the sample over every
+    /// shard and every rank.
     pub fn is_sampled(self) -> bool {
+        // A 64-bit finalizer that spreads nearby ids across the whole range.
         let mut hash = self.0;
         hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -49,8 +49,9 @@ impl Key {
     }
 }
 
-/// One writer's share of the keys: the ids congruent to `index` modulo
-/// `count`, so no two writers touch a key and none needs a lock.
+/// Writer `index` of `count` owns the ids congruent to `index` modulo
+/// `count`, so no two writers touch a key and the read-modify-write needs no
+/// lock.
 #[derive(Clone, Copy)]
 pub struct Shard {
     index: u64,
@@ -78,7 +79,7 @@ pub enum KeyChoice {
     Zipf,
 }
 
-/// Picks from the `count` keys of one shard.
+/// Picks the keys of one writer's shard.
 pub struct Keys {
     sampler: Sampler,
     shard: Shard,

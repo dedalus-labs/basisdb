@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! The two datasets: their loaded values, their read-modify-write step and
-//! the model the correctness check compares against.
+//! The two datasets, their values and the model the correctness check
+//! compares against.
 //!
 //! An operation is a key and an argument. A counter's argument is the amount
 //! to add. A posting's argument is the document id to add to the term's list.
+//! Either way the blind operand is the argument as 8 little-endian bytes, and
+//! a posting operand is a list of one id.
 
 use std::collections::BTreeSet;
 
@@ -20,7 +22,8 @@ use crate::error::Result;
 use crate::keys::Key;
 use crate::value::{Counter, Postings};
 
-/// The ids each term's posting list holds after the load, 512 bytes in all.
+/// The ids each term's posting list holds after the load. 64 ids of 8 bytes
+/// make a 512-byte value.
 const BASE_POSTINGS: usize = 64;
 
 /// Loaded document ids lie below this bound and new ones above it, so a new
@@ -47,7 +50,8 @@ impl Dataset {
         }
     }
 
-    /// The read-modify-write step: the value after `argument` applies to `current`.
+    /// The read-modify-write step: the value after applying `argument` to
+    /// `current`.
     pub fn apply(self, current: &[u8], argument: u64) -> Result<Vec<u8>> {
         match self {
             Self::Counters => Ok(Counter::decode(current)?.add(argument).encode()),
@@ -59,8 +63,9 @@ impl Dataset {
         }
     }
 
-    /// The value `key` must hold after every argument, computed without the
-    /// merge operator or `apply`, so the check tests both.
+    /// The value `key` must hold after the load and then every argument in
+    /// `arguments`, computed without the merge operator or `apply`, so the
+    /// check tests them rather than repeating them.
     pub fn expected(self, key: Key, arguments: &[u64]) -> Result<Vec<u8>> {
         let base = self.base_value(key);
         match self {

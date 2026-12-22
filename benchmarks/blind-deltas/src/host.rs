@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
-/// The kernel counts sectors of 512 bytes whatever the device's own size.
 const SECTOR_BYTES: u64 = 512;
 
-/// The cumulative I/O counters of one block device.
+/// The cumulative I/O counters of one block device. Sectors are 512 bytes
+/// whatever the device's own sector size.
 struct Disk {
     reads: u64,
     read_sectors: u64,
@@ -27,7 +27,8 @@ struct Disk {
 }
 
 impl Disk {
-    /// Reads the device's line of /proc/diskstats, whose third field is its name.
+    /// Reads `device`'s line of /proc/diskstats. Fields 4, 6, 8 and 10 are
+    /// reads completed, sectors read, writes completed and sectors written.
     fn read(device: &str) -> Result<Self> {
         let stats = fs::read_to_string("/proc/diskstats")?;
         let line = stats
@@ -49,10 +50,10 @@ impl Disk {
     }
 }
 
-/// The counters at one instant, with the CPU time of all this process's threads.
 pub struct Snapshot {
     at: Instant,
     disk: Disk,
+    /// The CPU time this process has used, user and system, all threads.
     busy: Duration,
 }
 
@@ -69,7 +70,6 @@ impl Snapshot {
     }
 }
 
-/// The measured window.
 pub struct Window {
     start: Snapshot,
     end: Snapshot,
@@ -103,7 +103,6 @@ impl Window {
     }
 }
 
-/// What the device and the CPUs did per second of the window.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Usage {
     read_iops: f64,
@@ -130,7 +129,6 @@ impl Usage {
         self.write_mb_per_second
     }
 
-    /// 100 is one core.
     pub fn cpu_percent(&self) -> f64 {
         self.cpu_percent
     }

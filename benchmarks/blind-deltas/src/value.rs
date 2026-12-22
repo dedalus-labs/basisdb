@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! The two kinds of value a key holds, as bytes on disk and in memory.
-
 use std::cmp::Ordering;
 
 use rocksdb::MergeOperands;
@@ -13,7 +11,6 @@ use crate::error::{Error, Result};
 
 const WORD: usize = 8;
 
-/// A 64-bit counter, stored as 8 little-endian bytes.
 #[derive(Clone, Copy, Default)]
 pub struct Counter(u64);
 
@@ -24,7 +21,6 @@ impl Counter {
         Ok(Self(u64::from_le_bytes(bytes)))
     }
 
-    /// Adds the operands to the base, or to zero when there is none.
     pub fn merge(base: Option<&[u8]>, operands: &MergeOperands) -> Result<Vec<u8>> {
         let mut sum = base.map(Self::decode).transpose()?.unwrap_or_default();
         for operand in operands {
@@ -41,14 +37,11 @@ impl Counter {
         self.0
     }
 
-    /// The sum, wrapping at 64 bits.
     pub fn add(self, amount: u64) -> Self {
         Self(self.0.wrapping_add(amount))
     }
 }
 
-/// The document ids of one term, ascending and distinct, 8 little-endian
-/// bytes each.
 #[derive(Default)]
 pub struct Postings(Vec<u64>);
 
@@ -67,7 +60,6 @@ impl Postings {
         Ok(Self(words.iter().map(|word| u64::from_le_bytes(*word)).collect()))
     }
 
-    /// Adds the operands' ids to the base, or to an empty list when there is none.
     pub fn merge(base: Option<&[u8]>, operands: &MergeOperands) -> Result<Vec<u8>> {
         let mut added = Vec::new();
         for operand in operands {

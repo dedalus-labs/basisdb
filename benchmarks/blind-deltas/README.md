@@ -141,8 +141,8 @@ with the median throughput.
   `nix` 0.32.0, `clap` 4.6.10, `serde` 1.0.229, `serde_json` 1.0.154 and
   `anyhow` 1.0.105.
 - **Harness:** the runs used the Rust in commit
-  [`9bb8681`](https://github.com/dedalus-labs/basisdb/commit/9bb8681). It has
-  been restructured since and not measured again.
+  [`9bb868119020fe2c258191b34b0dd64c720887fc`](https://github.com/dedalus-labs/basisdb/commit/9bb868119020fe2c258191b34b0dd64c720887fc).
+  It has been restructured since and not measured again.
 
 Nothing else ran on the instance, so the runs pointed `BLIND_LOCK` at a lock
 file of their own.
@@ -247,22 +247,26 @@ posting lists that fit in memory, where neither mode reads the device to speak
 of. To add one 8-byte id, the read-modify-write rewrites a list that starts at
 512 bytes and grows with every hit. That costs about 58 KB of device writes
 per operation, against 0.2 KB for the blind write. So we were wrong to expect a
-gain only when the read costs I/O.
+gain only when the read costs I/O. The lists of hot terms keep growing through
+the 30 s warmup and the 120 s window, so the 25.9x depends on the length of the
+run.
 
 **Small values gain when the read misses memory.** At ten times the memory cap,
 each batched read-modify-write of a uniform counter costs about one device
 read, 25,332 a second for 26,550 operations. The blind write costs almost
-none, 0.4 a second, and runs 12.6x faster. Zipf keys hit the cache more often, so their gain is about
-half that.
+none, 0.4 a second, and runs 12.6x faster. Zipf keys hit the cache more often,
+so their gain is about half that.
 
 **A sync on every write hides most of it.** Every blind cell in that mode lands
-near 20,000 operations a second, because each of the four writers takes about
-230 us per operation, sync included. Group commit is what lets the rest of the gain through.
+near 20,000 operations a second across the four writers. The median operation
+takes about 230 us from start to finish, sync included. Group commit is what
+lets the rest of the gain through.
 
 **It does little for small values in memory.** Uniform counters that fit gain
-1.5x batched and 1.4x without a log. Zipf counters that fit gain nothing. The
-batched cells are level, 0.98x with overlapping runs, though the blind one uses
-less than half the CPU. Without a log the blind write is slower in every run,
+1.5x batched and 1.4x without a log. Zipf counters that fit gain nothing
+batched or without a log, and 1.14x with a sync on every write. The batched
+cells are level, 0.98x with overlapping runs, though the blind one uses less
+than half the CPU. Without a log the blind write is slower in every run,
 0.95x. Median latency can also rise: batched, it goes from 649 to 973 us for
 Zipf counters and from 971 to 1,119 us for uniform ones.
 
