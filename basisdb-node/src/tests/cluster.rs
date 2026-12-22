@@ -73,10 +73,18 @@ impl Cluster {
     }
 
     pub(super) async fn start_local(dir: &std::path::Path, late: &[usize]) -> Result<Self> {
+        Self::start_local_with(dir, late, StoreConfig::default()).await
+    }
+
+    pub(super) async fn start_local_with(
+        dir: &std::path::Path,
+        late: &[usize],
+        store: StoreConfig,
+    ) -> Result<Self> {
         Self::open(
             dir,
             8,
-            StoreConfig::default(),
+            store,
             late,
             &[],
             Options { backend: Backend::default(), ..Options::default() },

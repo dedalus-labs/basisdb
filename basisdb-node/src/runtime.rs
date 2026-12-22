@@ -120,6 +120,7 @@ pub(crate) struct RaftRuntime {
     proposals: Histogram,
     /// Names each snapshot receive's own file.
     next_rx: AtomicU64,
+    pub(crate) snapshot_receive: Arc<tokio::sync::Semaphore>,
 }
 
 impl RaftRuntime {

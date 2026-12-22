@@ -63,6 +63,10 @@ impl SnapshotFile {
 }
 
 impl RaftRuntime {
+    pub(crate) fn snapshot_gc(&self) -> Option<super::snapshot_gc::SnapshotGc> {
+        self.snapshot.gc.clone()
+    }
+
     /// Decode the received file and hand it to the Ready loop with the request. Raft decides
     /// whether to install it (Figure 5.3 step 8: reset the state machine from the snapshot).
     pub(crate) async fn install_snapshot(
@@ -70,18 +74,25 @@ impl RaftRuntime {
         message: Message,
         incoming: snapshot::Incoming,
         bundle: Option<snapshot::Bundle>,
+        hold: Option<fs_err::File>,
     ) -> Result<(), RuntimeError> {
         if self.failed() {
             return Err(RuntimeError::Failed);
         }
         let gc = self.snapshot.gc.clone();
-        let hold = super::snapshot_gc::SnapshotGc::acquire(gc.clone()).await?;
+        let staged = hold.is_some();
+        let hold = match hold {
+            Some(hold) => Some(hold),
+            None => super::snapshot_gc::SnapshotGc::acquire(gc.clone()).await?,
+        };
         // Keep the file and GC hold alive even if the RPC is cancelled during extraction.
         let (incoming, state) = tokio::task::spawn_blocking(move || {
             let local = gc.as_ref().and_then(super::snapshot_gc::SnapshotGc::local_directory);
-            let mut state = match (local, bundle) {
-                (Some(root), Some(bundle)) => bundle.extract(incoming.path(), root)?,
-                (None, None) => snapshot::read_file(incoming.path())?.1,
+            let mut state = match (local, bundle, staged) {
+                (Some(root), Some(bundle), false) => bundle.extract(incoming.path(), root)?,
+                (None, None, false) | (Some(_), None, true) => {
+                    snapshot::read_file(incoming.path())?.1
+                }
                 _ => return Err(snapshot::SnapshotError::StoreMismatch),
             };
             state.snapshot_hold = hold.map(std::sync::Arc::new);

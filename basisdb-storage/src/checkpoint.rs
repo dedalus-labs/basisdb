@@ -220,14 +220,7 @@ impl RunCheckpoint {
             }
             transfer(&*self.shared.store, run.location(), store, &target, file).await?;
         }
-        let bytes = manifest.encode();
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let path = join_path(shared_root, &RunCheckpoint::manifest_path(&digest));
-        let options = PutOptions { mode: PutMode::Create, ..PutOptions::default() };
-        match store.put_opts(&path, bytes.into(), options).await {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(digest),
-            Err(error) => Err(Error::store(&path, error)),
-        }
+        Self::publish_manifest(store, shared_root, manifest).await
     }
 
     pub async fn publish_manifest(
