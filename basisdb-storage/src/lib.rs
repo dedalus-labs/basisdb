@@ -42,7 +42,7 @@ pub use checkpoint::RunCheckpoint;
 pub use engine::{Engine, EngineOptions, EnginePin, Reader};
 pub use error::{Corruption, Error};
 pub use flush::{Compacted, Compaction, FrozenFlush, WrittenFlush};
-pub use manifest::{FileRef, Manifest};
+pub use manifest::{CheckpointFile, FileRef, Manifest};
 pub use snapshots::{Snapshot, Snapshots};
 pub use span::Span;
 

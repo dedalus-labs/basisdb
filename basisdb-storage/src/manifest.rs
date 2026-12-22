@@ -44,6 +44,13 @@ pub struct Manifest {
     pub runs: Vec<FileRef>,
     /// The caller's state at `applied`, committed atomically with the runs.
     pub checkpoint: Arc<[u8]>,
+    pub checkpoint_file: Option<CheckpointFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointFile {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +78,7 @@ impl Manifest {
             watermark: 0,
             runs: Vec::new(),
             checkpoint: Arc::default(),
+            checkpoint_file: None,
         }
     }
 
@@ -82,6 +90,10 @@ impl Manifest {
         }
         self.runs.iter().for_each(|file| file.encode(&mut body));
         put_bytes(&mut body, &self.checkpoint);
+        if let Some(file) = &self.checkpoint_file {
+            put_varint(&mut body, file.bytes);
+            body.extend_from_slice(&file.sha256);
+        }
         let mut out = Sha256::digest(&body).to_vec();
         out.extend_from_slice(&body);
         out
@@ -102,11 +114,28 @@ impl Manifest {
         let (sequence, applied, watermark) = (reader.varint()?, reader.varint()?, reader.varint()?);
         let count = reader.length()?;
         let runs = (0..count).map(|_| FileRef::decode(&mut reader)).collect::<Result<_, _>>()?;
-        let checkpoint = Arc::from(reader.bytes("manifest checkpoint")?);
+        let checkpoint: Arc<[u8]> = Arc::from(reader.bytes("manifest checkpoint")?);
+        let checkpoint_file = if reader.is_empty() {
+            None
+        } else {
+            if !checkpoint.is_empty() {
+                return Err(Corruption::ManifestTrailingBytes);
+            }
+            let bytes = reader.varint()?;
+            if bytes == 0 {
+                return Err(Corruption::ManifestTrailingBytes);
+            }
+            let mut sha256 = [0; 32];
+            sha256.copy_from_slice(reader.take(32, "checkpoint digest")?);
+            if sha256 == [0; 32] {
+                return Err(Corruption::ManifestTrailingBytes);
+            }
+            Some(CheckpointFile { bytes, sha256 })
+        };
         if !reader.is_empty() {
             return Err(Corruption::ManifestTrailingBytes);
         }
-        Ok(Manifest { sequence, applied, watermark, runs, checkpoint })
+        Ok(Manifest { sequence, applied, watermark, runs, checkpoint, checkpoint_file })
     }
 }
 
