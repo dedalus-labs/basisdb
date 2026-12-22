@@ -17,13 +17,8 @@ background at checkpoints. Expiration takes priority when advancing the
 history watermark makes part of a run reclaimable.
 
 By default, a follower receives a snapshot directly from the leader.
-The leader streams the reference, manifest
-and run contents in manifest order under one signature. The receiver bounds
-staging by its configured per-range storage limit plus metadata. It verifies
-the signature, validates lengths and digests, syncs each object, then publishes
-the manifest last. Only locally derived digest paths are used. Raft still
-decides whether to install the snapshot. The sender and receiver pin the
-objects against collection during transfer and installation.
+The object-framed protocol below bounds temporary staging while transferring
+application state larger than that allowance.
 
 With `storage.shared_dir`, the node publishes checkpoints in a directory
 mounted by all replicas. Raft sends the reference. Each follower verifies

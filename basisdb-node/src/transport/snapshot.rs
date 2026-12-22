@@ -5,8 +5,9 @@
 
 //! Snapshot transfer (dissertation chapter 5). The first chunk's header is
 //! one JSON line naming the range, the sender, its advertised Raft address and
-//! its term. The body is the leader's `snapshot/current` followed, on separate
-//! volumes, by its manifest and run files. The final signature covers it all.
+//! its term. Separate-volume snapshots authenticate metadata first, then each
+//! object with the same context and its frame number. Legacy streams retain
+//! one signature over the complete snapshot.
 
 use std::io;
 use std::net::SocketAddr;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use basisdb_proto::generated::basisdb::raft::v1::SnapshotChunk;
+use basisdb_storage::{CheckpointFile, RunCheckpoint};
 use connectrpc::{ConnectError, ErrorCode, InboundStream};
 use dedalus_raft::raft::{InstallSnapshotRequest, Message, Payload};
 use dedalus_raft::{NodeId, SnapshotOutcome, Term};
@@ -43,7 +45,7 @@ pub(super) const MAX_CHUNK_BYTES: usize = READ_CHUNK_BYTES + MAX_ENVELOPE_BYTES;
 
 type InboundChunk = connectrpc::StreamMessage<SnapshotChunk>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Envelope {
     range: RangeId,
     from: NodeId,
@@ -52,10 +54,16 @@ struct Envelope {
     term: Term,
     #[serde(skip_serializing_if = "Option::is_none")]
     bundle: Option<snapshot::Bundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objects: Option<snapshot::Bundle>,
+    #[serde(default)]
+    frame: u64,
 }
 
 #[derive(Debug, Error)]
 enum IncomingError {
+    #[error("snapshot receive stalled for {SNAPSHOT_IDLE_TIMEOUT:?}")]
+    Stalled(#[from] tokio::time::error::Elapsed),
     #[error("snapshot stream could not be read")]
     Stream(#[source] ConnectError),
     #[error("snapshot file I/O failed")]
@@ -81,6 +89,7 @@ enum IncomingError {
 impl From<IncomingError> for ConnectError {
     fn from(error: IncomingError) -> Self {
         let code = match &error {
+            IncomingError::Stalled(_) => ErrorCode::DeadlineExceeded,
             IncomingError::Io(_) | IncomingError::Signer => ErrorCode::Internal,
             IncomingError::InvalidSignature => ErrorCode::Unauthenticated,
             IncomingError::TooLarge { .. } => ErrorCode::ResourceExhausted,
@@ -121,8 +130,15 @@ impl PeerTransport {
                     return;
                 }
             };
-            let envelope =
-                Envelope { range, from, raft_addr: transport.raft_addr, term, bundle: None };
+            let envelope = Envelope {
+                range,
+                from,
+                raft_addr: transport.raft_addr,
+                term,
+                bundle: None,
+                objects: None,
+                frame: 0,
+            };
             let local = gc.as_ref().and_then(SnapshotGc::local_directory);
             let outcome = match post_snapshot(&transport, addr, envelope, &path, local).await {
                 Ok(()) => {
@@ -150,36 +166,41 @@ async fn post_snapshot(
 ) -> Result<()> {
     let mut file = File::open(path).await.context("opening snapshot")?;
     let mut objects = Vec::new();
+    let mut marker = Vec::new();
+    let mut payload = None;
     if let Some(root) = local {
-        let (bundle, files) = snapshot::Bundle::files(&mut file, root).await?;
-        envelope.bundle = Some(bundle);
+        let (bundle, files, image, checkpoint) = snapshot::Bundle::files(&mut file, root).await?;
+        envelope.objects = Some(bundle);
         objects = files;
+        marker = image;
+        payload = checkpoint;
     }
-    let mut header = serde_json::to_vec(&envelope).context("encoding snapshot header")?;
-    header.push(b'\n');
-    let mut signer = transport.key.signer().context("signing Raft snapshot")?;
     let (chunks, mut body) = mpsc::channel(1);
     let upload = async move {
-        signer.update(&header);
-        offer(&chunks, SnapshotChunk { header, ..Default::default() }).await?;
-        let mut piece = vec![0; READ_CHUNK_BYTES];
         let mut objects = objects.into_iter();
-        loop {
-            let read = file.read(&mut piece).await.context("reading snapshot")?;
-            if read == 0 {
-                let Some(next) = objects.next() else { break };
-                file = File::open(next).await.context("opening snapshot object")?;
-                continue;
-            }
-            if !transport.snapshot_chunk_delay.is_zero() {
-                tokio::time::sleep(transport.snapshot_chunk_delay).await;
-            }
-            let data = piece[..read].to_vec();
-            signer.update(&data);
-            offer(&chunks, SnapshotChunk { data, ..Default::default() }).await?;
+        if let Some(first) = objects.next() {
+            file = File::open(first).await.context("opening snapshot manifest")?;
         }
-        let signature = signer.finish();
-        offer(&chunks, SnapshotChunk { signature, ..Default::default() }).await
+        loop {
+            let prefix = std::mem::take(&mut marker);
+            send_frame(transport, &envelope, prefix.as_slice().chain(&mut file), &chunks).await?;
+            let next = if let Some(next) = objects.next() {
+                next
+            } else {
+                let Some(payload) = payload.as_mut().filter(|file| file.bytes > 0) else {
+                    break;
+                };
+                let root = local.context("payload without a local repository")?;
+                let CheckpointFile { bytes: remaining, sha256 } = payload;
+                let path = root.join(RunCheckpoint::payload_path(sha256));
+                let bytes = fs_err::tokio::read(&path).await?;
+                *sha256 = RunCheckpoint::next_payload(&bytes, sha256, remaining)?;
+                path
+            };
+            file = File::open(next).await.context("opening snapshot object")?;
+            envelope.frame += 1;
+        }
+        Ok::<_, anyhow::Error>(())
     };
     let call = async {
         let chunks = futures_util::stream::poll_fn(move |cx| body.poll_recv(cx));
@@ -188,6 +209,33 @@ async fn post_snapshot(
     };
     tokio::try_join!(upload, call)?;
     Ok(())
+}
+
+async fn send_frame(
+    transport: &PeerTransport,
+    envelope: &Envelope,
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    chunks: &mpsc::Sender<SnapshotChunk>,
+) -> Result<()> {
+    let mut header = serde_json::to_vec(envelope).context("encoding snapshot header")?;
+    header.push(b'\n');
+    let mut signer = transport.key.signer().context("signing Raft snapshot")?;
+    signer.update(&header);
+    offer(chunks, SnapshotChunk { header, ..Default::default() }).await?;
+    let mut piece = vec![0; READ_CHUNK_BYTES];
+    loop {
+        let read = reader.read(&mut piece).await.context("reading snapshot")?;
+        if read == 0 {
+            break;
+        }
+        if !transport.snapshot_chunk_delay.is_zero() {
+            tokio::time::sleep(transport.snapshot_chunk_delay).await;
+        }
+        let data = piece[..read].to_vec();
+        signer.update(&data);
+        offer(chunks, SnapshotChunk { data, ..Default::default() }).await?;
+    }
+    offer(chunks, SnapshotChunk { signature: signer.finish(), ..Default::default() }).await
 }
 
 /// Hand `chunk` to the request body, failing a transfer that makes no progress
@@ -204,16 +252,71 @@ pub(super) async fn receive(
     mut chunks: InboundStream<SnapshotChunk>,
 ) -> Result<(), ConnectError> {
     // The first header names the range; the signature over it is checked with the rest.
-    let first = chunks.next().await.ok_or(IncomingError::MissingEnvelope)?;
-    let first = first.map_err(IncomingError::Stream)?;
+    let first = next_chunk(&mut chunks).await?.ok_or(IncomingError::MissingEnvelope)?;
     let range = parse_envelope(first.view().header)?.range;
     let runtime = &ranges.get(range).ok_or(IncomingError::UnknownRange { range })?.runtime;
+    let receive = runtime
+        .snapshot_receive
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ConnectError::resource_exhausted("snapshot receive already active"))?;
     let dir = snapshot::create_dir(&runtime.config().snapshot_dir()).map_err(internal)?;
-    let incoming = runtime.incoming(&dir);
+    let mut incoming = runtime.incoming(&dir);
+    incoming.reserve(receive);
     let signer = runtime.config().raft_key.signer().ok_or(IncomingError::Signer)?;
-    let chunks = futures_util::stream::iter([Ok(first)]).chain(chunks);
+    let mut chunks = futures_util::stream::iter([Ok(first)]).chain(chunks);
     let limit = transfer_limit(runtime.config());
-    let envelope = stream_incoming(signer, chunks, incoming.path(), limit).await?;
+    let envelope = stream_incoming(signer, &mut chunks, incoming.path(), limit).await?;
+    if envelope.frame != 0 || (envelope.objects.is_some() && envelope.bundle.is_some()) {
+        return Err(IncomingError::Misordered.into());
+    }
+    let hold = if let Some(bundle) = &envelope.objects {
+        let gc = runtime
+            .snapshot_gc()
+            .ok_or_else(|| internal(snapshot::SnapshotError::StoreMismatch))?;
+        let root =
+            gc.local_directory().ok_or_else(|| internal(snapshot::SnapshotError::StoreMismatch))?;
+        let mut hold = SnapshotGc::acquire(Some(gc.clone()))
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal(snapshot::SnapshotError::StoreMismatch))?;
+        let mut receiver =
+            snapshot::ObjectReceiver::new(bundle, incoming.path(), root).map_err(internal)?;
+        fs_err::tokio::remove_file(incoming.path()).await.map_err(internal)?;
+        let mut expected = envelope.clone();
+        while receiver.pending() {
+            expected.frame = expected.frame.checked_add(1).ok_or(IncomingError::Misordered)?;
+            let signer = runtime.config().raft_key.signer().ok_or(IncomingError::Signer)?;
+            let frame = stream_incoming(signer, &mut chunks, incoming.path(), limit).await?;
+            if frame != expected {
+                return Err(IncomingError::Misordered.into());
+            }
+            let (next, received, pin) = tokio::task::spawn_blocking(move || {
+                receiver.promote(incoming.path())?;
+                Ok::<_, snapshot::SnapshotError>((receiver, incoming, hold))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            receiver = next;
+            incoming = received;
+            hold = pin;
+        }
+        if next_chunk(&mut chunks).await?.is_some() {
+            return Err(IncomingError::Misordered.into());
+        }
+        let (received, pin) = tokio::task::spawn_blocking(move || {
+            receiver.finish(incoming.path())?;
+            Ok::<_, snapshot::SnapshotError>((incoming, hold))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        incoming = received;
+        Some(pin)
+    } else {
+        None
+    };
     let meta = snapshot::read_meta(incoming.path()).map_err(|error| {
         ConnectError::invalid_argument(format!("{:#}", anyhow::Error::new(error)))
     })?;
@@ -226,7 +329,13 @@ pub(super) async fn receive(
     runtime
         .validate_message(&message, envelope.raft_addr)
         .map_err(|error| ConnectError::invalid_argument(error.to_string()))?;
-    runtime.install_snapshot(message, incoming, envelope.bundle).await.map_err(internal)
+    runtime.install_snapshot(message, incoming, envelope.bundle, hold).await.map_err(internal)
+}
+
+async fn next_chunk(
+    chunks: &mut (impl Stream<Item = Result<InboundChunk, ConnectError>> + Unpin),
+) -> Result<Option<InboundChunk>, IncomingError> {
+    timeout(SNAPSHOT_IDLE_TIMEOUT, chunks.next()).await?.transpose().map_err(IncomingError::Stream)
 }
 
 // The receiver owns the limit. A local snapshot can contain every live
@@ -252,8 +361,7 @@ async fn stream_incoming(
     let mut envelope = None;
     let mut signature = None;
     let mut remaining = limit;
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(IncomingError::Stream)?;
+    while let Some(chunk) = next_chunk(&mut chunks).await? {
         let chunk = chunk.view();
         if signature.is_some() {
             return Err(IncomingError::Misordered);
@@ -271,6 +379,9 @@ async fn stream_incoming(
         file.write_all(chunk.data).await?;
         if !chunk.signature.is_empty() {
             signature = Some(chunk.signature.to_owned());
+            if envelope.as_ref().is_some_and(|envelope| envelope.objects.is_some()) {
+                break;
+            }
         }
     }
     if !signer.verify(signature.as_deref().unwrap_or_default()) {
@@ -299,7 +410,148 @@ fn internal(error: impl std::error::Error + Send + Sync + 'static) -> ConnectErr
 
 #[cfg(test)]
 mod tests {
+    use std::future::IntoFuture;
+
+    use basisdb_mvcc::{Events, Txn};
+    use basisdb_storage::{Engine, EngineOptions};
+    use object_store::local::LocalFileSystem;
+    use sha2::{Digest, Sha256};
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::command::KvState;
+    use crate::incarnation::{MemberId, Slot};
+    use crate::snapshot::Image;
+
+    /// Invariant: idle receives release staging without preventing legacy transfers.
+    /// Witness: old streams and oversized legacy payloads install after body and EOF stalls expire.
+    #[tokio::test]
+    async fn invariant_legacy_inline_checkpoint_transfer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs_err::create_dir_all(&source)?;
+        let store = Arc::new(LocalFileSystem::new_with_prefix(&source)?);
+        let mut engine = Engine::open(store, "replica".into(), EngineOptions::default()).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut config = crate::tests::test_config(&directory.path().join("receiver"));
+        config.backend = crate::Backend::default();
+        config.join = true;
+        config.store.max_bytes = 1 << 20;
+        config.raft_addr = address;
+        config.peers.insert(Slot(0), address);
+        let sender = MemberId::first(Slot(1)).node();
+        let (ranges, runtime, state) = Ranges::open_first(&config).await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks
+            .spawn(axum::serve(listener, crate::transport::raft_app(ranges.clone())).into_future());
+        let driver = runtime.clone();
+        let mut drivers = tokio::task::JoinSet::new();
+        drivers.spawn(async move { driver.run().await });
+        let transport = PeerTransport::new(config.raft_key.clone(), address, Duration::ZERO, None);
+        let node = dedalus_raft::RaftNode::new(
+            crate::raft_config(Slot(1)),
+            &[sender, runtime.member().node()],
+        );
+        for (index, length) in [(1, 7), (2, (72 << 20) + 17)] {
+            let mut meta = node.snapshot_meta().clone();
+            meta.index = index;
+            meta.term = 1;
+            let document = format!("{{\"payload\":\"{}\"}}", "x".repeat(length));
+            let mut data = KvState::default();
+            data.applied = index;
+            data.tables.insert("docs".into(), vec![document.clone()]);
+            engine.apply(index, Txn::default(), Events::Skip).await?;
+            let payload = postcard::to_stdvec(&(meta.clone(), data))?;
+            let flush = engine.freeze_checkpoint(index, payload)?.write().await?;
+            engine.install_flush(flush).await?;
+            assert_eq!(engine.manifest().runs, []);
+            let path = source.join(format!("replica/manifests/{:020}", engine.manifest().sequence));
+            let bytes = fs_err::read(path)?;
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            assert!(RunCheckpoint::decode(&bytes, &digest)?.checkpoint_file.is_none());
+            let legacy = source.join(RunCheckpoint::manifest_path(&digest));
+            fs_err::create_dir_all(legacy.parent().context("manifest parent")?)?;
+            fs_err::write(&legacy, &bytes)?;
+            let marker = snapshot::write_temp(&source, &Image::reference(meta, digest))?;
+            let original = fs_err::read(&marker)?;
+            let mut envelope = Envelope {
+                range: RangeId(1),
+                from: sender,
+                raft_addr: address,
+                term: 1,
+                bundle: None,
+                objects: None,
+                frame: 0,
+            };
+            let bundle: snapshot::Bundle = serde_json::from_value(serde_json::json!({
+                "marker": original.len(), "manifest": bytes.len()
+            }))?;
+            let (quiet, mut body) = mpsc::channel(4);
+            if index == 1 {
+                let mut idle = envelope.clone();
+                idle.objects = Some(bundle.clone());
+                send_frame(
+                    &transport,
+                    &idle,
+                    [original.as_slice(), bytes.as_slice()].concat().as_slice(),
+                    &quiet,
+                )
+                .await?;
+            } else {
+                let mut header = serde_json::to_vec(&envelope)?;
+                header.push(b'\n');
+                quiet.send(SnapshotChunk { header, ..Default::default() }).await?;
+            }
+            let (waiting, entered) = tokio::sync::oneshot::channel();
+            let mut waiting = Some(waiting);
+            let stream = futures_util::stream::poll_fn(move |cx| {
+                let next = body.poll_recv(cx);
+                if next.is_pending()
+                    && let Some(waiting) = waiting.take()
+                {
+                    let _ = waiting.send(());
+                }
+                next.map(|chunk| chunk.map(|chunk| Ok(InboundChunk::from_message(&chunk))))
+            });
+            let mut idle = Box::pin(receive(&ranges, Box::pin(stream)));
+            tokio::select! {
+                result = &mut idle => anyhow::bail!("quiet receive ended early: {result:?}"),
+                result = entered => result?,
+            }
+            assert_eq!(runtime.snapshot_receive.available_permits(), 0);
+            tokio::time::pause();
+            tokio::time::advance(SNAPSHOT_IDLE_TIMEOUT).await;
+            let expired = timeout(SNAPSHOT_IDLE_TIMEOUT, idle).await;
+            tokio::time::resume();
+            assert_eq!(expired?.unwrap_err().code, ErrorCode::DeadlineExceeded);
+            assert_eq!(runtime.snapshot_receive.available_permits(), 1);
+            let lock = fs_err::File::open(
+                config.for_range(RangeId(1)).run_directory().join("shared/collection.lock"),
+            )?;
+            lock.file().try_lock()?;
+            drop(lock);
+            envelope.term = runtime.status().borrow().term.max(1);
+            if index == 1 {
+                envelope.bundle = Some(bundle);
+                let path = source.join("legacy.bundle");
+                fs_err::write(&path, [original.as_slice(), bytes.as_slice()].concat())?;
+                post_snapshot(&transport, address, envelope, &path, None).await?;
+            } else {
+                assert!(bytes.len() as u64 > transfer_limit(&config));
+                post_snapshot(&transport, address, envelope, &marker, Some(&source)).await?;
+            }
+            crate::tests::until(&[&runtime], || async {
+                Ok(state.read().await.snapshots_installed >= index)
+            })
+            .await?;
+            assert_eq!(state.read().await.tables["docs"], [document]);
+            assert_eq!(fs_err::read(&marker)?, original);
+            assert_eq!(fs_err::read(&legacy)?, bytes);
+            drop(quiet);
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_transfer_admits_a_full_range_plus_metadata() {

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use basisdb_columnar::segment::Segment;
 use basisdb_mvcc::Value;
 use basisdb_sql::catalog::TableSchema;
@@ -25,6 +25,59 @@ const DRIFTING: &str =
     "{\"i\":\"a\"}\n{\"i\":{\"n\":1}}\n{\"i\":[1,2]}\n{\"j\":true}\n{\"i\":null}\n";
 /// One more numbered row than a sealed segment holds, then the drifting ones.
 const ROWS: usize = SEAL_ROWS + 1 + 5;
+
+/// Invariant: every admitted document remains transferable to a live joining replica.
+/// Witness: a checkpoint containing more than 64 MiB of accepted document strings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invariant_document_checkpoint_reaches_late_replica() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::StoreConfig { max_bytes: 1 << 20, ..Default::default() };
+    let mut cluster = Cluster::start_local_with(dir.path(), &[2], store).await?;
+    let voters = [0, 1];
+    let client = register_session(&cluster, &voters).await?;
+    let body = format!("{{\"payload\":\"{}\"}}\n", "x".repeat(512 * 1024));
+    let mut index = 0;
+    for sequence in 1..=144 {
+        let (_, status, reply) =
+            deliver(&cluster, &voters, "POST", &ingest_path(client, sequence), &body).await?;
+        assert_eq!(status, 200, "{reply}");
+        let reply: serde_json::Value = serde_json::from_str(&reply)?;
+        index = reply["index"].as_u64().ok_or_else(|| anyhow::anyhow!("missing ingest index"))?;
+    }
+    for _ in 0..8 {
+        register_session(&cluster, &voters).await?;
+    }
+    let active = [&*cluster.runtimes[0], &*cluster.runtimes[1]];
+    until(&active, || async {
+        Ok(active.iter().all(|runtime| runtime.status().borrow().snapshot_index >= index))
+    })
+    .await
+    .context("publish the document checkpoint on both active voters")?;
+    for node in voters {
+        let root = cluster.configs[node].for_range(RangeId(1)).run_directory().join("shared");
+        let (_, state) =
+            crate::snapshot::read(&cluster.configs[node].for_range(RangeId(1)).snapshot_dir())?
+                .ok_or_else(|| anyhow::anyhow!("missing checkpoint"))?;
+        let digest = state.snapshot_runs.ok_or_else(|| anyhow::anyhow!("missing manifest"))?;
+        let manifest = root.join(basisdb_storage::RunCheckpoint::manifest_path(&digest));
+        let bytes = fs_err::read(manifest)?;
+        assert!(bytes.len() < 64 << 20);
+        let manifest = basisdb_storage::RunCheckpoint::decode(&bytes, &digest)?;
+        assert!(manifest.checkpoint.is_empty());
+        assert!(manifest.checkpoint_file.is_some_and(|file| file.bytes > 72 << 20));
+    }
+    cluster.launch(2)?;
+    until(&[&cluster.runtimes[2]], || async {
+        let state = cluster.states[2].read().await;
+        Ok(state.snapshots_installed > 0
+            && state.tables.get("docs").is_some_and(|rows| rows.len() == 144))
+    })
+    .await
+    .context("transfer the admitted document checkpoint to the late replica")?;
+    let state = cluster.states[2].read().await;
+    assert!(state.tables["docs"].iter().all(|line| line == body.trim_end()));
+    Ok(())
+}
 
 /// The invariant: ingested rows are replicated state. Every replica holds and
 /// seals the same rows, a new leader serves them after the old one dies, and

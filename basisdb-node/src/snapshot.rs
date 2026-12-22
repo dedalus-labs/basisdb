@@ -16,7 +16,7 @@
 
 mod bundle;
 
-pub(crate) use bundle::Bundle;
+pub(crate) use bundle::{Bundle, ObjectReceiver};
 
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -60,6 +60,8 @@ pub(crate) enum SnapshotError {
     BundleSize,
     #[error("a transferred snapshot object is corrupt")]
     Corrupt(#[from] basisdb_storage::Corruption),
+    #[error(transparent)]
+    Storage(#[from] basisdb_storage::Error),
     #[error("the snapshot storage type does not match the configured store")]
     StoreMismatch,
     #[error(transparent)]
@@ -182,15 +184,19 @@ pub(crate) fn current_path(dir: &Path) -> PathBuf {
 
 /// The file one receive streams into. Each receive has its own, so concurrent receives never
 /// share a file, and dropping the handle deletes what a cancelled or refused receive left.
-pub(crate) struct Incoming(PathBuf);
+pub(crate) struct Incoming(PathBuf, Option<tokio::sync::OwnedSemaphorePermit>);
 
 impl Incoming {
     pub(crate) fn new(dir: &Path, rx: u64) -> Self {
-        Self(dir.join(format!("{INCOMING_FILE}-{rx}")))
+        Self(dir.join(format!("{INCOMING_FILE}-{rx}")), None)
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.0
+    }
+
+    pub(crate) fn reserve(&mut self, permit: tokio::sync::OwnedSemaphorePermit) {
+        self.1 = Some(permit);
     }
 }
 

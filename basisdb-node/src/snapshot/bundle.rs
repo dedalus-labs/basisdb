@@ -4,15 +4,16 @@
 //===----------------------------------------------------------------------===//
 
 //! On separate disks a snapshot reference alone cannot restore a follower.
-//! Under the transfer's signature, append the referenced manifest and its
-//! runs in manifest order. The manifest already commits to each length and
-//! digest. No path from a peer is ever opened.
+//! The manifest commits to each run and the head of the application payload.
+//! Authenticated objects are promoted one at a time before publishing the
+//! manifest. No path from a peer is ever opened.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use basisdb_storage::{Corruption, RunCheckpoint};
+use basisdb_storage::{CheckpointFile, Corruption, Manifest, RunCheckpoint};
 use fs_err::{self as fs, File};
+use object_store::local::LocalFileSystem;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -24,7 +25,7 @@ use crate::store::sync_dir;
 pub(super) const MAX_MARKER_BYTES: usize = 1 << 20;
 const MAX_MANIFEST_BYTES: usize = 64 << 20;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Bundle {
     marker: usize,
     manifest: usize,
@@ -37,24 +38,38 @@ impl Bundle {
     pub(crate) async fn files(
         file: &mut fs::tokio::File,
         root: &Path,
-    ) -> Result<(Self, Vec<PathBuf>), SnapshotError> {
+    ) -> Result<(Self, Vec<PathBuf>, Vec<u8>, Option<CheckpointFile>), SnapshotError> {
         let marker = length(file.metadata().await?.len(), MAX_MARKER_BYTES)?;
         let mut image = vec![0; marker];
         file.read_exact(&mut image).await?;
         file.rewind().await?;
         let (_, state) = decode_file(&image, file.path())?;
-        let digest = state.snapshot_runs.ok_or(SnapshotError::StoreMismatch)?;
-        let path = root.join(RunCheckpoint::manifest_path(&digest));
-        let mut source = fs::tokio::File::open(&path).await?;
-        let manifest = length(source.metadata().await?.len(), MAX_MANIFEST_BYTES)?;
-        let mut bytes = vec![0; manifest];
-        source.read_exact(&mut bytes).await?;
+        let mut digest = state.snapshot_runs.ok_or(SnapshotError::StoreMismatch)?;
+        let mut path = root.join(RunCheckpoint::manifest_path(&digest));
+        let mut bytes = fs::tokio::read(&path).await?;
+        let snapshot = RunCheckpoint::decode(&bytes, &digest)?;
+        if !snapshot.checkpoint.is_empty() {
+            let store = LocalFileSystem::new_with_prefix(root)
+                .map_err(std::io::Error::other)?
+                .with_fsync(true);
+            digest = RunCheckpoint::publish_manifest(
+                &store,
+                &object_store::path::Path::default(),
+                snapshot,
+            )
+            .await?;
+            let end = image.len();
+            image[end - 32..].copy_from_slice(&digest);
+            path = root.join(RunCheckpoint::manifest_path(&digest));
+            bytes = fs::tokio::read(&path).await?;
+        }
+        let manifest = length(bytes.len() as u64, MAX_MANIFEST_BYTES)?;
         let snapshot = RunCheckpoint::decode(&bytes, &digest)?;
         let mut files = vec![path];
         files.extend(
             snapshot.runs.iter().map(|run| root.join(RunCheckpoint::run_path(&run.sha256))),
         );
-        Ok((Self { marker, manifest }, files))
+        Ok((Self { marker, manifest }, files, image, snapshot.checkpoint_file))
     }
 
     /// Only called after signature verification, under the replica's GC hold.
@@ -78,7 +93,7 @@ impl Bundle {
         if total != file.metadata()?.len() {
             return Err(SnapshotError::BundleSize);
         }
-        let stage = Incoming(path.with_extension("part"));
+        let stage = Incoming(path.with_extension("part"), None);
         for run in manifest.runs {
             let target = root.join(RunCheckpoint::run_path(&run.sha256));
             publish(&mut file, run.bytes, &run.sha256, &stage, &target)?;
@@ -88,6 +103,95 @@ impl Bundle {
         file.set_len(self.marker as u64)?;
         file.sync_all()?;
         Ok(state)
+    }
+}
+
+pub(crate) struct ObjectReceiver {
+    root: PathBuf,
+    image: Vec<u8>,
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+    runs: std::collections::VecDeque<basisdb_storage::FileRef>,
+    payload: Option<CheckpointFile>,
+}
+
+impl ObjectReceiver {
+    pub(crate) fn new(bundle: &Bundle, path: &Path, root: &Path) -> Result<Self, SnapshotError> {
+        if bundle.marker > MAX_MARKER_BYTES || bundle.manifest > MAX_MANIFEST_BYTES {
+            return Err(SnapshotError::BundleSize);
+        }
+        let bytes = fs::read(path)?;
+        if bytes.len() != bundle.marker + bundle.manifest {
+            return Err(SnapshotError::BundleSize);
+        }
+        let (image, bytes) = bytes.split_at(bundle.marker);
+        let (_, state) = decode_file(image, path)?;
+        let digest = state.snapshot_runs.ok_or(SnapshotError::StoreMismatch)?;
+        let Manifest { runs, checkpoint_file, .. } = RunCheckpoint::decode(bytes, &digest)?;
+        Ok(Self {
+            root: root.to_owned(),
+            image: image.to_vec(),
+            bytes: bytes.to_vec(),
+            digest,
+            runs: runs.into(),
+            payload: checkpoint_file,
+        })
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        !self.runs.is_empty() || self.payload.as_ref().is_some_and(|file| file.bytes > 0)
+    }
+
+    pub(crate) fn promote(&mut self, path: &Path) -> Result<(), SnapshotError> {
+        let target = if let Some(run) = self.runs.pop_front() {
+            let mut file = File::open(path)?;
+            if file.metadata()?.len() != run.bytes {
+                return Err(SnapshotError::BundleSize);
+            }
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+            }
+            if hash.finalize().as_slice() != run.sha256 {
+                return Err(Corruption::FileDigest.into());
+            }
+            self.root.join(RunCheckpoint::run_path(&run.sha256))
+        } else if let Some(file) = &mut self.payload {
+            let target = self.root.join(RunCheckpoint::payload_path(&file.sha256));
+            let bytes = fs::read(path)?;
+            file.sha256 = RunCheckpoint::next_payload(&bytes, &file.sha256, &mut file.bytes)?;
+            target
+        } else {
+            return Err(SnapshotError::BundleSize);
+        };
+        let parent = target.parent().ok_or(SnapshotError::BundleSize)?;
+        super::create_dir(parent)?;
+        match fs::hard_link(path, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::remove_file(path)?;
+        sync_dir(parent)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, incoming: &Path) -> Result<(), SnapshotError> {
+        if self.pending() {
+            return Err(SnapshotError::BundleSize);
+        }
+        let target = self.root.join(RunCheckpoint::manifest_path(&self.digest));
+        let stage = Incoming(incoming.with_extension("part"), None);
+        publish(&self.bytes[..], self.bytes.len() as u64, &self.digest, &stage, &target)?;
+        let mut file = File::create(incoming)?;
+        file.write_all(&self.image)?;
+        file.sync_all()?;
+        Ok(())
     }
 }
 
@@ -157,9 +261,8 @@ mod tests {
         let image = Image::reference(node.snapshot_meta().clone(), digest);
         let path = write_temp(temp.path(), &image)?;
         let mut marker = fs::tokio::File::open(&path).await?;
-        let (bundle, objects) = Bundle::files(&mut marker, &temp.path().join("source")).await?;
-        let mut body = Vec::new();
-        marker.read_to_end(&mut body).await?;
+        let (bundle, objects, mut body, _) =
+            Bundle::files(&mut marker, &temp.path().join("source")).await?;
         for object in objects {
             body.extend_from_slice(&fs::read(object)?);
         }
