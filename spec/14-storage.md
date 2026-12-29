@@ -41,6 +41,37 @@ mount remain untouched.
 Both backends recover from a checkpoint and the remaining Raft log.
 Durability and machine rollback protection are independent of the backend.
 
+## Checkpoint transfer target
+
+The leader first sends the reference and manifest, then each referenced object.
+Each frame has its own signature over the snapshot context, frame number and bytes.
+The receiver validates lengths and digests before promoting each synced object.
+It publishes the manifest only after every object arrives and the stream ends.
+Only locally derived digest paths are used. Raft still decides whether to install
+the snapshot. The sender and receiver pin the objects against collection through installation.
+
+Shared manifests store application state in separate immutable payload objects.
+Each payload object contains the next object's 32-byte digest followed by up to
+64 KiB of state. The last object uses a zero next digest. The manifest contains
+the total state length and first digest, rather than a growing list of chunks.
+Private manifests retain inline state. New readers also accept old shared
+manifests containing inline state. A sender externalizes those payloads for
+transfer without changing the original manifest or snapshot marker.
+
+The receiver reserves one transfer per range through installation. For object-framed
+receives, the existing per-range storage limit plus metadata bounds temporary staging,
+not the sum of all transferred objects. Promotion releases each object's temporary allocation.
+Every chunk wait, including the first chunk and final end-of-stream, expires after
+30 seconds without progress. Expiration releases the receive permit and collection hold.
+The receiving volume must still have room for the complete durable checkpoint,
+the private copy installed from it, and the previous live state. Loading the
+application state still requires memory proportional to its size.
+
+New receivers accept the previous single-signature transfer format, retaining its
+whole-bundle cap and extraction workspace. Old receivers
+cannot read the new payload-reference manifests or object-framed streams.
+Mixed-version transfer from a new publisher to an old receiver is not supported.
+
 ## SQL on the current node
 
 The SQL adapter pins the active store after a linearizable read barrier.
