@@ -44,32 +44,45 @@ class MembershipRecovery(unittest.TestCase):
 class DigestRecovery(unittest.TestCase):
     def test_retry_a_compacted_revision(self) -> None:
         group = Members(4, [1, 2, 3], [], 10)
+        progress = [SimpleNamespace(applied=20), SimpleNamespace(applied=21)]
+        digests = {1: "hash", 2: "hash", 3: "hash"}
         with (
-            patch("liveness.run", side_effect=[SimpleNamespace(applied=20), SimpleNamespace(applied=21)]),
-            patch("liveness.agree", side_effect=[{}, {1: "hash", 2: "hash", 3: "hash"}]) as agree,
+            patch("liveness.run", side_effect=progress),
+            patch("liveness.agree", side_effect=[{}, digests]) as agree,
             patch("liveness.until", side_effect=lambda _, done: done() or done()),
-            patch("liveness.check_agreement") as check,
+            patch("properties.reachable") as reachable,
             patch("properties.always") as always,
         ):
             LivenessRules.check_digests(group, b"retention/")
         self.assertEqual(agree.call_args_list, [call(20, 4), call(21, 4)])
-        check.assert_called_once_with(
-            21, {1: "hash", 2: "hash", 3: "hash"}, "Replicas are compared after faults stop"
+        details = {"revision": 21, "digests": digests}
+        outcome = {"range": 4, **details}
+        reachable.assert_called_once_with("Replicas are compared after faults stop", details)
+        self.assertEqual(
+            always.call_args_list,
+            [
+                call(True, "Replicas agree on the store at a revision", details),
+                call(True, "Every member serves a digest after faults stop", outcome),
+            ],
         )
-        self.assertTrue(always.call_args.args[0])
 
     def test_a_removed_node_cannot_replace_a_missing_member(self) -> None:
         group = Members(4, [1, 2, 3], [], 10)
+        digests = {1: "hash", 2: "hash", 4: "hash"}
         with (
             patch("liveness.run", return_value=SimpleNamespace(applied=21)),
-            patch("liveness.agree", return_value={1: "hash", 2: "hash", 4: "hash"}),
+            patch("liveness.agree", return_value=digests),
             patch("liveness.until", side_effect=lambda _, done: done()),
-            patch("liveness.check_agreement") as check,
+            patch("properties.reachable") as reachable,
             patch("properties.always") as always,
         ):
             LivenessRules.check_digests(group, b"retention/")
-        check.assert_not_called()
-        self.assertFalse(always.call_args.args[0])
+        reachable.assert_not_called()
+        always.assert_called_once_with(
+            False,
+            "Every member serves a digest after faults stop",
+            {"range": 4, "revision": 21, "digests": digests},
+        )
 
 
 if __name__ == "__main__":
