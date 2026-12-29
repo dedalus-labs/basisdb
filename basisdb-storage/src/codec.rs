@@ -179,14 +179,18 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn varint(&mut self) -> Result<u64, Corruption> {
         let mut value = 0_u64;
-        for shift in (0..70).step_by(7) {
+        for shift in (0..63).step_by(7) {
             let byte = self.byte("varint")?;
-            value |= u64::from(byte & 0x7F).checked_shl(shift).ok_or(Corruption::Varint)?;
+            value |= u64::from(byte & 0x7F) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
         }
-        Err(Corruption::Varint)
+        // Nine bytes leave only bit 63 for the final byte.
+        match self.byte("varint")? {
+            last @ 0..=1 => Ok(value | (u64::from(last) << 63)),
+            _ => Err(Corruption::Varint),
+        }
     }
 
     pub(crate) fn length(&mut self) -> Result<usize, Corruption> {
@@ -196,5 +200,24 @@ impl<'a> Reader<'a> {
     pub(crate) fn bytes(&mut self, what: &'static str) -> Result<&'a [u8], Corruption> {
         let len = self.length()?;
         self.take(len, what)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Corruption, Reader};
+
+    #[test]
+    fn decode_tenth_varint_byte() {
+        let mut bytes = [0xFF; 10];
+        for last in 0..=u8::MAX {
+            bytes[9] = last;
+            let expected = match last {
+                0 => Ok(u64::MAX >> 1),
+                1 => Ok(u64::MAX),
+                _ => Err(Corruption::Varint),
+            };
+            assert_eq!(Reader::new(&bytes).varint(), expected, "tenth byte {last:#04x}");
+        }
     }
 }
