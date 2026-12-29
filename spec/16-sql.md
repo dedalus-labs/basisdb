@@ -201,10 +201,10 @@ other rows, such as one with a subquery, validates those reads too.
 
 A transaction larger than one log entry
 ([14-storage.md](14-storage.md#limits)) returns `54000` until the intent
-protocol lands at level 4. `CREATE INDEX` and an `ALTER TABLE ADD COLUMN`
-that backfills each commit as one transaction, with one compare and at
-most one write per existing row. Each therefore covers at most about 1,000
-rows.
+protocol lands at level 4. `CREATE INDEX` over 1,000 rows uses six compares
+and one write per index entry plus the descriptor write.
+`ALTER TABLE ADD COLUMN` compares and writes each row it backfills.
+Each statement commits as one transaction.
 `RETURNING` sends its rows only after the commit.
 SQL evaluates `WHERE` with three-valued logic in its own logical level.
 Predicates do not lower to core compares.

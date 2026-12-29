@@ -5,7 +5,7 @@
 
 //! SQL consumes one fallible snapshot and commits through the node's KV API.
 
-use basisdb_mvcc::{KeyRange, KeyValue, Page, SharedPin, Version};
+use basisdb_mvcc::{KeyRange, KeyValue, Page, SharedPin, Version, VersionError};
 
 /// An owned read view of the active store, held through transaction completion.
 pub type Pinned = Box<dyn Snapshot>;
@@ -48,6 +48,9 @@ pub trait Kv: Send + Sync + 'static {
 /// A store that cannot read or commit.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KvError {
+    /// Validation refused the snapshot before either branch ran.
+    #[error(transparent)]
+    History(VersionError),
     /// Nothing was written, and another node or a later attempt may succeed.
     #[error("{0}")]
     Unavailable(String),
@@ -65,6 +68,7 @@ impl KvError {
     /// The Postgres error code a client sees.
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            Self::History(_) => "40001",
             Self::Unavailable(_) => "57P03",
             Self::Ambiguous(_) => "40003",
             Self::Limit(_) => "54000",

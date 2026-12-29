@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Dedalus Labs, Inc. and its contributors
 # SPDX-License-Identifier: MIT
-"""Reopen an acknowledged SQL transaction on the same disk after SIGKILL."""
+"""Check committed and rejected SQL writes on the same disk after SIGKILL."""
 
 import os
 import re
+import select
 import signal
 import subprocess
 import tempfile
@@ -12,10 +13,11 @@ import time
 from pathlib import Path
 
 import tomllib
-from qualify import ROOT, provision, serve_node
+from qualify import ROOT, provision, serve_node, stop
 
 READ = "SELECT id FROM grants WHERE tenant='blue' ORDER BY id"
 DUPLICATE = "INSERT INTO grants VALUES (6, 'blue', 'Alice')"
+NONPOSITIVE_IDS = "SELECT id FROM readings WHERE id<=0"
 
 
 def check(
@@ -40,6 +42,51 @@ def check(
     )
     if result.stdout != expected + state + "\n":
         raise AssertionError(f"{sql}\n{result.stdout}\n{result.stderr}")
+
+
+def reject_stale_writer(client: dict[str, str]) -> None:
+    """Reject a write even when the scanned range is empty again at commit."""
+    psql = ["psql", "-XAtw", "-v", "ON_ERROR_STOP=on"]
+    scan = "BEGIN; SELECT count(*) FROM readings WHERE id<0"
+    insert = "INSERT INTO readings VALUES (-1,1)"
+    delete = "DELETE FROM readings WHERE id=-1"
+    with subprocess.Popen(
+        [*psql, "-q", "-c", scan, "-f", "-"],
+        env=client,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as writer:
+        try:
+            # The count proves the scan finished before the other session writes.
+            assert writer.stdout is not None
+            if not select.select([writer.stdout], [], [], 10)[0]:
+                raise TimeoutError(scan)
+            count = writer.stdout.readline()
+            if count != "0\n":
+                raise AssertionError(f"{scan} expected 0, got {count!r}")
+            changes = subprocess.check_output(
+                [*psql, "-c", insert, "-c", delete], env=client, text=True, timeout=10
+            )
+            if changes != "INSERT 0 1\nDELETE 1\n":
+                raise AssertionError(f"expected one insert and delete, got {changes!r}")
+            result, error = writer.communicate(
+                "INSERT INTO readings VALUES (0,2);\n"
+                "\\echo :ROW_COUNT\n"
+                "\\set ON_ERROR_STOP off\n"
+                "COMMIT;\n"
+                "\\echo :SQLSTATE\n",
+                timeout=10,
+            )
+        finally:
+            stop(writer)
+    if writer.returncode:
+        raise AssertionError(error)
+    if result != "1\n40001\n":
+        raise AssertionError(
+            f"expected 1 row and COMMIT 40001, got {result!r}\n{error}"
+        )
 
 
 def reopen(tmp: Path, bdb: Path, mode: str) -> None:
@@ -74,6 +121,8 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
                 time.sleep(0.05)
         check(client, "CREATE TABLE readings (id INTEGER PRIMARY KEY, code INTEGER)")
         check(client, "CREATE UNIQUE INDEX codes ON readings(code)")
+        reject_stale_writer(client)
+        check(client, NONPOSITIVE_IDS)
         check(client, "BEGIN; INSERT INTO grants VALUES (5,'blue','Eve'); ROLLBACK")
         check(
             client,
@@ -93,6 +142,7 @@ def reopen(tmp: Path, bdb: Path, mode: str) -> None:
     if mode == "memory" and local.exists():
         raise AssertionError("memory mode created sorted runs")
     with serve_node(bdb, node, client):
+        check(client, NONPOSITIVE_IDS)
         check(
             client, "SELECT count(*), min(id), max(id) FROM readings", "12345|1|12345\n"
         )

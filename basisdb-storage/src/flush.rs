@@ -140,7 +140,7 @@ impl Engine {
                     memtables: vec![Arc::default(), sealed.clone()],
                     runs: view.runs.clone(),
                 });
-                (sealed, self.reader().watermark().min(through), through < applied)
+                (sealed, self.durable_watermark(through), through < applied)
             }
         };
         let output = Output::new(
@@ -196,7 +196,7 @@ impl Engine {
     }
 
     /// Take the adjacent runs at `window` of the newest-first run list for
-    /// a compaction at the current watermark.
+    /// a compaction at the watermark the durable prefix can record.
     pub fn prepare_compaction(&self, window: Range<usize>) -> Result<Compaction, Error> {
         self.check_writer()?;
         let view = self.shared.view();
@@ -208,7 +208,7 @@ impl Engine {
             shared: self.shared.clone(),
             inputs: view.runs[window.clone()].to_vec(),
             older: view.runs[window.end..].to_vec(),
-            watermark: self.reader().watermark().min(self.manifest.applied),
+            watermark: self.durable_watermark(self.manifest.applied),
             sequence: self.manifest.sequence + 1,
         })
     }

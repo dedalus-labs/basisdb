@@ -163,6 +163,21 @@ async fn reject_deleted_dependencies_at_commit() -> Result<()> {
     Ok(())
 }
 
+/// A scan conflicts even when the new row is gone by commit.
+#[tokio::test]
+async fn reject_a_transient_insert_after_an_empty_scan() -> Result<()> {
+    let (_, a, b) = setup().await?;
+    a.batch_execute(CREATE).await?;
+    a.batch_execute("BEGIN").await?;
+    assert_eq!(labels(&a).await?, Vec::<String>::new());
+    b.batch_execute("INSERT INTO items VALUES (1, 'transient')").await?;
+    b.batch_execute("DELETE FROM items WHERE id=1").await?;
+    a.batch_execute("INSERT INTO items VALUES (2, 'marker')").await?;
+    refused(&a, "COMMIT", "40001").await;
+    assert_eq!(labels(&b).await?, Vec::<String>::new());
+    Ok(())
+}
+
 /// Invariant: dropping and re-creating a table in one transaction replaces
 /// every old row, even when the new table reuses an old primary key.
 #[tokio::test]

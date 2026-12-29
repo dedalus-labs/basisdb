@@ -6,12 +6,10 @@
 //! Lowers each SQL statement to reads at one snapshot and, for a write, one
 //! KV transaction.
 //!
-//! One rule makes every statement serializable: each read is validated at
-//! commit. A read by key compares that key's version as seen, absent
-//! included. A read of the whole table compares that nothing in it is newer
-//! than the snapshot, which catches every change and every new row. A delete
-//! hides from that range compare, so each written key also compares its own
-//! version.
+//! Each write validates its dependencies at commit. A key read compares
+//! the version seen, absence included. Scans validate range history unless
+//! a standalone UPDATE or DELETE filters base rows one at a time. Its writes
+//! pin every match, so deleting a rejected row cannot change the result.
 //!
 //! A row a statement reads but leaves alone still counts. A concurrent write
 //! can turn it into a row the filter keeps, so skipping the check lets two
@@ -42,6 +40,12 @@ pub const MAX_STATEMENT_ROWS: usize = 32 * 1024;
 
 /// Rows read from the store per page.
 const ROW_PAGE: usize = 1000;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ScanGuard {
+    History,
+    Live,
+}
 
 /// Reads and mutations accumulated against one transaction snapshot.
 pub(crate) struct Batch {
@@ -136,10 +140,24 @@ impl<'a> Plan<'a> {
 
     /// Every live key in range, including earlier writes in this transaction.
     pub(crate) fn scan(&mut self, range: KeyRange) -> Result<Vec<KeyValue>, RowError> {
-        self.batch.compares.push(Compare {
-            keys: range.clone(),
-            target: Target::Mod(self.pin.version() + 1),
-            result: CompareResult::Less,
+        self.scan_with(range, ScanGuard::History)
+    }
+
+    pub(crate) fn scan_with(
+        &mut self,
+        range: KeyRange,
+        guard: ScanGuard,
+    ) -> Result<Vec<KeyValue>, RowError> {
+        let snapshot = self.pin.version();
+        self.batch.compares.push(match guard {
+            ScanGuard::History => Compare::unchanged_since(range.clone(), snapshot),
+            ScanGuard::Live => Compare {
+                keys: range.clone(),
+                target: Target::Mod(
+                    snapshot.checked_add(1).ok_or(RowError::Limit("snapshot revision"))?,
+                ),
+                result: CompareResult::Less,
+            },
         });
         let mut start = range.0.clone();
         let mut out = Vec::new();
@@ -225,30 +243,7 @@ impl<'a> Plan<'a> {
         desc: &TableDesc,
         filter: Option<&LExpr>,
     ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
-        self.read_using(desc, filter, None)
-    }
-
-    pub(crate) fn observe(&mut self, seen: &KeyValue) {
-        self.batch.compare(seen.key.clone(), Some(seen));
-    }
-
-    fn read_using(
-        &mut self,
-        desc: &TableDesc,
-        filter: Option<&LExpr>,
-        indexes: Option<&index::Indexes>,
-    ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
-        let rows = index::candidates(self, desc, filter, indexes)?;
-        if self.explicit {
-            // Range compares detect inserts and updates. Also pin visible
-            // rows to detect deletes after a transactional read.
-            for (kv, row) in &rows {
-                if filter.map_or(Ok(true), |pred| keeps(pred, row))? {
-                    self.observe(kv);
-                }
-            }
-        }
-        Ok(rows)
+        index::candidates(self, desc, filter, None, ScanGuard::History)
     }
 
     /// The rows `filter` keeps, at most [`MAX_STATEMENT_ROWS`] of them.
@@ -259,7 +254,8 @@ impl<'a> Plan<'a> {
         filter: Option<&LExpr>,
     ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
         let mut kept = Vec::new();
-        for (kv, row) in self.read_using(desc, filter, Some(indexes))? {
+        let guard = if self.explicit { ScanGuard::History } else { ScanGuard::Live };
+        for (kv, row) in index::candidates(self, desc, filter, Some(indexes), guard)? {
             if filter.map_or(Ok(true), |pred| keeps(pred, &row))? {
                 kept.push((kv, row));
             }

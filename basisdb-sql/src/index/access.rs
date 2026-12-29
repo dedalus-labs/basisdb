@@ -18,7 +18,7 @@ use crate::catalog::TableDesc;
 use crate::kv::keys;
 use crate::logical::{CmpOp, LExpr, LType, Literal};
 use crate::rows::{RowError, to_value};
-use crate::write::Plan;
+use crate::write::{Plan, ScanGuard};
 
 // The fan-out budget bounds planning work independently of write admission.
 const MAX_PROBES: usize = 1000;
@@ -427,6 +427,7 @@ pub(crate) fn candidates(
     desc: &TableDesc,
     filter: Option<&LExpr>,
     indexes: Option<&Indexes>,
+    row_guard: ScanGuard,
 ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
     let decode = |kv: KeyValue| {
         let values = keys::decode_row(desc, &kv.record.value)?;
@@ -436,16 +437,18 @@ pub(crate) fn candidates(
     let (ranges, index) = match choose(plan, desc, filter, indexes, &mut loaded)? {
         Access::Empty => return Ok(Vec::new()),
         Access::Heap => {
-            return plan.scan(keys::rows(&desc.name))?.into_iter().map(decode).collect();
+            let rows = plan.scan_with(keys::rows(&desc.name), row_guard)?;
+            return rows.into_iter().map(decode).collect();
         }
         Access::Probe { index, ranges } => (ranges, index),
     };
+    let guard = if index.is_some() { ScanGuard::History } else { row_guard };
     let mut found = Vec::new();
     for range in ranges {
         if let (Included(key), Included(_)) = range {
             found.extend(plan.get(key)?);
         } else {
-            found.extend(plan.scan(range)?);
+            found.extend(plan.scan_with(range, guard)?);
         }
     }
     match index {
@@ -464,9 +467,6 @@ impl Index {
     ) -> Result<Vec<(KeyValue, Vec<Value>)>, RowError> {
         let mut rows = Vec::with_capacity(found.len());
         for item in found {
-            // Range compares find insertions. Pin index entries and base
-            // rows too, including concurrent removals and non-key changes.
-            plan.observe(&item);
             let key = self.owner_key(desc, &item)?;
             let base = plan
                 .get(key)?
