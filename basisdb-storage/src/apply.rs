@@ -38,6 +38,30 @@ impl Engine {
         events: Events,
     ) -> Result<TxnOutcome, Error> {
         let last = self.check_apply_version(version)?;
+        self.apply_from(version, last, txn, events).await
+    }
+
+    /// Apply a resolved transaction with no earlier overlapping work still
+    /// pending. The caller gates overlapping reads until materialization.
+    pub async fn apply_resolved(
+        &mut self,
+        version: Revision,
+        txn: Txn,
+        events: Events,
+    ) -> Result<TxnOutcome, Error> {
+        self.check_writer()?;
+        let before =
+            version.checked_sub(1).ok_or(Conflict::VersionNotIncreasing { version, last: 0 })?;
+        self.apply_from(version, before, txn, events).await
+    }
+
+    async fn apply_from(
+        &mut self,
+        version: Revision,
+        last: Revision,
+        txn: Txn,
+        events: Events,
+    ) -> Result<TxnOutcome, Error> {
         check_refs(&txn.success)?;
         check_refs(&txn.failure)?;
         check_writes(&txn.success)?;
@@ -84,7 +108,7 @@ impl Engine {
             responses.push(replies.next().flatten().unwrap_or(response));
         }
         staging.copy_into(view.active());
-        self.shared.applied.store(version, Ordering::Release);
+        self.shared.applied.fetch_max(version, Ordering::Release);
         let mut events = written.unwrap_or_default();
         // Stable, so the keys one op writes keep their order.
         events.sort_by(|a, b| a.key.cmp(&b.key));
@@ -95,10 +119,16 @@ impl Engine {
     /// Historical event reads expand it into per-key deletes on demand.
     pub fn apply_range_tombstone(&mut self, version: Revision, span: Span) -> Result<(), Error> {
         self.check_apply_version(version)?;
+        self.apply_resolved_tombstone(version, span)
+    }
+
+    /// Materialize a tombstone whose earlier overlapping work has resolved.
+    pub fn apply_resolved_tombstone(&mut self, version: Revision, span: Span) -> Result<(), Error> {
+        self.check_writer()?;
         if !span.is_empty() {
             self.active().insert_range(span, version);
         }
-        self.shared.applied.store(version, Ordering::Release);
+        self.shared.applied.fetch_max(version, Ordering::Release);
         Ok(())
     }
 
