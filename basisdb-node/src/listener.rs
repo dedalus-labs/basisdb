@@ -13,6 +13,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use basisdb_sql::kv::Kv;
+use basisdb_sql::serve::{Catalog, Login, serve_with_admission};
 use rustix::process::{Resource, getrlimit};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -56,7 +58,7 @@ pub(crate) fn peer_connections(members: usize, ranges: usize) -> usize {
     members.saturating_mul(MESSAGE_STREAMS + ranges).saturating_mul(2)
 }
 
-/// The connection slots of both listeners under the process's open-file limit,
+/// The connection slots of all listeners under the process's open-file limit,
 /// keeping `peers` of them from clients.
 pub(crate) fn connection_slots(peers: usize) -> Result<Slots, NoClientDescriptors> {
     raise_limit();
@@ -65,7 +67,7 @@ pub(crate) fn connection_slots(peers: usize) -> Result<Slots, NoClientDescriptor
 
 /// The connections the client and peer listeners may hold, out of one budget.
 pub(crate) struct Slots {
-    /// Every connection on either listener holds one, so together they stay within the budget.
+    /// Every connection holds one, so all listeners together stay within the budget.
     pub(crate) all: Arc<Semaphore>,
     /// Client connections also hold one of these, which number `peers` fewer
     /// than the budget, so peers can always connect however many clients do.
@@ -86,7 +88,7 @@ impl Slots {
         })
     }
 
-    /// The client listener, capped by both the client slots and the budget.
+    /// A KV or SQL listener, capped by both the client slots and the budget.
     pub(crate) fn clients(&self, inner: TcpListener) -> Capped {
         Capped::with_slots(inner, vec![self.clients.clone(), self.all.clone()])
     }
@@ -117,12 +119,25 @@ impl Capped {
         Self { inner, slots }
     }
 
+    /// SQL needs the raw TCP stream, so its task holds the permits beside it.
+    pub(crate) async fn serve_sql<D: Catalog + Kv>(
+        self,
+        db: Arc<D>,
+        login: Login,
+    ) -> io::Result<()> {
+        serve_with_admission(self.inner, db, login, || acquire(&self.slots)).await
+    }
+
     /// The connection slots of a listener built by `new`, for a test to learn
     /// when a closed connection frees one.
     #[cfg(test)]
     pub(crate) fn slots(&self) -> Arc<Semaphore> {
         self.slots[0].clone()
     }
+}
+
+fn acquire(slots: &[Arc<Semaphore>]) -> Option<Vec<OwnedSemaphorePermit>> {
+    slots.iter().map(|slot| slot.clone().try_acquire_owned().ok()).collect()
 }
 
 impl axum::serve::Listener for Capped {
@@ -132,8 +147,7 @@ impl axum::serve::Listener for Capped {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             let (stream, addr) = axum::serve::Listener::accept(&mut self.inner).await;
-            let slots = self.slots.iter().map(|slots| slots.clone().try_acquire_owned().ok());
-            if let Some(slots) = slots.collect() {
+            if let Some(slots) = acquire(&self.slots) {
                 return (Connection { stream, _slots: slots }, addr);
             }
             debug!(%addr, "refused a connection past the descriptor cap");

@@ -348,14 +348,30 @@ pub async fn serve<D: Catalog + Kv>(
     db: Arc<D>,
     login: Login,
 ) -> std::io::Result<()> {
+    serve_with_admission(listener, db, login, || Some(())).await
+}
+
+/// Like [`serve`], but holds the permit from `admit` until the socket closes.
+/// A connection without a permit closes before startup.
+pub async fn serve_with_admission<D: Catalog + Kv, P: Send + 'static>(
+    listener: TcpListener,
+    db: Arc<D>,
+    login: Login,
+    admit: impl Fn() -> Option<P>,
+) -> std::io::Result<()> {
     let handler = Arc::new(Handler::new(db, login));
     loop {
         let (socket, peer) = listener.accept().await?;
+        let Some(permit) = admit() else {
+            tracing::debug!(%peer, "refused a SQL connection past the descriptor cap");
+            continue;
+        };
         let handler = Arc::clone(&handler);
         tokio::spawn(async move {
             if let Err(error) = pgwire::tokio::process_socket(socket, None, handler).await {
                 tracing::warn!(%peer, %error, "SQL connection failed");
             }
+            drop(permit);
         });
     }
 }

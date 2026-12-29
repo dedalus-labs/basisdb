@@ -151,16 +151,20 @@ const AUTHENTICATION_OK: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0];
 const CLEARTEXT_PASSWORD: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 3];
 const PROTOCOL_3_0: u32 = 196_608;
 
+pub(super) fn sql_startup() -> Result<Vec<u8>> {
+    let parameters = b"user\0anyone\0\0";
+    let mut startup = frame_len(4 + 4 + parameters.len())?.to_vec();
+    startup.extend(PROTOCOL_3_0.to_be_bytes());
+    startup.extend(parameters);
+    Ok(startup)
+}
+
 /// Start up as user `anyone`, answer the password request with `password`,
 /// and return what the server sends next.
 fn login(addr: SocketAddr, password: &str) -> Result<Vec<u8>> {
     let mut stream = std::net::TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let parameters = b"user\0anyone\0\0";
-    let mut startup = frame_len(4 + 4 + parameters.len())?.to_vec();
-    startup.extend(PROTOCOL_3_0.to_be_bytes());
-    startup.extend(parameters);
-    stream.write_all(&startup)?;
+    stream.write_all(&sql_startup()?)?;
     let mut request = [0; 9];
     stream.read_exact(&mut request)?;
     if request != CLEARTEXT_PASSWORD {

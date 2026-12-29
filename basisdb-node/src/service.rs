@@ -129,7 +129,7 @@ pub(crate) async fn launch(config: NodeConfig) -> Result<()> {
                     return Ok(());
                 };
                 tokio::select! {
-                    served = basisdb_sql::serve::serve(listener, api, config.auth.sql_login()) => {
+                    served = slots.clients(listener).serve_sql(api, config.auth.sql_login()) => {
                         served.context("serving SQL")
                     }
                     () = drained(stopping.clone()) => Ok(()),
