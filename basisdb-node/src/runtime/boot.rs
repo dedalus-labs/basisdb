@@ -67,10 +67,11 @@ impl RaftRuntime {
         consensus.id = member.node();
         let (store, stale) = open_store(&config, &consensus, &boot)?;
         let mut persistent = store.persistent().clone();
-        let gc = config.run_store_dir.as_ref().map(|root| {
+        let gc = config.checkpoint_root(range).map(|root| {
             super::snapshot_gc::SnapshotGc::new(
-                root.join("ranges").join(range.to_string()).join("shared"),
+                root.join("shared"),
                 member.node().0.to_string(),
+                config.backend.streams_snapshots(),
             )
         });
         let _snapshot_hold = super::snapshot_gc::SnapshotGc::acquire(gc.clone()).await?;
@@ -80,12 +81,10 @@ impl RaftRuntime {
         let restored = if let Some(runs) = &mut runs {
             let mut restored =
                 runs.recover(&config, &mut persistent, saved).await?.unwrap_or_else(KvState::new);
-            restored.runs = Some(runs.engine.reader().clone());
+            restored.store = crate::read_store::ReadStore::Runs(runs.engine.reader().clone());
             Some(restored)
         } else if let Some((meta, restored)) = saved {
-            if restored.snapshot_runs.is_some() {
-                return Err(crate::snapshot::SnapshotError::StoreMismatch.into());
-            }
+            config.backend.check_image(&restored)?;
             restore_snapshot(&mut persistent, meta)?;
             Some(restored)
         } else {

@@ -75,6 +75,11 @@ so the compare sees the writes of every other transaction. An operation is a put
 mutation, or a range read that sees the branch's earlier operations. A branch
 writes each key at most once.
 
+For conflict checks, a point write must be rejected if any delete covers
+it. The [delete range proof](anneal/deletes/README.md) establishes when
+searching the merged spans gives the same answer as checking every original
+range. Execution retains the original deletes in order.
+
 Writes depend on reads only through compares, so a range needs one answer
 from every other participant, never their values. An answer is a bit, or a
 typed refusal when a compare cannot be evaluated

@@ -29,3 +29,6 @@ pub use txn::{
     Compare, CompareResult, Conflict, KeyRange, KeyRef, Op, Response, Target, Txn, TxnOutcome,
 };
 pub use value::{JsonError, OrderedF64, PathError, PathSeg, Value};
+
+/// Longest stored key, including the namespace and separator.
+pub const MAX_STORE_KEY_BYTES: usize = 1280;

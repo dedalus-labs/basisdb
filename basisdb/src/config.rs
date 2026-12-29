@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use basisdb_core::{SharedString, fs};
 use basisdb_node::{
-    AdminToken, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey, RetentionPolicy,
-    Rollback, Slot, StoreConfig, TokenDigest, raft_config,
+    AdminToken, Backend, ClientAuth, Durability, IncarnationStore, NodeConfig, RaftKey,
+    RetentionPolicy, Rollback, Slot, StoreConfig, TokenDigest, raft_config,
 };
 use basisdb_storage::StorageOptions;
 use dedalus_raft::ReadOnly;
@@ -148,10 +148,22 @@ struct NodeSection {
     sql_port: Option<u16>,
 }
 
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BackendKind {
+    #[default]
+    Disk,
+    Memory,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StorageSection {
+    #[serde(default)]
+    backend: BackendKind,
     data_dir: String,
-    run_store_dir: Option<std::path::PathBuf>,
+    #[serde(alias = "run_store_dir")]
+    shared_dir: Option<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prefix_retention: Vec<PrefixRetention>,
     #[serde(default = "default_snapshot_entries")]
@@ -318,9 +330,19 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         .into_iter()
         .map(PrefixRetention::policy)
         .collect::<Result<_>>()?;
-    if !retention.is_empty() && config.storage.run_store_dir.is_none() {
-        return Err(miette::miette!("prefix retention requires storage.run_store_dir"));
-    }
+    let backend = match (config.storage.backend, config.storage.shared_dir) {
+        (BackendKind::Disk, Some(root)) if root.as_os_str().is_empty() => {
+            return Err(miette::miette!("storage.shared_dir cannot be empty"));
+        }
+        (BackendKind::Disk, shared_checkpoints) => Backend::Disk { shared_checkpoints },
+        (BackendKind::Memory, Some(_)) => {
+            return Err(miette::miette!("storage.shared_dir requires the disk backend"));
+        }
+        (BackendKind::Memory, None) if !retention.is_empty() => {
+            return Err(miette::miette!("prefix retention requires the disk backend"));
+        }
+        (BackendKind::Memory, None) => Backend::Memory,
+    };
     Ok(NodeConfig {
         tls,
         slot,
@@ -330,7 +352,7 @@ fn parse_node_config_at(contents: &str, base: &Path) -> Result<NodeConfig> {
         peers,
         client_peers,
         raft_key,
-        run_store_dir: config.storage.run_store_dir,
+        backend,
         retention,
         storage: StorageOptions {
             name: SharedString::from("default"),
@@ -518,10 +540,39 @@ mod tests {
     }
 
     #[test]
+    fn disk_is_default_and_memory_is_explicit() {
+        let example = include_str!("../../basisdb.example.toml");
+        let parse = |options: &str| {
+            parse_node_config(&example.replace("[storage]", &format!("[storage]\n{options}")))
+        };
+        assert_eq!(parse("").unwrap().backend, Backend::Disk { shared_checkpoints: None });
+        assert_eq!(parse("backend = \"disk\"").unwrap().backend, Backend::default());
+        assert_eq!(parse("backend = \"memory\"").unwrap().backend, Backend::Memory);
+        for key in ["shared_dir", "run_store_dir"] {
+            let config = parse(&format!("{key} = \"/shared\"")).unwrap();
+            assert_eq!(
+                config.backend,
+                Backend::Disk { shared_checkpoints: Some("/shared".into()) }
+            );
+        }
+        for invalid in [
+            "backend = \"ram\"",
+            "backend = \"shared\"",
+            "backend = \"lsm\"",
+            "shared_dir = \"/a\"\nrun_store_dir = \"/b\"",
+            "backed = \"memory\"",
+            "shared_dir = \"\"",
+            "backend = \"memory\"\nshared_dir = \"/shared\"",
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
     fn parse_prefix_retention_durations() {
         let example = include_str!("../../basisdb.example.toml");
         let enabled = example
-            .replace("# run_store_dir", "run_store_dir")
+            .replace("# shared_dir", "shared_dir")
             .replace("# [[storage.prefix_retention]]", "[[storage.prefix_retention]]")
             .replace("# prefix =", "prefix =")
             .replace("# retention =", "retention =")
@@ -548,8 +599,10 @@ mod tests {
         }
         let zero = enabled.replace("period = \"1h\"", "period = \"0ms\"");
         assert!(parse_node_config(&zero).is_err());
-        let no_store = enabled.replace("run_store_dir =", "# run_store_dir =");
-        assert!(parse_node_config(&no_store).is_err());
+        let local = enabled.replace("shared_dir =", "# shared_dir =");
+        assert_eq!(parse_node_config(&local).unwrap().backend, Backend::default());
+        let memory = local.replace("[storage]", "[storage]\nbackend = \"memory\"");
+        assert!(parse_node_config(&memory).is_err());
     }
 
     #[test]

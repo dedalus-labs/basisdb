@@ -11,9 +11,9 @@ use std::future;
 use std::sync::{Arc, Mutex};
 
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Events, SharedPin, Store, Txn};
+use basisdb_mvcc::{Events, Store};
 
-use super::{Kv, KvError};
+use super::{Kv, KvError, Pinned};
 use crate::serve::{Catalog, CatalogError};
 
 #[derive(Debug, Default)]
@@ -38,19 +38,21 @@ impl Memory {
 }
 
 impl Kv for Memory {
-    fn snapshot(&self) -> impl Future<Output = Result<SharedPin, KvError>> + Send {
+    fn snapshot(&self) -> impl Future<Output = Result<Pinned, KvError>> + Send {
         let pin = self.store.pin_shared(self.store.applied());
-        future::ready(pin.map_err(|e| KvError::Internal(e.to_string())))
+        future::ready(
+            pin.map(|p| Box::new(p) as Pinned).map_err(|e| KvError::Internal(e.to_string())),
+        )
     }
 
-    async fn commit(&self, txn: Txn) -> Result<bool, KvError> {
+    async fn commit(&self, batch: super::WriteBatch) -> Result<bool, KvError> {
         if self.racing {
             tokio::task::yield_now().await;
         }
         let _applier = self.commit.lock().map_err(|e| KvError::Internal(e.to_string()))?;
         let version = self.store.applied() + 1;
         self.store
-            .apply(version, txn, Events::Skip)
+            .apply(version, batch.into_txn(), Events::Skip)
             .map(|outcome| outcome.succeeded)
             .map_err(|e| KvError::Internal(e.to_string()))
     }

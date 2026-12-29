@@ -84,7 +84,7 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let runs = temp.path().join("runs");
     let mut config = test_config(&temp.path().join("node"));
-    config.run_store_dir = Some(runs.clone());
+    config.backend = crate::Backend::Disk { shared_checkpoints: Some(runs.clone()) };
     config.snapshot_entries = 1;
     let now = u64::try_from(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
@@ -95,26 +95,33 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     let (_, runtime, _) = Ranges::open_first(&config).await?;
     let driver = tokio::spawn(runtime.clone().run());
     wait_for_runtime_leader(&runtime).await?;
-    if mixed {
-        wait_for_checkpoint(&runtime, put_keys(&runtime, &keys).await?).await?;
-    } else {
-        for key in &keys {
-            wait_for_checkpoint(&runtime, put(&runtime, key).await?).await?;
-        }
+    // Keep the two age cohorts in distinct runs until expiry. Daily flushes
+    // would allow tiered compaction to mix their keys before the test starts.
+    let batches: &[&[Vec<u8>]] = if mixed { &[&keys] } else { &[&keys[..23], &keys[23..]] };
+    for batch in batches {
+        wait_for_checkpoint(&runtime, put_keys(&runtime, batch).await?).await?;
     }
-    let replica =
-        runs.join("ranges/1/replicas").join(runtime.member().node().0.to_string()).join("runs");
+    let replica = temp
+        .path()
+        .join("node/ranges/1/runs/replicas")
+        .join(runtime.member().node().0.to_string())
+        .join("runs");
     let before = bytes(&replica)?;
     let original: Vec<_> = fs_err::read_dir(&replica)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<_>>()?;
+    assert_eq!(original.len(), batches.len());
     runtime.stop();
     driver.await??;
     drop(runtime);
 
+    // Per-entry checkpoints only shape the initial runs. During expiry,
+    // let the advancing watermark trigger the flush. Otherwise each 20 ms
+    // tick can write another tombstone run while we measure reclamation.
+    config.snapshot_entries = u64::MAX;
     config.retention =
         vec![RetentionPolicy { prefix: b"log/".to_vec(), retain_ms: 7 * DAY, period_ms: 20 }];
-    let (ranges, runtime, state) = Ranges::open_first(&config).await?;
+    let (ranges, runtime, _) = Ranges::open_first(&config).await?;
     let api = KvApi::new(ranges);
     let mut watch = api
         .watch_from(WatchRequest {
@@ -137,14 +144,15 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     assert!(
         matches!(result, KvApplyResult::Compact(compact) if compact.revision == response.revision)
     );
-    let applied = state.read().await.applied;
-    wait_for_checkpoint(&runtime, applied).await?;
+    // The watermark checkpoint covers the compact command after expiry.
+    // A later scheduler tick may already be applied without needing a flush.
+    wait_for_checkpoint(&runtime, response.revision + 1).await?;
     let after = bytes(&replica)?;
     assert!(after * 4 < before, "private bytes: {before} -> {after}");
     assert_eq!(
         original.iter().filter(|path| path.exists()).count(),
-        if mixed { 0 } else { 7 },
-        "daily runs inside the window must survive without being rewritten",
+        usize::from(!mixed),
+        "a run entirely inside the window must survive without being rewritten",
     );
     let shared = runs.join("ranges/1/shared/runs");
     tokio::time::timeout(WAIT_LIMIT, async {
@@ -160,7 +168,6 @@ async fn expire_prefix(mixed: bool) -> Result<()> {
     driver.await??;
     drop(api);
     drop(runtime);
-    drop(state);
     let (_, runtime, state) = Ranges::open_first(&config).await?;
     let store = state.read().await.read_store();
     let pin = store.pin(store.applied())?;

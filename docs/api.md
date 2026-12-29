@@ -373,8 +373,9 @@ $ curl -sS http://127.0.0.1:19090/basisdb.kv.v1.KvService/ListNamespaces \
 ### Status
 
 Returns this node's id, its Raft role (`leader`, `follower`, `candidate` or `precandidate`), its
-live key count, the key and value bytes of every version its store holds (`storeBytes`), and its
-`[storage] max_store_bytes` (`limitBytes`, 4 GiB by default). A leader refuses a write that would
+live key count, stored bytes (`storeBytes`), and `[storage] max_store_bytes`
+(`limitBytes`, 4 GiB by default). Disk counts live sorted runs and memtables.
+Memory counts the key and value bytes of retained versions. A leader refuses a write that would
 take `storeBytes` past `limitBytes`, so every node of a cluster should share one limit. Deletes and
 `Compact` are always admitted, so a full database can free space. It also reports the log index of
 the last entry the node applied (`appliedIndex`), the revision below which reads are refused as

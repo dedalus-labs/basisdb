@@ -48,6 +48,8 @@ pub enum Corruption {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("The active read handle and the writer belong to different stores.")]
+    WriterMismatch,
     #[error(transparent)]
     Conflict(#[from] Conflict),
     #[error(transparent)]

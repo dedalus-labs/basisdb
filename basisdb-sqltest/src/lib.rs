@@ -11,8 +11,8 @@ pub mod exec;
 pub mod generate;
 pub mod slt;
 
-use engine::{Engine, Outcome, agree};
-use generate::{Kind, Schema, Source};
+use engine::{Class, Engine, Outcome, Pg, agree};
+use generate::{Kind, Probe, Schema, Source};
 
 /// The first statement on which the target and the oracle disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,20 +76,74 @@ pub fn check(
     for step in 0..steps {
         let stmt = schema.statement(src);
         let (got, want) = (target.run(&stmt), oracle.run(&stmt));
-        for outcome in [&got, &want] {
-            if let Outcome::Ambiguous(reason) = outcome {
-                return Verdict::Inconclusive { steps: step, reason: reason.clone() };
-            }
-        }
         let ordered = matches!(stmt.kind, Kind::Query { ordered: true, .. });
-        if !agree(&got, &want, ordered) {
-            let mismatch = Mismatch { statement: stmt.postgres, target: got, oracle: want };
-            return Verdict::Differ { steps: step, mismatch };
+        if let Some(verdict) = disagreement(step, &stmt.postgres, &got, &want, ordered) {
+            return verdict;
         }
         tally.count(&want);
         if !matches!(want, Outcome::Failed(_)) {
             schema.apply(&stmt);
         }
+    }
+    Verdict::Agree { steps, tally }
+}
+
+fn disagreement(
+    steps: usize,
+    sql: &str,
+    target: &Outcome,
+    oracle: &Outcome,
+    ordered: bool,
+) -> Option<Verdict> {
+    for outcome in [target, oracle] {
+        if let Outcome::Ambiguous(reason) = outcome {
+            return Some(Verdict::Inconclusive { steps, reason: reason.clone() });
+        }
+    }
+    (!agree(target, oracle, ordered)).then(|| Verdict::Differ {
+        steps,
+        mismatch: Mismatch {
+            statement: sql.to_owned(),
+            target: target.clone(),
+            oracle: oracle.clone(),
+        },
+    })
+}
+
+/// A PostgreSQL-only stream compares exact SQLSTATEs and observes row sets
+/// after errors. In particular, two refusals of a required operation cannot pass.
+pub fn check_postgres(
+    target: &mut Pg,
+    oracle: &mut Pg,
+    src: &mut impl Source,
+    prefix: &str,
+    steps: usize,
+) -> Verdict {
+    let probes = match generate::generate_postgres(src, prefix, steps) {
+        Ok(probes) => probes,
+        Err(reason) => return Verdict::Inconclusive { steps: 0, reason },
+    };
+    let mut tally = Tally::default();
+    for (step, Probe { sql, error }) in probes.enumerate() {
+        let got = target.probe(&sql);
+        let want = oracle.probe(&sql);
+        if let Some(verdict) = disagreement(step, &sql, &got, &want, true) {
+            return verdict;
+        }
+        let observed = match &want {
+            Outcome::Failed(Class::SqlState(code)) => Some(code.as_str()),
+            _ => None,
+        };
+        if observed != error {
+            return Verdict::Inconclusive {
+                steps: step,
+                reason: format!(
+                    "PostgreSQL returned {want:?} for {sql}. Expected SQLSTATE {}.",
+                    error.unwrap_or("00000")
+                ),
+            };
+        }
+        tally.count(&want);
     }
     Verdict::Agree { steps, tally }
 }

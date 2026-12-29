@@ -10,6 +10,7 @@ use std::sync::Arc;
 use basisdb_storage::{Engine, EngineOptions};
 use dedalus_raft::SnapshotMeta;
 use dedalus_raft::raft::Persistent;
+use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 
@@ -34,17 +35,14 @@ impl RunStore {
         range: RangeId,
         member: MemberId,
     ) -> Result<Option<Self>, RuntimeError> {
-        let Some(dir) = &config.run_store_dir else { return Ok(None) };
-        let dir = std::path::absolute(dir).map_err(SnapshotError::Io)?;
-        fs_err::create_dir_all(&dir).map_err(SnapshotError::Io)?;
-        let store = LocalFileSystem::new_with_prefix(&dir)
-            .map_err(RuntimeError::RunObjects)?
-            .with_fsync(true);
-        let root = Path::from("ranges").join(range.to_string());
-        let private = root.clone().join("replicas").join(member.node().0.to_string());
+        let Some(root) = config.checkpoint_root(range) else { return Ok(None) };
+        let store = filesystem(&config.run_directory())?;
+        let checkpoints =
+            if config.backend.streams_snapshots() { store.clone() } else { filesystem(&root)? };
+        let private = Path::from("replicas").join(member.node().0.to_string());
         let options = EngineOptions { cache_bytes: 8 << 20, ..EngineOptions::default() };
-        let engine = Engine::open(Arc::new(store), private, options).await?;
-        Ok(Some(Self { engine, shared: root.join("shared") }))
+        let engine = Engine::open_with_checkpoints(store, private, options, checkpoints).await?;
+        Ok(Some(Self { engine, shared: Path::from("shared") }))
     }
 
     pub(super) async fn recover(
@@ -106,7 +104,7 @@ impl RunStore {
         if state.applied > meta.index || self.engine.manifest().applied > state.applied {
             return Err(RuntimeError::MissingRunCheckpoint);
         }
-        state.runs = Some(self.engine.reader().clone());
+        state.store = crate::read_store::ReadStore::Runs(self.engine.reader().clone());
         Ok(Some((meta, state)))
     }
 
@@ -122,6 +120,13 @@ impl RunStore {
         }
         Ok(state)
     }
+}
+
+fn filesystem(root: &std::path::Path) -> Result<Arc<dyn ObjectStore>, RuntimeError> {
+    let path = std::path::absolute(root).map_err(SnapshotError::Io)?;
+    fs_err::create_dir_all(&path).map_err(SnapshotError::Io)?;
+    let store = LocalFileSystem::new_with_prefix(path).map_err(RuntimeError::RunObjects)?;
+    Ok(Arc::new(store.with_fsync(true)))
 }
 
 pub(super) fn installed(result: Result<(), basisdb_storage::Error>) -> Result<(), RuntimeError> {

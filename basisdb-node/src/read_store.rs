@@ -3,20 +3,32 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Read handles that outlive the state guard.
+//! Cloneable read handles and the applier's exclusive write handle.
 
 use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
 use basisdb_mvcc::{Event, Exported, KeyRange, KeyValue, Page, Pin, Store, Version};
-use basisdb_storage::{EnginePin, Error, Reader, Snapshot, Span};
+use basisdb_storage::{Engine, EnginePin, Error, Reader, Snapshot, Span};
 use connectrpc::ConnectError;
 
 use crate::command::storage_error;
 
-pub(crate) enum ReadStore {
+#[derive(Clone)]
+pub(crate) enum StoreHandle<R> {
     Memory(Arc<Store>),
-    Runs(Reader),
+    Runs(R),
+}
+
+pub(crate) type ReadStore = StoreHandle<Reader>;
+pub(crate) type WriteStore<'a> = StoreHandle<&'a mut Engine>;
+
+// The reader is absent from the snapshot wire format. Boot binds a run
+// checkpoint to its engine before publishing the restored state.
+impl Default for ReadStore {
+    fn default() -> Self {
+        Self::Memory(Arc::default())
+    }
 }
 
 pub(crate) enum ReadPin<'a> {
@@ -25,6 +37,21 @@ pub(crate) enum ReadPin<'a> {
 }
 
 impl ReadStore {
+    /// Bind the applier's writer before advancing the state machine. A reader
+    /// left over from a different replica or a previous open cannot serve it.
+    pub(crate) fn writer<'a>(
+        &self,
+        engine: Option<&'a mut Engine>,
+    ) -> Result<WriteStore<'a>, Error> {
+        match (self, engine) {
+            (Self::Memory(store), None) => Ok(WriteStore::Memory(store.clone())),
+            (Self::Runs(reader), Some(engine)) if reader.belongs_to(engine) => {
+                Ok(WriteStore::Runs(engine))
+            }
+            _ => Err(Error::WriterMismatch),
+        }
+    }
+
     pub(crate) fn applied(&self) -> Version {
         match self {
             Self::Memory(store) => store.applied(),
@@ -126,11 +153,10 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
-    use crate::command::KvState;
 
     #[tokio::test]
     async fn run_reads_match_memory_after_flush() -> Result<()> {
-        let memory = KvState::new();
+        let memory = Arc::new(Store::new());
         let mut engine =
             Engine::open(Arc::new(InMemory::new()), "replica".into(), EngineOptions::default())
                 .await?;
@@ -138,14 +164,12 @@ mod tests {
             success: vec![Op::Put { key: b"k".to_vec(), value: Value::Bytes(b"value".to_vec()) }],
             ..Txn::default()
         };
-        memory.store.apply(1, txn.clone(), Events::Skip)?;
+        memory.apply(1, txn.clone(), Events::Skip)?;
         engine.apply(1, txn, Events::Skip).await?;
         engine.flush(1).await?;
-        let mut disk = KvState::new();
-        disk.runs = Some(engine.reader().clone());
 
-        let mem = memory.read_store();
-        let runs = disk.read_store();
+        let mem = ReadStore::Memory(memory);
+        let runs = ReadStore::Runs(engine.reader().clone());
         let keys = (Bound::Unbounded, Bound::Unbounded);
         let a = mem.pin(1)?;
         let b = runs.pin(1)?;
@@ -165,7 +189,6 @@ mod tests {
         })
         .await?;
         assert_eq!(mem_export, run_export);
-        assert_eq!(disk.store.bytes(), 0);
         Ok(())
     }
 }

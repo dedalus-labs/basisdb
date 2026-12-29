@@ -32,6 +32,8 @@ pub(crate) struct Status {
     pub(crate) term: Term,
     pub(crate) commit: LogIndex,
     pub(crate) applied: LogIndex,
+    #[cfg(test)]
+    pub(crate) snapshot_index: LogIndex,
     pub(crate) last_index: LogIndex,
     pub(crate) configuration: Configuration,
 }
@@ -52,6 +54,8 @@ impl Status {
             term,
             commit,
             applied,
+            #[cfg(test)]
+            snapshot_index: node.persistent().log.snapshot_index(),
             last_index,
             configuration: node.configuration(),
         }

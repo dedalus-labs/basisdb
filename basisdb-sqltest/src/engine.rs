@@ -40,6 +40,8 @@ pub enum Class {
     Integrity,
     UndefinedTable,
     DuplicateTable,
+    /// The PostgreSQL profile preserves even distinctions within a class.
+    SqlState(String),
     Other(String),
 }
 
@@ -221,17 +223,21 @@ impl Pg {
         })?;
         Ok(Self { client, runtime })
     }
-}
 
-impl Engine for Pg {
-    fn run(&mut self, stmt: &Stmt) -> Outcome {
-        let messages = match self.runtime.block_on(self.client.simple_query(&stmt.postgres)) {
+    /// Use one connection throughout a stream, including failed transactions.
+    pub(crate) fn probe(&mut self, sql: &str) -> Outcome {
+        self.query(sql, true)
+    }
+
+    fn query(&mut self, sql: &str, exact: bool) -> Outcome {
+        let messages = match self.runtime.block_on(self.client.simple_query(sql)) {
             Ok(messages) => messages,
             Err(e) => {
                 return match e.as_db_error() {
                     Some(db) if is_ambiguous(db.code().code()) => {
                         Outcome::Ambiguous(db.message().into())
                     }
+                    Some(db) if exact => Outcome::Failed(Class::SqlState(db.code().code().into())),
                     Some(db) => Outcome::Failed(classify(db.code().code(), db.message())),
                     None => Outcome::Ambiguous(e.to_string()),
                 };
@@ -239,8 +245,10 @@ impl Engine for Pg {
         };
         let mut rows = Vec::new();
         let mut affected = 0;
+        let mut query = false;
         for message in messages {
             match message {
+                SimpleQueryMessage::RowDescription(_) => query = true,
                 SimpleQueryMessage::Row(row) => {
                     rows.push((0..row.len()).map(|i| row.get(i).map(str::to_owned)).collect());
                 }
@@ -248,10 +256,17 @@ impl Engine for Pg {
                 _ => {}
             }
         }
-        match stmt.kind {
-            Kind::Query { .. } => Outcome::Rows(rows),
-            Kind::Write => Outcome::Affected(affected),
-            Kind::Create(_) | Kind::Drop(_) => Outcome::Done,
+        if query { Outcome::Rows(rows) } else { Outcome::Affected(affected) }
+    }
+}
+
+impl Engine for Pg {
+    fn run(&mut self, stmt: &Stmt) -> Outcome {
+        match self.query(&stmt.postgres, false) {
+            Outcome::Affected(_) if matches!(stmt.kind, Kind::Create(_) | Kind::Drop(_)) => {
+                Outcome::Done
+            }
+            outcome => outcome,
         }
     }
 }

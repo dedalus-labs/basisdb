@@ -14,14 +14,13 @@ use std::sync::Arc;
 
 use basisdb_columnar::segment::Segment;
 use basisdb_columnar::store::read_table;
-use basisdb_mvcc::{SharedPin, Txn};
 use basisdb_sql::JSONBENCH_TABLE;
-use basisdb_sql::kv::{Kv, KvError, Memory};
+use basisdb_sql::kv::WriteBatch;
+use basisdb_sql::kv::{Kv, KvError, Memory, Pinned};
 use basisdb_sql::serve::{Catalog, CatalogError, Login, serve};
 use clap::{Parser, Subcommand};
 use miette::{IntoDiagnostic, Result};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 
 #[derive(Parser)]
 #[command(name = "bdb-sql", about = "Serve SQL over the Postgres wire protocol")]
@@ -51,11 +50,11 @@ struct Directory {
 }
 
 impl Kv for Directory {
-    fn snapshot(&self) -> impl Future<Output = Result<SharedPin, KvError>> + Send {
+    fn snapshot(&self) -> impl Future<Output = Result<Pinned, KvError>> + Send {
         self.tables.snapshot()
     }
 
-    fn commit(&self, txn: Txn) -> impl Future<Output = Result<bool, KvError>> + Send {
+    fn commit(&self, txn: WriteBatch) -> impl Future<Output = Result<bool, KvError>> + Send {
         self.tables.commit(txn)
     }
 }
@@ -84,8 +83,7 @@ async fn main() -> Result<()> {
     let segments = read_table(&data, None).into_diagnostic()?;
     let listener = TcpListener::bind(listen).await.into_diagnostic()?;
     eprintln!("bdb-sql listening on {listen}");
-    // The segments are read before serving, so only the open-file limit bounds connections.
-    let slots = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-    let db = Arc::new(Directory { segments, tables: Memory::new() });
-    serve(listener, slots, db, Login::Trust).await.into_diagnostic()
+    serve(listener, Arc::new(Directory { segments, tables: Memory::new() }), Login::Trust)
+        .await
+        .into_diagnostic()
 }

@@ -5,24 +5,26 @@
 
 //! SQL tables on three nodes, through the session the SQL listener runs.
 
+mod large;
+
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Compare, CompareResult, Op, SharedPin, Target, Txn, Value};
-use basisdb_sql::kv::{Kv, KvError, keys};
+use basisdb_mvcc::{Compare, CompareResult, Op, Target, Txn, Value};
+use basisdb_sql::kv::{Kv, KvError, Pinned, keys};
 use basisdb_sql::serve::{Catalog, CatalogError, ServeError};
 use basisdb_sql::session::{Output, execute};
 use tokio::sync::{Barrier, Notify};
 
-use super::WAIT_LIMIT;
 use super::cluster::Cluster;
 use super::versioned::ALL;
+use super::{WAIT_LIMIT, until};
+use crate::command::{KvCommand, KvEntry};
 use crate::service::KvApi;
-use crate::sql::request_of;
-use crate::txn::admit;
+use basisdb_sql::kv::WriteBatch;
 
 /// How often a statement follows leadership before the test gives up.
 const MOVES: usize = 20;
@@ -93,7 +95,7 @@ async fn invariant_sql_tables_survive_leader_loss() -> Result<()> {
 /// Invariant: every transaction SQL commits reaches the store as written, so
 /// the compares that validate a statement's reads are the ones applied.
 /// Witness: a whole-table read compare, an absent-key compare, a put and a
-/// range delete, carried through the Txn request and the node's admission.
+/// range delete, carried through write admission and the Raft command.
 #[test]
 fn invariant_sql_transactions_survive_admission() -> Result<()> {
     let key = b"sql/r/t\x00k".to_vec();
@@ -112,8 +114,19 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         ],
         failure: Vec::new(),
     };
-    let (admitted, _) = admit(&request_of(&txn)?)?;
+    let command = KvCommand::sql_write(WriteBatch::try_from(txn.clone())?);
+    // Pin the previous Postcard tag and the zero client and sequence fields.
+    let encoded = postcard::to_stdvec(&command)?;
+    assert_eq!(&encoded[..3], &[5, 0, 0]);
+    let KvCommand::Txn { txn: admitted, .. } = postcard::from_bytes(&encoded)? else {
+        bail!("SQL writes must use the existing transaction command");
+    };
+    assert!(admitted.success.is_empty() && admitted.failure.is_empty());
     assert_eq!(txn, admitted.txn);
+
+    let entry = KvEntry { at_ms: u64::MAX, command };
+    let overhead = postcard::to_stdvec(&entry)?.len() - postcard::to_stdvec(&txn)?.len();
+    assert!(basisdb_sql::kv::MAX_BATCH_BYTES + overhead <= crate::transport::MAX_COMMAND_BYTES);
     let unbounded = Txn {
         compares: vec![Compare {
             keys: (Bound::Included(b"sql/".to_vec()), Bound::Unbounded),
@@ -122,7 +135,7 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         }],
         ..txn
     };
-    assert!(matches!(request_of(&unbounded), Err(KvError::Internal(_))));
+    assert!(matches!(WriteBatch::try_from(unbounded), Err(KvError::Internal(_))));
     Ok(())
 }
 
@@ -146,13 +159,13 @@ impl Catalog for Racing {
 }
 
 impl Kv for Racing {
-    async fn snapshot(&self) -> Result<SharedPin, KvError> {
+    async fn snapshot(&self) -> Result<Pinned, KvError> {
         let pin = self.api.snapshot().await;
         self.snapshots.wait().await;
         pin
     }
 
-    async fn commit(&self, txn: Txn) -> Result<bool, KvError> {
+    async fn commit(&self, txn: WriteBatch) -> Result<bool, KvError> {
         if let Some(after) = &self.after {
             after.notified().await;
         }
@@ -196,5 +209,48 @@ async fn invariant_full_table_update_conflicts_with_insert() -> Result<()> {
     let after = rows(run(&cluster, &ALL, "SELECT id, name FROM t ORDER BY id").await?)?;
     let names: Vec<Value> = after.into_iter().map(|row| row[1].clone()).collect();
     assert_eq!(vec![Value::Str("a".into()), Value::Str("b".into()), Value::Str("c".into())], names);
+    Ok(())
+}
+
+/// The same store must serve every catalog read, index probe and row scan.
+/// Kill the leader after a checkpoint and verify that the replacement sees
+/// the grant but cannot restore one that was revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preserve_sql_grants_on_sorted_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    verify_disk_failover(Cluster::start_runs(dir.path(), &[]).await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sql_indexes_survive_failover_on_separate_disks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    verify_disk_failover(Cluster::start_local(dir.path(), &[]).await?).await
+}
+
+async fn verify_disk_failover(cluster: Cluster) -> Result<()> {
+    run(&cluster, &ALL, "CREATE TABLE grants (id BIGINT PRIMARY KEY, actor TEXT)").await?;
+    run(&cluster, &ALL, "CREATE UNIQUE INDEX actors ON grants (actor DESC)").await?;
+    for id in 1..=12 {
+        run(&cluster, &ALL, &format!("INSERT INTO grants VALUES ({id}, 'user{id}')")).await?;
+    }
+    let voters: Vec<_> = cluster.runtimes.iter().map(AsRef::as_ref).collect();
+    until(&voters, || async { Ok(voters.iter().all(|r| r.status().borrow().snapshot_index > 0)) })
+        .await?;
+    let leader = cluster.group(&ALL).leader().await?;
+    let snapshot = cluster.apis[leader].snapshot().await?;
+    run(&cluster, &ALL, "DELETE FROM grants WHERE actor='user2'").await?;
+    // The earlier pin still sees the row even after the live view drops it.
+    assert!(snapshot.get(&keys::row("grants", &Value::Int(2))?)?.is_some());
+    let check = "SELECT id FROM grants WHERE actor IN ('user1','user2','user12') ORDER BY id";
+    let expected = vec![vec![Value::Int(1)], vec![Value::Int(12)]];
+    assert_eq!(rows(run(&cluster, &ALL, check).await?)?, expected);
+    let leader = cluster.group(&ALL).leader().await?;
+    cluster.kill(leader);
+    let voters: Vec<_> = ALL.into_iter().filter(|i| *i != leader).collect();
+    assert_eq!(rows(run(&cluster, &voters, check).await?)?, expected);
+    assert_eq!(
+        rows(run(&cluster, &voters, "SELECT count(*) FROM grants").await?)?,
+        vec![vec![Value::Int(11)]]
+    );
     Ok(())
 }

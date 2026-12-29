@@ -164,21 +164,30 @@ impl Applier {
         let runs = self.runs.as_mut().ok_or(RuntimeError::MissingRunCheckpoint)?;
         let previous_watermark = runs.engine.manifest().watermark;
         runs::installed(self.executor.block_on(runs.engine.install_flush(result?)))?;
+        // Expiry takes priority. Keep the imaging slot while the selected merge
+        // runs so a later checkpoint cannot publish or sweep its inputs.
+        let expiry = if !self.config.retention.is_empty()
+            && previous_watermark < runs.engine.manifest().watermark
+        {
+            runs::installed(self.executor.block_on(runs.engine.reclaim_covered_runs()))?;
+            self.executor.block_on(runs.engine.prepare_retention_compaction())?
+        } else {
+            None
+        };
+        let job = match expiry {
+            Some(job) => Some(job),
+            None => runs.engine.prepare_tiered_compaction()?,
+        };
+        if let Some(job) = job {
+            let inputs = self.inputs.clone();
+            let executor = self.executor.clone();
+            self.executor.spawn_blocking(move || {
+                let result = executor.block_on(job.run());
+                let _ = inputs.send(Input::RunsCompacted(meta, Box::new(result)));
+            });
+            return Ok(());
+        }
         if !self.config.retention.is_empty() {
-            if previous_watermark < runs.engine.manifest().watermark {
-                runs::installed(self.executor.block_on(runs.engine.reclaim_covered_runs()))?;
-                if let Some(compaction) =
-                    self.executor.block_on(runs.engine.prepare_retention_compaction())?
-                {
-                    let inputs = self.inputs.clone();
-                    let executor = self.executor.clone();
-                    self.executor.spawn_blocking(move || {
-                        let result = executor.block_on(compaction.run());
-                        let _ = inputs.send(Input::RunsCompacted(meta, Box::new(result)));
-                    });
-                    return Ok(());
-                }
-            }
             self.executor.block_on(runs.engine.sweep())?;
         }
         let checkpoint = runs.engine.capture_checkpoint()?;
@@ -209,11 +218,15 @@ impl Applier {
         command: &Command,
         leading: bool,
     ) -> Result<Result<KvApplyResult, connectrpc::ConnectError>, RuntimeError> {
+        // An undecodable command has no client-level outcome. Stop before
+        // advancing the applied index or taking a snapshot across a gap.
+        let entry = postcard::from_bytes(&command.0)
+            .map_err(|source| RuntimeError::InvalidCommand { index, source })?;
         // The apply thread runs each command to completion before releasing the state.
         let applied = self.executor.block_on(apply_entry(
             &mut self.state.blocking_write(),
             index,
-            command,
+            entry,
             self.runs.as_mut().map(|runs| &mut runs.engine),
         ));
         if let Err(error) = &applied.result
@@ -321,14 +334,10 @@ struct Applied {
 async fn apply_entry(
     state: &mut KvState,
     index: LogIndex,
-    command: &Command,
+    entry: KvEntry,
     engine: Option<&mut basisdb_storage::Engine>,
 ) -> Applied {
     let before = state.read_store().applied();
-    let Ok(entry) = postcard::from_bytes::<KvEntry>(&command.0) else {
-        let result = Err(ConnectError::internal("invalid Raft command payload"));
-        return Applied { before, after: before, route: None, result };
-    };
     let route = match &entry.command {
         KvCommand::SetPeer { slot, raft_addr, client_addr, .. } => {
             Some((*slot, *raft_addr, *client_addr))
@@ -337,4 +346,28 @@ async fn apply_entry(
     };
     let result = state.apply_command(index, entry, engine).await;
     Applied { before, after: state.read_store().applied(), route, result }
+}
+
+/// Never treat unreadable committed bytes as a rejected client operation.
+/// An unknown tag must stop apply before the next index can be acknowledged.
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invariant_unknown_command_stops_the_replica() -> anyhow::Result<()> {
+    use crate::range::Ranges;
+    use tokio::time::{Duration, timeout};
+
+    let dir = tempfile::tempdir()?;
+    let (_, runtime, _) = Ranges::open_first(&crate::tests::test_config(dir.path())).await?;
+    let driver = tokio::spawn(runtime.clone().run());
+    let limit = Duration::from_secs(10);
+    timeout(limit, runtime.status().wait_for(|status| status.role == "leader")).await??;
+    runtime.propose(KvCommand::RegisterSession).await?;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    // Timestamp zero, followed by an unknown command discriminant.
+    runtime.send(Input::Propose(Command(vec![0, 127]), reply))?;
+    assert!(timeout(limit, response).await?.is_err(), "invalid entry was answered");
+    let stopped = timeout(limit, driver).await??;
+    assert!(matches!(stopped, Err(RuntimeError::InvalidCommand { .. })));
+    assert!(runtime.failed());
+    Ok(())
 }

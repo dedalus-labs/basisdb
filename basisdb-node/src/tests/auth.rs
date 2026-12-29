@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 
 use super::{request_with, test_config, wait_for_runtime_leader};
 use crate::range::Ranges;
@@ -152,16 +151,20 @@ const AUTHENTICATION_OK: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0];
 const CLEARTEXT_PASSWORD: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 3];
 const PROTOCOL_3_0: u32 = 196_608;
 
+pub(super) fn sql_startup() -> Result<Vec<u8>> {
+    let parameters = b"user\0anyone\0\0";
+    let mut startup = frame_len(4 + 4 + parameters.len())?.to_vec();
+    startup.extend(PROTOCOL_3_0.to_be_bytes());
+    startup.extend(parameters);
+    Ok(startup)
+}
+
 /// Start up as user `anyone`, answer the password request with `password`,
 /// and return what the server sends next.
 fn login(addr: SocketAddr, password: &str) -> Result<Vec<u8>> {
     let mut stream = std::net::TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let parameters = b"user\0anyone\0\0";
-    let mut startup = frame_len(4 + 4 + parameters.len())?.to_vec();
-    startup.extend(PROTOCOL_3_0.to_be_bytes());
-    startup.extend(parameters);
-    stream.write_all(&startup)?;
+    stream.write_all(&sql_startup()?)?;
     let mut request = [0; 9];
     stream.read_exact(&mut request)?;
     if request != CLEARTEXT_PASSWORD {
@@ -207,13 +210,11 @@ async fn serve(
     let sql = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let addrs = (http.local_addr()?, sql.local_addr()?);
     let login = config.auth.sql_login();
-    // One slot per login the test makes, since a closed login may still hold its slot.
-    let slots = Arc::new(Semaphore::new(2));
     let app = kv_app(api.clone());
     let tasks = vec![
         tokio::spawn(async move { drop(driver.await) }),
         tokio::spawn(async move { drop(axum::serve(http, app).await) }),
-        tokio::spawn(async move { drop(basisdb_sql::serve::serve(sql, slots, api, login).await) }),
+        tokio::spawn(async move { drop(basisdb_sql::serve::serve(sql, api, login).await) }),
     ];
     Ok((addrs.0, addrs.1, tasks))
 }

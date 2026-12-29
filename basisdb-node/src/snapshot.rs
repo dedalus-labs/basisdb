@@ -14,6 +14,10 @@
 //! complete snapshot. A snapshot received from the leader lands in `incoming`
 //! in the same format.
 
+mod bundle;
+
+pub(crate) use bundle::Bundle;
+
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::command::KvState;
+use crate::read_store::ReadStore;
 use crate::store::sync_dir;
 
 const CURRENT_FILE: &str = "current";
@@ -51,6 +56,10 @@ pub(crate) enum SnapshotError {
     Truncated { path: PathBuf },
     #[error("snapshot {path} has an invalid sorted-run checkpoint reference")]
     RunReference { path: PathBuf },
+    #[error("invalid snapshot bundle size or framing")]
+    BundleSize,
+    #[error("a transferred snapshot object is corrupt")]
+    Corrupt(#[from] basisdb_storage::Corruption),
     #[error("the snapshot storage type does not match the configured store")]
     StoreMismatch,
     #[error(transparent)]
@@ -142,14 +151,15 @@ impl Image {
         Self { meta, contents: Contents::Runs(digest) }
     }
 
-    pub(crate) fn new(meta: SnapshotMeta, state: &KvState) -> Result<Self, VersionError> {
-        let contents = match state.snapshot_runs {
-            Some(digest) => Contents::Runs(digest),
-            None => Contents::Memory {
+    pub(crate) fn new(meta: SnapshotMeta, state: &KvState) -> Result<Self, SnapshotError> {
+        let contents = match (&state.store, state.snapshot_runs) {
+            (_, Some(digest)) => Contents::Runs(digest),
+            (ReadStore::Memory(store), None) => Contents::Memory {
                 state: Box::new(state.clone()),
-                pin: state.store.pin_shared(state.store.watermark())?,
-                through: state.store.applied(),
+                pin: store.pin_shared(store.watermark())?,
+                through: store.applied(),
             },
+            (ReadStore::Runs(_), None) => return Err(SnapshotError::StoreMismatch),
         };
         Ok(Self { meta, contents })
     }
@@ -222,9 +232,12 @@ pub(crate) fn read(dir: &Path) -> Result<Option<(SnapshotMeta, KvState)>, Snapsh
 }
 
 pub(crate) fn read_file(path: &Path) -> Result<(SnapshotMeta, KvState), SnapshotError> {
-    let bytes = fs::read(path)?;
+    decode_file(&fs::read(path)?, path)
+}
+
+fn decode_file(bytes: &[u8], path: &Path) -> Result<(SnapshotMeta, KvState), SnapshotError> {
     let decode = |source| SnapshotError::Decode { path: path.to_path_buf(), source };
-    let (meta, rest) = split_meta(&bytes, path)?;
+    let (meta, rest) = split_meta(bytes, path)?;
     let meta = postcard::from_bytes(meta).map_err(decode)?;
     let (head, rest) = postcard::take_from_bytes::<StoreHead>(rest).map_err(decode)?;
     let (mut state, mut rest) = postcard::take_from_bytes::<KvState>(rest).map_err(decode)?;
@@ -252,7 +265,8 @@ pub(crate) fn read_file(path: &Path) -> Result<(SnapshotMeta, KvState), Snapshot
             _ => return Err(SnapshotError::Truncated { path: path.to_path_buf() }),
         }
     }
-    state.store = Arc::new(Store::import(head.watermark, head.applied, versions)?);
+    state.store =
+        ReadStore::Memory(Arc::new(Store::import(head.watermark, head.applied, versions)?));
     Ok((meta, state))
 }
 
@@ -261,7 +275,11 @@ pub(crate) fn read_meta(path: &Path) -> Result<SnapshotMeta, SnapshotError> {
     let mut file = File::open(path)?;
     let mut len = [0; META_LEN_BYTES];
     file.read_exact(&mut len)?;
-    let mut meta = vec![0; u32::from_le_bytes(len) as usize];
+    let length = u32::from_le_bytes(len) as usize;
+    if length > bundle::MAX_MARKER_BYTES {
+        return Err(SnapshotError::BundleSize);
+    }
+    let mut meta = vec![0; length];
     file.read_exact(&mut meta)?;
     postcard::from_bytes(&meta)
         .map_err(|source| SnapshotError::Decode { path: path.to_path_buf(), source })

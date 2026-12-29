@@ -225,7 +225,7 @@ async fn invariant_restart_recovers_committed_state() -> Result<()> {
 async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut config = test_config(&dir.path().join("node"));
-    config.run_store_dir = Some(dir.path().join("runs"));
+    config.backend = crate::Backend::default();
     config.snapshot_entries = 3;
     let (_, runtime, _) = Ranges::open_first(&config).await?;
     let driver = tokio::spawn(runtime.clone().run());
@@ -275,7 +275,7 @@ async fn invariant_sorted_runs_and_wal_recover_a_crashed_node() -> Result<()> {
         bail!("unexpected retry response");
     };
     assert_eq!(retry.generation, record.generation);
-    assert_eq!(state.read().await.store.bytes(), 0, "the memory store stays empty");
+    assert!(matches!(state.read().await.store, crate::read_store::ReadStore::Runs(_)));
     recovered.stop();
     driver.await??;
     Ok(())
@@ -310,7 +310,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
             peers: peers.clone(),
             client_peers: BTreeMap::new(),
             raft_key: key.clone(),
-            run_store_dir: None,
+            backend: crate::Backend::Memory,
             retention: Vec::new(),
             storage: StorageOptions {
                 name: SharedString::literal("test"),
@@ -364,7 +364,7 @@ async fn invariant_three_nodes_replicate_and_fail_over() -> Result<()> {
     Ok(())
 }
 
-fn test_config(path: &std::path::Path) -> NodeConfig {
+pub(crate) fn test_config(path: &std::path::Path) -> NodeConfig {
     let slot = Slot(0);
     let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_090));
     let raft_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 19_091));
@@ -377,7 +377,7 @@ fn test_config(path: &std::path::Path) -> NodeConfig {
         peers: std::collections::BTreeMap::from([(slot, raft_addr)]),
         client_peers: std::collections::BTreeMap::from([(slot, client_addr)]),
         raft_key: RaftKey::from_hex(&"01".repeat(32)).unwrap(),
-        run_store_dir: None,
+        backend: crate::Backend::Memory,
         retention: Vec::new(),
         storage: StorageOptions {
             name: SharedString::literal("test"),
@@ -460,7 +460,35 @@ async fn wait_for_cluster_leader(runtimes: &[Arc<RaftRuntime>], nodes: &[usize])
         .ok_or_else(|| anyhow::anyhow!("Raft cluster did not elect exactly one leader"))
 }
 
-/// Wait until `check` holds, checking again whenever any of `runtimes` publishes a status.
+/// The applier can finish installing a snapshot after Raft has already
+/// published its index. Leave the runtime parked so no further status arrives.
+#[tokio::test]
+async fn observe_snapshot_install_without_another_raft_update() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_ranges, runtime, state) = Ranges::open_first(&test_config(dir.path())).await?;
+    let nodes = [&*runtime];
+    let wait = until(&nodes, || async { Ok(state.read().await.snapshots_installed > 0) });
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    state.write().await.snapshots_installed = 1;
+    tokio::time::timeout(Duration::from_secs(2), wait).await??;
+    Ok(())
+}
+
+/// Wake promptly on Raft progress, but also recheck state that can change
+/// independently. In particular, Raft can publish a snapshot's index before
+/// the applier installs it. The caller's outer deadline still bounds the wait.
+async fn wait_for_progress(
+    statuses: &mut [tokio::sync::watch::Receiver<crate::runtime::Status>],
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
+    tokio::select! {
+        (result, _, _) = futures_util::future::select_all(changes) => result,
+        () = tokio::time::sleep(Duration::from_millis(50)) => Ok(()),
+    }
+}
+
+/// Wait until `check` holds or the deadline expires.
 pub(super) async fn until<Fut>(
     runtimes: &[&RaftRuntime],
     mut check: impl FnMut() -> Fut,
@@ -477,14 +505,13 @@ where
             if check().await? {
                 return Ok::<(), anyhow::Error>(());
             }
-            let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
-            futures_util::future::select_all(changes).await.0?;
+            wait_for_progress(&mut statuses).await?;
         }
     };
     tokio::time::timeout(WAIT_LIMIT, held).await?
 }
 
-/// Evaluate `check` after every turn any of `nodes` publishes, until it yields a value.
+/// Recheck after status changes and during quiet periods until a value is available.
 async fn until_status<T>(
     runtimes: &[Arc<RaftRuntime>],
     nodes: &[usize],
@@ -498,8 +525,7 @@ async fn until_status<T>(
         if let Some(value) = check() {
             return Some(value);
         }
-        let changes = statuses.iter_mut().map(|status| Box::pin(status.changed()));
-        if futures_util::future::select_all(changes).await.0.is_err() {
+        if wait_for_progress(&mut statuses).await.is_err() {
             return None;
         }
     }
@@ -516,9 +542,11 @@ async fn wait_for_replicated_key(
             .iter()
             .all(|state| {
                 state.try_read().is_ok_and(|state| {
-                    state
-                        .store
-                        .get(&name.store_key(), state.store.applied())
+                    let crate::read_store::ReadStore::Memory(store) = &state.store else {
+                        return false;
+                    };
+                    store
+                        .get(&name.store_key(), store.applied())
                         .is_ok_and(|record| record.is_some())
                 })
             })
@@ -592,4 +620,34 @@ fn decode_chunked(mut body: &str) -> Result<String> {
         decoded.push_str(&rest[..len]);
         body = &rest[len + 2..];
     }
+}
+
+#[tokio::test]
+async fn wal_only_node_rejects_backend_changes_before_replay() -> Result<()> {
+    use crate::Backend;
+    use crate::backend::BackendError;
+    use crate::range::RangeError;
+
+    let dir = tempfile::tempdir()?;
+    let local = Backend::default();
+    let shared = Backend::Disk { shared_checkpoints: Some(dir.path().join("shared")) };
+    for (backend, marker, other) in [
+        (local.clone(), "disk", Backend::Memory),
+        (Backend::Memory, "memory", local.clone()),
+        (shared, "shared", local),
+    ] {
+        let home = tempfile::tempdir_in(dir.path())?;
+        let mut config = test_config(home.path());
+        config.backend = backend.clone();
+        drop(Ranges::open(&config).await?);
+        assert_eq!(fs_err::read_to_string(home.path().join("backend"))?, marker);
+        config.backend = other;
+        assert!(matches!(
+            Ranges::open(&config).await,
+            Err(RangeError::Backend(BackendError::Mismatch { .. }))
+        ));
+        config.backend = backend;
+        drop(Ranges::open(&config).await?);
+    }
+    Ok(())
 }

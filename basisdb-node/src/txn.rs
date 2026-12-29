@@ -25,12 +25,13 @@ use basisdb_proto::generated::basisdb::kv::v1::{
     AtomicOp, AtomicOpResult, Compare as WireCompare, DeleteRangeOpResult, Op as WireOp, OpResult,
     PutOpResult, TxnRequest, TxnResponse, atomic_op, compare,
 };
-use basisdb_storage::{Engine, Snapshot};
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{KvApplyResult, KvCommand, KvState, conflict_error, storage_error};
+use crate::read_store::WriteStore;
 use crate::service::{KvApi, admit_puts};
 use crate::session::{MutationRequest, MutationResult};
 use crate::v1::{validate_mutation_request, validate_value};
@@ -54,6 +55,12 @@ pub(crate) struct TxnCommand {
 }
 
 impl TxnCommand {
+    /// SQL reads only the commit decision. Empty report vectors suppress
+    /// per-operation response construction without changing the applied ops.
+    pub(crate) fn write(txn: Txn) -> Self {
+        Self { txn, success: Vec::new(), failure: Vec::new() }
+    }
+
     /// Every key the transaction compares, reads or writes, as ranges.
     fn key_ranges(&self) -> Vec<KeyRange> {
         let ops = self.txn.success.iter().chain(&self.txn.failure).map(|op| match op {
@@ -373,7 +380,7 @@ impl KvState {
         client_id: u64,
         sequence: u64,
         command: TxnCommand,
-        engine: Option<&mut Engine>,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
         let request = (client_id != 0).then(|| MutationRequest::Txn(command.clone()));
         if let Some(request) = &request {
@@ -389,7 +396,7 @@ impl KvState {
         let before = store.applied();
         let previous =
             [previous_keys(&txn.success, &success), previous_keys(&txn.failure, &failure)];
-        let outcome = self.apply_operations(index, txn, engine).await?;
+        let outcome = self.apply_operations(index, txn, writer).await?;
         let (reports, previous) =
             if outcome.succeeded { (success, &previous[0]) } else { (failure, &previous[1]) };
         let mut responses = Vec::with_capacity(reports.len());

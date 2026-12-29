@@ -80,8 +80,9 @@ expiry after faults stop. Other workload properties remain enabled.
 
 Retention keys encode a Unix timestamp in milliseconds as eight big-endian
 bytes immediately after the configured prefix, followed by an optional
-suffix. Configure the same policies and shared `storage.run_store_dir` on
-every replica. Changes to policies take effect when nodes restart. Logical
+suffix. Configure the same policies and checkpoint settings on every replica.
+This harness uses a shared `storage.shared_dir`. Local disk also supports
+retention. Changes to policies take effect when nodes restart. Logical
 expiry is replicated once per period; physical reclamation waits for the
 history watermark and for snapshots and transfers to release old runs.
 
@@ -101,6 +102,9 @@ certificate. All certificate material belongs to the test volume and is
 removed with the run. These CAs and identities are for isolated tests only.
 
 ## SQL
+
+Run the [PostgreSQL qualification suite](sql/README.md) for a release
+decision. The Docker smoke test below checks only the shared dialect.
 
 Each cluster node serves SQL over the Postgres protocol on port 5433, with the
 client token as the password. The range from `s/` holds every SQL key, under

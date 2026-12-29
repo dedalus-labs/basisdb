@@ -9,20 +9,34 @@
 //! engine, writes as one transaction each.
 
 mod bind;
+pub mod bits;
 pub mod catalog;
 mod error;
+mod explain;
+mod float;
+mod index;
+mod input;
+pub use input::InputType;
+pub mod interval;
 pub mod kv;
 pub mod logical;
 mod lower;
+mod parse;
+mod planner;
+pub mod temporal;
+pub use planner::Planner;
+mod routine;
 pub mod rows;
+mod schema;
 pub mod serve;
 pub mod session;
+mod settings;
+mod time;
+mod view;
 mod write;
 
 use basisdb_columnar::plan::Plan;
 use sqlparser::ast::Statement;
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 pub use bind::{Lookup, bind};
 pub use error::SqlError;
@@ -48,7 +62,7 @@ impl Error {
 }
 
 pub fn parse(sql: &str) -> Result<Vec<Statement>, SqlError> {
-    Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| SqlError::Syntax(e.to_string()))
+    parse::parse(sql)
 }
 
 /// The table the benchmark queries in `tests/queries.sql` read.
@@ -63,3 +77,6 @@ pub fn plan(statement: &Statement) -> Result<Plan, Error> {
         _ => Err(SqlError::Unsupported { construct: "statements other than SELECT".into() }.into()),
     }
 }
+
+#[cfg(test)]
+mod ir_cost;

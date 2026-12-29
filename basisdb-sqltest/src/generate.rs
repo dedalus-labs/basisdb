@@ -3,15 +3,19 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Generates SQL statements whose meaning Postgres, SQLite and BasisDB agree
-//! on, so any difference in their answers is a bug.
+//! The shared generator covers the common SQL subset. The PostgreSQL
+//! profile also tests intentional failures and transaction boundaries.
 //!
-//! Every expression is typed as it is built, so every statement is valid. The
-//! generator steers clear of what the three define differently: integer
+//! Shared expressions are typed as they are built. The shared generator
+//! steers clear of what the three define differently: integer
 //! overflow, division, collations other than bytewise, and nulls ordered by
 //! default rather than by an explicit `NULLS FIRST` or `NULLS LAST`. Values
 //! come from a small domain, so keys collide and predicates both match and
 //! miss.
+
+mod postgres;
+
+pub use postgres::{Probe, generate_postgres};
 
 /// Where the generator's choices come from: a seeded random stream, or a
 /// property test's draws.

@@ -84,7 +84,10 @@ correctness contract.
 15. [Storage and durability](14-storage.md)
 16. [Range runtime](15-range-runtime.md)
 17. [SQL](16-sql.md)
-18. [Analytics](20-analytics.md)
+18. [Answered questions](17-answered-questions.md)
+19. [Analytics](20-analytics.md)
+20. [Documents](18-documents.md)
+21. [Plan semantics](23-plan-semantics.md)
 
 ## Specification Map
 
@@ -107,10 +110,13 @@ correctness contract.
 | [14-storage.md](14-storage.md) | The log as the only write-ahead log, immutable files under one manifest, and incarnation fencing |
 | [15-range-runtime.md](15-range-runtime.md) | One Ready loop per range on its own thread, joined to the WAL writer, applier and image writer by channels |
 | [16-sql.md](16-sql.md) | PostgreSQL compatibility levels, types, plans and protocol, measured against reference applications' queries |
+| [17-answered-questions.md](17-answered-questions.md) | The primitives, and how each hard design question is answered by them or by prior art |
+| [18-documents.md](18-documents.md) | MongoDB core coverage, types, lowering, indexes, aggregation, transactions, change streams and wire protocol |
 | [19-objects.md](19-objects.md) | Full S3 object API levels, types, operations, conditional requests, GetPart, tagging, multipart uploads and versioning |
-| [19-objects.md](19-objects.md) | S3-compatible object levels, types, operations, multipart uploads and versioning |
 | [20-analytics.md](20-analytics.md) | ClickHouse-modeled analytical SQL over columnar projections, insert-only ingest and snapshot consistency |
+| [21-key-value.md](21-key-value.md) | DynamoDB core compatibility levels, types, operations, indexes, TTL, streams and protocol, checked against DynamoDB Local |
 | [22-vectors.md](22-vectors.md) | Vector types, distance operators, exact and HNSW search, freshness gating, pgvector-compatible SQL and native API |
+| [23-plan-semantics.md](23-plan-semantics.md) | Typed programs and plan selection |
 
 ## Performance Claims
 

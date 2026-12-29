@@ -17,16 +17,18 @@ use basisdb_mvcc::{KeyRange, KeyValue, Page, Value};
 use basisdb_proto::generated::basisdb::kv::v1::{
     CompactRequest, CompactResponse, KeyValue as WireKeyValue, RangeRequest, RangeResponse,
 };
-use basisdb_storage::{Engine, Snapshot};
+use basisdb_storage::Snapshot;
 use connectrpc::ConnectError;
 use dedalus_raft::LogIndex;
 
 use crate::command::{KvApplyResult, KvCommand, KvState, storage_error, version_error};
+use crate::read_store::WriteStore;
 use crate::service::KvApi;
 use crate::v1::{MAX_KEY_BYTES, MAX_NAMESPACE_BYTES};
 
 /// Long enough for every v1 name, so a transaction can write any key v1 can.
-pub(crate) const MAX_STORE_KEY_BYTES: usize = MAX_NAMESPACE_BYTES + 1 + MAX_KEY_BYTES;
+pub(crate) use basisdb_mvcc::MAX_STORE_KEY_BYTES;
+const _: () = assert!(MAX_STORE_KEY_BYTES == MAX_NAMESPACE_BYTES + 1 + MAX_KEY_BYTES);
 
 /// etcd's ranges: an empty `range_end` is the key alone, a `range_end` of
 /// one NUL byte is every key from `key` on, and any other is `[key, range_end)`.
@@ -165,16 +167,15 @@ impl KvState {
     pub(crate) fn apply_compact(
         &mut self,
         below: LogIndex,
-        engine: Option<&mut Engine>,
+        writer: WriteStore<'_>,
     ) -> Result<KvApplyResult, ConnectError> {
-        let store = self.read_store();
-        let below = below.min(store.applied());
-        match engine {
-            Some(engine) => engine.compact(below).map_err(storage_error)?,
-            None => self.store.compact(below).map_err(version_error)?,
+        let below = below.min(self.store.applied());
+        match writer {
+            WriteStore::Runs(engine) => engine.compact(below).map_err(storage_error)?,
+            WriteStore::Memory(store) => store.compact(below).map_err(version_error)?,
         }
         Ok(KvApplyResult::Compact(CompactResponse {
-            revision: store.watermark(),
+            revision: self.store.watermark(),
             ..Default::default()
         }))
     }

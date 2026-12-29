@@ -6,9 +6,11 @@ raft_port = 19091
 
 [storage]
 data_dir = "./basisdb-data"
-# Set this on a fresh cluster to keep KV history in sorted runs.
-# All replicas must use the same dedicated filesystem directory.
-# run_store_dir = "./basisdb-runs"
+# The default "disk" stores data on this node's own volume.
+# For resident versions with durable Raft recovery, choose "memory".
+# backend = "disk"
+# Optional checkpoint repository mounted by all replicas. Live data stays local.
+# shared_dir = "./basisdb-shared"
 
 # Optional retention for raw keys beginning with a prefix followed immediately
 # by an eight-byte big-endian Unix millisecond timestamp.

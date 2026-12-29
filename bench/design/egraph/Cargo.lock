@@ -43,6 +43,7 @@ name = "design-egraph"
 version = "0.1.0"
 dependencies = [
  "egg",
+ "quanta",
 ]
 
 [[package]]

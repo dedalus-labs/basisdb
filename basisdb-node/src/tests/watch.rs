@@ -13,7 +13,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use super::cluster::Cluster;
 use super::streams::{records, take};
 use super::versioned::{ALL, append_all, put, txn};
-use super::wait_for_cluster_leader;
+use super::{until, wait_for_cluster_leader};
 use crate::config::StoreConfig;
 
 /// More writes than the feed holds for a watcher that does not read.
@@ -70,7 +70,9 @@ async fn invariant_compaction_ends_a_lagging_watch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cluster = Cluster::start(dir.path(), 1 << 20).await?;
     let leader = wait_for_cluster_leader(&cluster.runtimes, &ALL).await?;
-    let mut watch = cluster.apis[leader].watch_from(quiet()).await?;
+    // Exercise a watch whose replica may lag the node acknowledging compaction.
+    let watcher = (leader + 1) % ALL.len();
+    let mut watch = cluster.apis[watcher].watch_from(quiet()).await?;
     let first = write(&cluster, "a/0".to_owned()).await?;
     assert_eq!(vec![first], take(&mut watch, 1).await?);
 
@@ -83,6 +85,12 @@ async fn invariant_compaction_ends_a_lagging_watch() -> Result<()> {
                 .compact_below(CompactRequest { revision: second, ..Default::default() })
         })
         .await??;
+    // The stream reads local history. Only resume it once that replica has
+    // applied the compaction, even if leadership changed during the burst.
+    until(&[&cluster.runtimes[watcher]], || async {
+        Ok(cluster.states[watcher].read().await.read_store().watermark() >= second)
+    })
+    .await?;
     let ended = watch.next().await.expect("the watch ends with an error");
     let error = ended.expect_err("the watch is refused past the watermark");
     assert_eq!(ErrorCode::OutOfRange, error.code, "{error:?}");
