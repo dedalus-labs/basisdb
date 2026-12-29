@@ -50,6 +50,8 @@ type State = BTreeMap<Vec<u8>, KeyValue>;
 /// the events it wrote, or the conflict.
 fn run(
     state: &State,
+    history: &[Event],
+    watermark: Version,
     last: Version,
     version: Version,
     txn: &Txn,
@@ -71,7 +73,17 @@ fn run(
     }
     let mut succeeded = true;
     for compare in &txn.compares {
-        succeeded &= holds(state, compare)?;
+        succeeded &= if let Target::UnchangedSince(since) = compare.target {
+            if since < watermark {
+                return Err(Conflict::History(VersionError::Compacted {
+                    requested: since,
+                    watermark,
+                }));
+            }
+            !history.iter().any(|e| e.revision > since && compare.keys.contains(&e.key))
+        } else {
+            holds(state, compare)?
+        };
     }
     let ops = if succeeded { &txn.success } else { &txn.failure };
     let mut counters = BTreeMap::new();
@@ -190,6 +202,7 @@ fn holds(state: &State, compare: &Compare) -> Result<bool, Conflict> {
         state.iter().filter(|(key, _)| compare.keys.contains(*key)).map(|(_, kv)| kv).collect();
     if found.is_empty() {
         let ordering = match &compare.target {
+            Target::UnchangedSince(_) => return Err(Conflict::InvalidHistoryCompare),
             Target::Value(_) | Target::Field { .. } => return Ok(false),
             Target::Version(expected) | Target::Create(expected) | Target::Mod(expected) => {
                 0.cmp(expected)
@@ -200,6 +213,7 @@ fn holds(state: &State, compare: &Compare) -> Result<bool, Conflict> {
     let mut held = true;
     for kv in found {
         let ordering = match &compare.target {
+            Target::UnchangedSince(_) => return Err(Conflict::InvalidHistoryCompare),
             Target::Field { path, value } => {
                 let Some(selected) = select(&kv.record.value, path) else {
                     held = false;
@@ -272,7 +286,7 @@ fn replay(history: &[Batch], at: Version) -> (State, Vec<Event>) {
     let mut events = Vec::new();
     let mut last = 0;
     for batch in history.iter().filter(|batch| batch.result.is_ok() && batch.version <= at) {
-        let (next, _, written) = run(&state, last, batch.version, &batch.txn)
+        let (next, _, written) = run(&state, &events, 0, last, batch.version, &batch.txn)
             .expect("a batch the store accepted replays");
         state = next;
         events.extend(written);
@@ -423,7 +437,8 @@ fn draw_compare(tc: &TestCase, latest: &State, last: Version) -> Compare {
     let keys = draw_range(tc);
     let found = latest.iter().find(|(key, _)| keys.contains(*key)).map(|(_, kv)| kv);
     let copy = draw_index(tc, 3) != 0;
-    let target = match (draw_index(tc, 3), found) {
+    let target = match (draw_index(tc, 4), found) {
+        (4, _) => return Compare::unchanged_since(keys, draw_version(tc, 0, last)),
         (0, Some(kv)) if copy => Target::Version(kv.record.version),
         (1, Some(kv)) if copy => Target::Create(kv.record.create_revision),
         (2, Some(kv)) if copy => Target::Mod(kv.mod_revision),
@@ -535,7 +550,7 @@ impl Model {
         } else {
             self.last + draw_version(&tc, 1, 3)
         };
-        let (latest, _) = replay(&self.history, self.last);
+        let (latest, history) = replay(&self.history, self.last);
         let txn = Txn {
             compares: (0..draw_index(&tc, 2))
                 .map(|_| draw_compare(&tc, &latest, self.last))
@@ -544,7 +559,8 @@ impl Model {
             failure: draw_branch(&tc),
         };
 
-        let expected = run(&latest, self.last, version, &txn).map(|(_, outcome, _)| outcome);
+        let expected = run(&latest, &history, self.watermark, self.last, version, &txn)
+            .map(|(_, outcome, _)| outcome);
         let before = self.dump();
         let result = self.store.apply(version, txn.clone(), Events::Collect);
         assert_eq!(result, expected, "apply at version {version} disagrees with the model");

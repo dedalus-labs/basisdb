@@ -6,7 +6,7 @@
 //! A linearizable snapshot and a single native write batch cover the same
 //! SQL range. The public KV wire format is independent of this internal API.
 
-use basisdb_mvcc::{KeyRange, KeyValue, Page, Version};
+use basisdb_mvcc::{KeyRange, KeyValue, Page, Version, VersionError};
 use basisdb_sql::kv::{Kv, KvError, Pinned, Snapshot, WriteBatch, keys};
 use basisdb_storage::{EnginePin, Snapshot as Read};
 use connectrpc::{ConnectError, ErrorCode};
@@ -92,6 +92,12 @@ fn read_error(error: &basisdb_storage::Error) -> KvError {
 /// timeout, a lost leadership or a superseded entry may still commit, and an
 /// aborted proposal cannot say which side of the append it failed on.
 fn commit_error(error: &ConnectError) -> KvError {
+    // A history refusal at apply is conclusive even after the append.
+    if let Some(history) =
+        error.source_arc().and_then(|e| e.downcast_ref::<VersionError>().copied())
+    {
+        return KvError::History(history);
+    }
     match error.code {
         ErrorCode::InvalidArgument => KvError::Limit(error.to_string()),
         ErrorCode::FailedPrecondition | ErrorCode::ResourceExhausted => {

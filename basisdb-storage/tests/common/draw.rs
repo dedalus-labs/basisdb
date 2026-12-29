@@ -96,10 +96,11 @@ fn result(tc: &TestCase) -> CompareResult {
 }
 
 fn compare(tc: &TestCase, last: Version) -> Compare {
-    let target = match index(tc, 3) {
+    let target = match index(tc, 4) {
         0 => Target::Version(version(tc, 0, 3)),
         1 => Target::Create(version(tc, 0, last + 1)),
         2 => Target::Mod(version(tc, 0, last + 1)),
+        4 => return Compare::unchanged_since(range(tc), version(tc, 0, last)),
         _ => Target::Value(value(tc)),
     };
     let target = if tc.draw(gs::booleans()) {

@@ -229,6 +229,10 @@ set `backend = "memory"` for the former default or keep the original shared
 directory. The previous name `run_store_dir` remains valid for `shared_dir`.
 When upgrading a shared layout, allow space for a full copy on each node.
 
+Stop SQL writes before upgrading any replica. Resume them only when every
+replica can read the new `UnchangedSince` compare tag in the Raft log.
+Do not downgrade while any replica retains log entries with this tag.
+
 The default per-range write limit is 4 GiB. Set `max_store_bytes` consistently
 across replicas. This is a storage admission limit. SQL can still materialize
 rows in memory, and document ingestion keeps the original JSON lines in RAM.

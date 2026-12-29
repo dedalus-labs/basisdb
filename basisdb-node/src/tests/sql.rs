@@ -13,10 +13,11 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Compare, CompareResult, Op, Target, Txn, Value};
+use basisdb_mvcc::{Compare, CompareResult, Op, Target, Txn, Value, VersionError};
+use basisdb_proto::generated::basisdb::kv::v1::CompactRequest;
 use basisdb_sql::kv::{Kv, KvError, Pinned, keys};
 use basisdb_sql::serve::{Catalog, CatalogError, ServeError};
-use basisdb_sql::session::{Output, execute};
+use basisdb_sql::session::{Output, Tag, execute};
 use tokio::sync::{Barrier, Notify};
 
 use super::cluster::Cluster;
@@ -102,6 +103,7 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
     let txn = Txn {
         compares: vec![
             Compare { keys: keys::rows("t"), target: Target::Mod(8), result: CompareResult::Less },
+            Compare::unchanged_since(keys::rows("u"), 7),
             Compare {
                 keys: keys::single(key.clone()),
                 target: Target::Mod(0),
@@ -115,7 +117,9 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         failure: Vec::new(),
     };
     let command = KvCommand::sql_write(WriteBatch::try_from(txn.clone())?);
-    // Pin the previous Postcard tag and the zero client and sequence fields.
+    // History appends a tag without changing old commands or revision guards.
+    assert_eq!(postcard::to_stdvec(&Target::Mod(8))?, [2, 8]);
+    assert_eq!(postcard::to_stdvec(&Target::UnchangedSince(7))?, [5, 7]);
     let encoded = postcard::to_stdvec(&command)?;
     assert_eq!(&encoded[..3], &[5, 0, 0]);
     let KvCommand::Txn { txn: admitted, .. } = postcard::from_bytes(&encoded)? else {
@@ -136,6 +140,32 @@ fn invariant_sql_transactions_survive_admission() -> Result<()> {
         ..txn
     };
     assert!(matches!(WriteBatch::try_from(unbounded), Err(KvError::Internal(_))));
+    Ok(())
+}
+
+/// A pinned snapshot can still read after compaction, but can no longer authorize a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuse_compacted_sql_history_at_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_runs(dir.path(), &[]).await?;
+    run(&cluster, &ALL, "CREATE TABLE t (id BIGINT PRIMARY KEY)").await?;
+    let api = &cluster.apis[cluster.group(&ALL).leader().await?];
+    let pin = api.snapshot().await?;
+    let requested = pin.version();
+    run(&cluster, &ALL, "INSERT INTO t VALUES (1)").await?;
+    let watermark = api.snapshot().await?.version();
+    api.compact_below(CompactRequest { revision: watermark, ..Default::default() }).await?;
+    let keys = keys::rows("t");
+    assert_eq!(pin.scan(&keys, 1)?.kvs, Vec::new());
+    let batch = WriteBatch::try_from(Txn {
+        compares: vec![Compare::unchanged_since(keys.clone(), requested)],
+        success: vec![Op::DeleteRange { keys }],
+        failure: Vec::new(),
+    })?;
+    let Err(error) = api.commit(batch).await else { bail!("expected a compacted snapshot") };
+    assert_eq!(error, KvError::History(VersionError::Compacted { requested, watermark }));
+    assert_eq!(error.sqlstate(), "40001");
+    assert_eq!(rows(run(&cluster, &ALL, "SELECT id FROM t").await?)?, [[Value::Int(1)]]);
     Ok(())
 }
 
@@ -209,6 +239,52 @@ async fn invariant_full_table_update_conflicts_with_insert() -> Result<()> {
     let after = rows(run(&cluster, &ALL, "SELECT id, name FROM t ORDER BY id").await?)?;
     let names: Vec<Value> = after.into_iter().map(|row| row[1].clone()).collect();
     assert_eq!(vec![Value::Str("a".into()), Value::Str("b".into()), Value::Str("c".into())], names);
+    Ok(())
+}
+
+/// An autocommit copy must conflict when its only source row disappears
+/// between the snapshot and commit, even though the range is now empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invariant_insert_select_conflicts_with_source_delete() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cluster = Cluster::start_runs(dir.path(), &[]).await?;
+    run(&cluster, &ALL, "CREATE TABLE src (id INT PRIMARY KEY)").await?;
+    run(&cluster, &ALL, "CREATE TABLE dst (id INT PRIMARY KEY)").await?;
+    run(&cluster, &ALL, "INSERT INTO src VALUES (1)").await?;
+    let source = "SELECT id FROM src";
+    let destination = "SELECT id FROM dst";
+    let empty = Vec::<Vec<Value>>::new();
+    assert_eq!(rows(run(&cluster, &ALL, source).await?)?, [[Value::Int(1)]]);
+    assert_eq!(rows(run(&cluster, &ALL, destination).await?)?, empty);
+
+    let snapshots = Arc::new(Barrier::new(2));
+    let deleted = Arc::new(Notify::new());
+    let copy = Racing {
+        api: cluster.apis[cluster.group(&ALL).leader().await?].clone(),
+        snapshots: snapshots.clone(),
+        after: Some(deleted.clone()),
+        committed: None,
+    };
+    let sql = "INSERT INTO dst SELECT id FROM src";
+    let statement = basisdb_sql::parse(sql)?;
+    let insert = async {
+        let result = execute(&copy, &statement[0]).await;
+        let Err(error) = result else { bail!("stale copy committed: {result:?}") };
+        assert_eq!(error.sqlstate(), "40001", "{error}");
+        Ok(())
+    };
+    let delete = async {
+        snapshots.wait().await;
+        let result = run(&cluster, &ALL, "DELETE FROM src WHERE id = 1").await?;
+        assert_eq!(result, Output::Affected { tag: Tag::Delete, rows: 1 });
+        assert_eq!(rows(run(&cluster, &ALL, source).await?)?, empty);
+        assert_eq!(rows(run(&cluster, &ALL, destination).await?)?, empty);
+        deleted.notify_one();
+        Ok(())
+    };
+    tokio::time::timeout(WAIT_LIMIT, async { tokio::try_join!(insert, delete) }).await??;
+    assert_eq!(rows(run(&cluster, &ALL, destination).await?)?, empty);
+    assert_eq!(run(&cluster, &ALL, sql).await?, Output::Affected { tag: Tag::Insert, rows: 0 });
     Ok(())
 }
 

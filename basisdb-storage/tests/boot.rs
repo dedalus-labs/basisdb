@@ -31,10 +31,11 @@ mod common;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Bound::Unbounded;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use basisdb_mvcc::{Conflict, Events, Op, Txn, Value};
+use basisdb_mvcc::{Compare, Conflict, Events, Op, Txn, Value};
 use basisdb_storage::{Engine, EngineOptions, Error, Span};
 use common::crash::CrashStore;
 use futures_util::TryStreamExt;
@@ -163,9 +164,16 @@ async fn load_runs_lazily_on_first_read() {
     drop(writer);
 
     let spy = Arc::new(SpyStore::new(backing));
-    let engine = Engine::open(spy.clone(), root, options).await.unwrap();
+    let mut engine = Engine::open(spy.clone(), root, options).await.unwrap();
     assert_eq!(spy.count_prefix("replica/manifests/"), 1, "boot reads only the manifest");
     assert_eq!(spy.count_prefix("replica/runs/"), 0, "boot reads no run files");
+
+    // A newer point version settles the comparison without opening either run.
+    engine.apply(3, put(&[(b"m", b"new")]), Events::Skip).await.unwrap();
+    let guard = Compare::unchanged_since((Unbounded, Unbounded), 0);
+    let txn = Txn { compares: vec![guard], ..Txn::default() };
+    assert!(!engine.apply(4, txn, Events::Skip).await.unwrap().succeeded);
+    assert_eq!(spy.count_prefix("replica/runs/"), 0, "the memtable proves a change");
 
     let reader = engine.reader();
     let found = reader.get(b"a0", 2).await.unwrap().expect("a0 exists");

@@ -212,13 +212,15 @@ impl basisdb_sql::serve::Catalog for Counting {
     }
 }
 
-/// Invariant: a build pays one compare per existing row, plus a constant.
-/// Witness: builds over 1,000 rows stay inside a node's 1,024-compare
-/// transaction, and a duplicate within the build is still refused.
+/// An index build guards the same four catalog keys and two ranges over
+/// zero or 1,000 rows, while each row still gets its own index entry.
 #[tokio::test]
-async fn build_with_one_compare_per_row() {
+async fn invariant_index_build_guards_are_independent_of_row_count() {
     let db = Counting { db: Memory::new(), last: std::sync::Mutex::new((0, 0)) };
-    let mut statements = vec!["CREATE TABLE wide (id INT PRIMARY KEY, k INT, u INT)".to_owned()];
+    let mut statements = vec![
+        "CREATE TABLE empty_rows (id INT PRIMARY KEY, k INT, u INT)".to_owned(),
+        "CREATE TABLE wide (id INT PRIMARY KEY, k INT, u INT)".to_owned(),
+    ];
     for chunk in 0..10 {
         let values: Vec<_> =
             (0..100).map(|i| chunk * 100 + i).map(|n| format!("({n},{},{n})", n % 7)).collect();
@@ -230,17 +232,20 @@ async fn build_with_one_compare_per_row() {
         }
     }
     for (sql, entries) in [
+        ("CREATE INDEX empty_k ON empty_rows (k)", 0),
         ("CREATE INDEX wide_k ON wide (k)", 1000),
         ("CREATE UNIQUE INDEX wide_u ON wide (u DESC)", 1000),
     ] {
         let statement = basisdb_sql::parse(sql).expect("parses SQL").remove(0);
         execute(&db, &statement).await.expect(sql);
         let (compares, ops) = *db.last.lock().expect("unpoisoned");
-        assert!(compares <= 1000 + 8, "{sql}: {compares} compares");
-        assert_eq!(ops, entries + 1, "{sql}");
+        assert_eq!((compares, ops), (6, entries + 1), "{sql}");
     }
     let duplicate = basisdb_sql::parse("CREATE UNIQUE INDEX wide_dup ON wide (k)")
         .expect("parses SQL")
         .remove(0);
     assert_eq!(execute(&db, &duplicate).await.expect_err("duplicate").sqlstate(), "23505");
+    let insert = "INSERT INTO wide VALUES (1000, 0, 999)";
+    assert_eq!(run(&db.db, insert).await.expect_err("duplicate after build").sqlstate(), "23505");
+    run(&db.db, "INSERT INTO wide VALUES (1000, 0, 1000)").await.expect("only u is unique");
 }

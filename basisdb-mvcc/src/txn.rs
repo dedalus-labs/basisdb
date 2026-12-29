@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::json_update::JsonUpdate;
 use crate::mutation::Mutation;
-use crate::store::{Event, Page, Record, Version};
+use crate::store::{Event, Page, Record, Version, VersionError, check_watermark};
 use crate::value::Value;
 
 mod union;
@@ -52,7 +52,7 @@ pub struct Txn {
     pub failure: Vec<Op>,
 }
 
-/// A test of every live key in `keys` against `target`.
+/// A test of live keys or the history of the whole range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compare {
     pub keys: KeyRange,
@@ -60,7 +60,7 @@ pub struct Compare {
     pub result: CompareResult,
 }
 
-/// The field a compare reads, and the value it compares the field with.
+/// Compare targets are encoded by position in the log, so new ones append.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Version(u64),
@@ -72,6 +72,8 @@ pub enum Target {
         path: Vec<crate::PathSeg>,
         value: Value,
     },
+    /// With `Equal`, require no put or delete after this snapshot.
+    UnchangedSince(Version),
 }
 
 /// How the field must order against the target.
@@ -192,6 +194,10 @@ pub enum Conflict {
     NotBytes { key: Vec<u8> },
     #[error("A compare cannot order {stored} against {target}.")]
     Unordered { stored: &'static str, target: &'static str },
+    #[error("UnchangedSince requires an Equal comparison over range history.")]
+    InvalidHistoryCompare,
+    #[error(transparent)]
+    History(#[from] VersionError),
     #[error(
         "Operation {index} must reference an earlier compatible result in its branch (got {op})."
     )]
@@ -213,12 +219,28 @@ pub enum Conflict {
 }
 
 impl Compare {
+    /// A range read depends on every change, including keys since deleted.
+    pub fn unchanged_since(keys: KeyRange, since: Version) -> Self {
+        Self { keys, target: Target::UnchangedSince(since), result: CompareResult::Equal }
+    }
+
+    /// Only the replicated watermark decides whether the history is available.
+    pub fn history_since(&self, watermark: Version) -> Result<Option<Version>, Conflict> {
+        let Target::UnchangedSince(since) = self.target else { return Ok(None) };
+        if self.result != CompareResult::Equal {
+            return Err(Conflict::InvalidHistoryCompare);
+        }
+        check_watermark(since, watermark)?;
+        Ok(Some(since))
+    }
+
     /// `found` is a live key's mod revision and record. etcd's rule for a
     /// range with no live key: it compares as version, create and mod
     /// revision 0, and fails every value compare. A greater or less compare
     /// of values that `order` cannot order is refused.
     pub fn holds(&self, found: Option<(Version, &Record)>) -> Result<bool, Conflict> {
         let ordering = match (&self.target, found) {
+            (Target::UnchangedSince(_), _) => return Err(Conflict::InvalidHistoryCompare),
             (Target::Value(_) | Target::Field { .. }, None) => return Ok(false),
             (Target::Field { path, value }, Some((_, record))) => {
                 let Some(found) = record.value.get(path) else { return Ok(false) };

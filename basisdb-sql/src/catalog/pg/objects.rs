@@ -163,7 +163,6 @@ impl Objects {
         let mut tables = vec![];
         let mut indexes = vec![];
         for row in plan.scan(keys::descriptors())? {
-            plan.observe(&row);
             let desc = keys::decode_descriptor(&row.record.value)?;
             if !desc.primary_key.is_empty() {
                 let keys =

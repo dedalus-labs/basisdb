@@ -83,10 +83,7 @@ impl Ordered {
     pub(crate) fn read(&self, plan: &mut Plan<'_>) -> Result<Vec<Vec<Value>>, RowError> {
         plan.scan(prefix_range(self.index.prefix()))?
             .into_iter()
-            .map(|entry| {
-                plan.observe(&entry);
-                self.project(&entry)
-            })
+            .map(|entry| self.project(&entry))
             .collect()
     }
 

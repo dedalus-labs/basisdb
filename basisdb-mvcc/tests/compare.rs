@@ -186,6 +186,25 @@ fn seed(store: &Store) {
     store.apply(1, Txn { success: vec![put], ..Default::default() }, Events::Skip).unwrap();
 }
 
+/// A record alone never proves a history predicate, and only equality is defined.
+#[test]
+fn refuse_invalid_history_compares() {
+    let store = Store::new();
+    seed(&store);
+    let mut compare = Compare::unchanged_since(point(b"a"), 1);
+    assert_eq!(compare.holds(None), Err(Conflict::InvalidHistoryCompare));
+    let row = store.get(b"a", 1).unwrap().unwrap();
+    assert_eq!(compare.holds(Some((1, &row.record))), Err(Conflict::InvalidHistoryCompare));
+    for result in [CompareResult::NotEqual, CompareResult::Greater, CompareResult::Less] {
+        compare.result = result;
+        assert_eq!(
+            apply_guarded(&store, vec![compare.clone()]),
+            Err(Conflict::InvalidHistoryCompare)
+        );
+    }
+    assert_eq!(store.applied(), 1);
+}
+
 /// Property: Ordering across types is refused and writes nothing.
 ///
 /// Invariant: equality across kinds is defined and false, null equals only

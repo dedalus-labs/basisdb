@@ -10,7 +10,7 @@
 use std::ops::Bound::{Excluded, Included};
 
 use basisdb_mvcc::value::ValueBudget;
-use basisdb_mvcc::{KeyRange, Op, Target, Txn};
+use basisdb_mvcc::{CompareResult, KeyRange, Op, Target, Txn};
 
 use super::{KvError, keys};
 
@@ -52,7 +52,11 @@ impl TryFrom<Txn> for WriteBatch {
             )));
         }
         for compare in &txn.compares {
-            if !matches!(compare.target, Target::Mod(_) | Target::Create(_) | Target::Version(_)) {
+            if !matches!(
+                (&compare.target, compare.result),
+                (Target::Mod(_) | Target::Create(_) | Target::Version(_), _)
+                    | (Target::UnchangedSince(_), CompareResult::Equal)
+            ) {
                 return Err(KvError::Internal("SQL compares only revisions".into()));
             }
             span(&compare.keys)?;

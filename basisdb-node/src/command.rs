@@ -86,8 +86,8 @@ pub(crate) enum KvCommand {
         end: Option<Vec<u8>>,
         retain_ms: u64,
     },
-    /// Replay compact SQL entries already in the log. New proposals use
-    /// Txn so replicas predating this tag can apply them.
+    /// Replay compact SQL entries already in the log. SQL keeps the `Txn`
+    /// command tag, but `UnchangedSince` requires upgraded readers.
     Write(basisdb_mvcc::txn::WriteSet),
 }
 
@@ -335,7 +335,9 @@ pub(crate) fn storage_error(error: basisdb_storage::Error) -> ConnectError {
 /// A transaction the store refuses before writing anything.
 pub(crate) fn conflict_error(conflict: &Conflict) -> ConnectError {
     match conflict {
+        Conflict::History(error) => version_error(*error).with_source(*error),
         Conflict::DuplicateKey { .. }
+        | Conflict::InvalidHistoryCompare
         | Conflict::Unordered { .. }
         | Conflict::InvalidReference { .. }
         | Conflict::InvalidPatch { .. }

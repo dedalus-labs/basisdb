@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Read index definitions once per statement. Snapshot metadata follows
-//! the same range and per-key validation as normal index lookups.
+//! A scan of the index catalog guards against concurrent CREATE INDEX and DROP INDEX.
 
 use super::{CATALOG, Index, Plan, RowError, TableDesc, index_name, owner};
 use basisdb_mvcc::{KeyValue, txn::prefix_range};
@@ -21,7 +20,6 @@ pub(crate) fn all<'a>(
     let owners: BTreeMap<_, _> = tables.iter().map(|t| (t.name.as_str(), t)).collect();
     let mut indexes = Vec::new();
     for record in scan(plan)? {
-        plan.observe(&record);
         let name = owner(&record)?;
         let table = *owners
             .get(name)

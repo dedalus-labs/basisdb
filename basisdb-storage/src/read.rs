@@ -204,6 +204,29 @@ impl Cursor {
         }
     }
 
+    async fn seek(&mut self, start: &Vec<u8>, end: Option<&Vec<u8>>) -> Result<(), Error> {
+        match self {
+            Cursor::Memtable { memtable, head } => {
+                *head = memtable.next(Bound::Included(start), end);
+            }
+            Cursor::Run { run, block, entry, head } => {
+                *block = run.find_block(start).await?;
+                if *block < run.count_blocks().await? {
+                    *entry = run.read_block(*block).await?.seek(start);
+                }
+                *head = step_run(run, block, entry, end).await?;
+            }
+            Cursor::Sequential { scan, block, entry, .. } => {
+                *block = scan.next().await?;
+                while block.as_ref().is_some_and(|current| current.entries.is_empty()) {
+                    *block = scan.next().await?;
+                }
+                *entry = 0;
+            }
+        }
+        Ok(())
+    }
+
     async fn advance(&mut self, end: Option<&Vec<u8>>) -> Result<(), Error> {
         match self {
             Cursor::Memtable { memtable, head } => {
@@ -290,28 +313,28 @@ impl Merged {
 
     async fn start(&mut self) -> Result<(), Error> {
         for cursor in &mut self.cursors {
-            match cursor {
-                Cursor::Memtable { memtable, head } => {
-                    *head = memtable.next(Bound::Included(&self.start), self.end.as_ref());
-                }
-                Cursor::Run { run, block, entry, head } => {
-                    *block = run.find_block(&self.start).await?;
-                    if *block < run.count_blocks().await? {
-                        *entry = run.read_block(*block).await?.seek(&self.start);
-                    }
-                    *head = step_run(run, block, entry, self.end.as_ref()).await?;
-                }
-                Cursor::Sequential { scan, block, entry, .. } => {
-                    *block = scan.next().await?;
-                    while block.as_ref().is_some_and(|current| current.entries.is_empty()) {
-                        *block = scan.next().await?;
-                    }
-                    *entry = 0;
-                }
-            }
+            cursor.seek(&self.start, self.end.as_ref()).await?;
         }
         self.started = true;
         Ok(())
+    }
+
+    /// Any point version suffices, so inspect stored keys without folding values.
+    pub(crate) async fn has_version_from(mut self, start: Revision) -> Result<bool, Error> {
+        for cursor in &mut self.cursors {
+            if matches!(cursor, Cursor::Run { run, .. } if run.file.timestamps.1 < start) {
+                continue;
+            }
+            cursor.seek(&self.start, self.end.as_ref()).await?;
+            while let Some((stored, _)) = cursor.head() {
+                let key = key::decode(stored).map_err(|e| Error::corrupt(&cursor.location(), e))?;
+                if (start..=self.at).contains(&key.revision) {
+                    return Ok(true);
+                }
+                cursor.advance(self.end.as_ref()).await?;
+            }
+        }
+        Ok(false)
     }
 
     /// The next stored version in key order, with where it came from.

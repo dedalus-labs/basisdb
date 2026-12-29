@@ -166,14 +166,11 @@ fn build(plan: &mut Plan<'_>, create: &CreateIndex) -> Result<(), RowError> {
     fields.insert("rows".into(), Value::Int(count));
     let metadata = Value::Map(fields);
     let index = Index::bind(&name, &table, &metadata)?;
-    // A free name owns no entries. This scan's range compare also covers
-    // every entry the build writes, so the build pays one compare per row.
+    // A free name owns no entries, so one scan guards every entry the build writes.
     if !plan.scan(prefix_range(index.prefix()))?.is_empty() {
         return Err(RowError::Corrupt(format!("entries without an index {name}")));
     }
     for (kv, row) in rows {
-        // Deletions are invisible to the range's "nothing newer" check.
-        plan.observe(&kv);
         if let Some((entry, value)) = index.entry(&kv.key, Some(&row))?
             && !plan.put_scanned(entry, value)
         {
@@ -303,13 +300,10 @@ fn owner(record: &KeyValue) -> Result<&str, RowError> {
     Ok(owner)
 }
 
-/// A range compare guards against newly created indexes. Point reads
-/// protect each descriptor from a concurrent DROP.
 fn catalog(plan: &mut Plan<'_>, table: &str) -> Result<Vec<KeyValue>, RowError> {
     let mut records = Vec::new();
     for record in metadata::scan(plan)? {
         if owner(&record)? == table {
-            plan.observe(&record);
             records.push(record);
         }
     }

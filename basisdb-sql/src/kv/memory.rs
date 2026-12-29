@@ -11,7 +11,7 @@ use std::future;
 use std::sync::{Arc, Mutex};
 
 use basisdb_columnar::segment::Segment;
-use basisdb_mvcc::{Events, Store};
+use basisdb_mvcc::{Conflict, Events, Store};
 
 use super::{Kv, KvError, Pinned};
 use crate::serve::{Catalog, CatalogError};
@@ -54,7 +54,10 @@ impl Kv for Memory {
         self.store
             .apply(version, batch.into_txn(), Events::Skip)
             .map(|outcome| outcome.succeeded)
-            .map_err(|e| KvError::Internal(e.to_string()))
+            .map_err(|error| match error {
+                Conflict::History(error) => KvError::History(error),
+                other => KvError::Internal(other.to_string()),
+            })
     }
 }
 

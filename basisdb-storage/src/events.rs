@@ -21,6 +21,26 @@ use crate::fragments::Fragments;
 use crate::read::{Merged, View};
 use crate::span::Span;
 
+/// A range tombstone changes only keys that were live just before it.
+pub(crate) async fn changed(
+    view: &View,
+    span: &Span,
+    start: Revision,
+    through: Revision,
+) -> Result<bool, Error> {
+    if Merged::new(view, span, through).has_version_from(start).await? {
+        return Ok(true);
+    }
+    for (revision, spans) in collect_range_deletes(view, span, start, through).await? {
+        for deleted in spans {
+            if view.scan(&deleted, revision - 1, 0).await?.more {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Every event in `span` at revisions `start..=through`, in revision order,
 /// then key order.
 pub(crate) async fn collect(

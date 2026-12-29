@@ -3,12 +3,17 @@
 // SPDX-License-Identifier: MIT
 //===----------------------------------------------------------------------===//
 
-//! Two updates whose filters read the rows the other writes.
+//! Concurrent writes validate the rows and ranges they depend on.
 #![allow(clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
 
 use basisdb_mvcc::Value;
 use basisdb_sql::kv::Memory;
-use basisdb_sql::session::{Output, execute};
+use basisdb_sql::serve::{Login, serve};
+use basisdb_sql::session::{Output, Tag, execute};
+use tokio::net::TcpListener;
+use tokio_postgres::{Config, NoTls};
 
 async fn run(db: &Memory, sql: &str) -> Result<Output, String> {
     let statements = basisdb_sql::parse(sql).expect("the statement parses");
@@ -72,6 +77,68 @@ async fn scanned_rows_are_validated() {
 #[tokio::test]
 async fn pinned_rows_are_validated() {
     check_serializable("id IN (1, 2) AND ").await;
+}
+
+async fn two_rows() -> Memory {
+    let db = Memory::racing();
+    run(&db, "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)").await.expect("create");
+    run(&db, "INSERT INTO t VALUES (1, 1), (2, 2)").await.expect("insert");
+    db
+}
+
+/// The second future commits first, deleting a row the scan rejected.
+async fn race_unmatched_delete(sql: &str, tag: Tag, expected: &[i64]) {
+    let db = two_rows().await;
+    let (changed, deleted) = tokio::join!(run(&db, sql), run(&db, "DELETE FROM t WHERE id = 1"));
+    assert_eq!(deleted, Ok(Output::Affected { tag: Tag::Delete, rows: 1 }));
+    assert_eq!(changed, Ok(Output::Affected { tag, rows: 1 }));
+    assert_eq!(counts(&db).await, expected);
+}
+
+#[tokio::test]
+async fn invariant_update_commits_after_unmatched_delete() {
+    race_unmatched_delete("UPDATE t SET n = 3 WHERE n = 2", Tag::Update, &[3]).await;
+}
+
+#[tokio::test]
+async fn invariant_delete_commits_after_unmatched_delete() {
+    race_unmatched_delete("DELETE FROM t WHERE n = 2", Tag::Delete, &[]).await;
+}
+
+#[tokio::test]
+async fn invariant_primary_scan_ignores_unmatched_delete() {
+    race_unmatched_delete("DELETE FROM t WHERE id > 0 AND n = 2", Tag::Delete, &[]).await;
+}
+
+/// Both rows pass the index bounds even though the residual predicate rejects row 1.
+#[tokio::test]
+async fn invariant_secondary_scan_validates_each_candidate() {
+    let db = two_rows().await;
+    run(&db, "CREATE INDEX by_n ON t (n)").await.expect("index");
+    let scan = run(&db, "DELETE FROM t WHERE n > 0 AND id <> 1");
+    let (changed, deleted) = tokio::join!(scan, run(&db, "DELETE FROM t WHERE id = 1"));
+    assert_eq!(deleted, Ok(Output::Affected { tag: Tag::Delete, rows: 1 }));
+    assert_eq!(changed.err().as_deref(), Some("40001"));
+    assert_eq!(counts(&db).await, [2]);
+}
+
+/// An explicit transaction validates the entire scan even when only row 2 matched.
+#[tokio::test]
+async fn invariant_transaction_validates_range() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Arc::new(two_rows().await);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = Config::new();
+    config.host("127.0.0.1").port(listener.local_addr()?.port()).user("tester");
+    tokio::spawn(serve(listener, Arc::clone(&db), Login::Trust));
+    let (client, connection) = config.connect(NoTls).await?;
+    tokio::spawn(connection);
+
+    client.batch_execute("BEGIN; UPDATE t SET n = 3 WHERE n = 2").await?;
+    run(&db, "DELETE FROM t WHERE id = 1").await.expect("delete");
+    let error = client.batch_execute("COMMIT").await.expect_err("the scanned range changed");
+    assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE));
+    assert_eq!(counts(&db).await, [2]);
+    Ok(())
 }
 
 /// Invariant: an update that scanned a row never brings it back after a

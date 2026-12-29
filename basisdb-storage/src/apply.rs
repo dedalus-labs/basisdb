@@ -43,9 +43,10 @@ impl Engine {
         check_writes(&txn.success)?;
         check_writes(&txn.failure)?;
         let view = self.shared.view();
+        let watermark = self.reader().watermark();
         let mut succeeded = true;
         for compare in &txn.compares {
-            succeeded &= holds(&view, compare, last).await?;
+            succeeded &= holds(&view, compare, last, watermark).await?;
         }
         let ops = if succeeded { txn.success } else { txn.failure };
         let (ops, replies) = if needs_resolution(&ops) {
@@ -112,8 +113,17 @@ impl Engine {
     }
 }
 
-async fn holds(view: &View, compare: &Compare, at: Revision) -> Result<bool, Error> {
-    let page = view.scan(&Span::of(&compare.keys), at, usize::MAX).await?;
+async fn holds(
+    view: &View,
+    compare: &Compare,
+    at: Revision,
+    watermark: Revision,
+) -> Result<bool, Error> {
+    let span = Span::of(&compare.keys);
+    if let Some(since) = compare.history_since(watermark)? {
+        return Ok(since >= at || !crate::events::changed(view, &span, since + 1, at).await?);
+    }
+    let page = view.scan(&span, at, usize::MAX).await?;
     if page.kvs.is_empty() {
         return Ok(compare.holds(None)?);
     }

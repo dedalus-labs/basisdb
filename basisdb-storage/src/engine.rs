@@ -9,7 +9,7 @@
 //! no lock orders writers. A `Reader` shares the published view, and reads
 //! and pins run from any task while the writer works.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -91,6 +91,8 @@ pub struct Engine {
     pub(crate) shared: Arc<Shared>,
     reader: Reader,
     pub(crate) manifest: Manifest,
+    /// Each applied revision needs only its last raise beyond the manifest watermark.
+    pending_watermarks: VecDeque<(Revision, Revision)>,
     /// Runs a swap retired, deleted once no read holds them.
     pub(crate) retired: Vec<Arc<Run>>,
     pub(crate) frozen: Option<Frozen>,
@@ -141,6 +143,7 @@ impl Engine {
             shared,
             reader,
             manifest,
+            pending_watermarks: VecDeque::new(),
             retired: Vec::new(),
             frozen: None,
             committing: false,
@@ -167,8 +170,7 @@ impl Engine {
         self.active().bytes()
     }
 
-    /// Raise the watermark to `below`. A compaction removes what no read at
-    /// or above it can see, and the next manifest swap records it.
+    /// Raise the watermark to `below` at the current applied revision.
     pub fn compact(&mut self, below: Revision) -> Result<(), Error> {
         self.check_writer()?;
         let applied = self.reader.applied();
@@ -179,8 +181,21 @@ impl Engine {
         if below < watermark {
             return Err(VersionError::Compacted { requested: below, watermark }.into());
         }
-        self.shared.watermark.store(below, Ordering::Release);
+        if below > watermark {
+            self.pending_watermarks.pop_back_if(|(at, _)| *at == applied);
+            self.pending_watermarks.push_back((applied, below));
+            self.shared.watermark.store(below, Ordering::Release);
+        }
         Ok(())
+    }
+
+    /// Replay must see exactly the raises through the revision being made durable.
+    pub(crate) fn durable_watermark(&self, through: Revision) -> Revision {
+        let end = self.pending_watermarks.partition_point(|&(at, _)| at <= through);
+        match end {
+            0 => self.manifest.watermark,
+            n => self.pending_watermarks[n - 1].1,
+        }
     }
 
     /// Delete every retired run no read holds, and every run file the
@@ -221,6 +236,9 @@ impl Engine {
         self.check_writer()?;
         self.committing = true;
         manifest::commit(&*self.shared.store, &self.shared.root, &next).await?;
+        // A flush can freeze before a second raise at the same applied revision.
+        let persisted = self.pending_watermarks.partition_point(|&(_, w)| w <= next.watermark);
+        self.pending_watermarks.drain(..persisted);
         self.manifest = next;
         self.committing = false;
         Ok(())

@@ -206,6 +206,12 @@ impl Store {
     }
 
     fn holds(&self, compare: &Compare, at: Version) -> Result<bool, Conflict> {
+        if let Some(since) = compare.history_since(self.watermark())? {
+            // Only a live key gets a tombstone, so every entry is a change.
+            return Ok(
+                since >= at || !self.walk(versioned(&compare.keys)).any(|e| e.key().1.0 > since)
+            );
+        }
         let mut matched = false;
         let mut held = true;
         for entry in self.newest(versioned(&compare.keys), at) {
@@ -438,7 +444,7 @@ impl Store {
     }
 }
 
-fn check_watermark(at: Version, watermark: Version) -> Result<(), VersionError> {
+pub(crate) fn check_watermark(at: Version, watermark: Version) -> Result<(), VersionError> {
     if at < watermark {
         return Err(VersionError::Compacted { requested: at, watermark });
     }

@@ -25,8 +25,11 @@ mod common;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use basisdb_mvcc::{Events, KeyRange, MAX_VALUE_BYTES, Mutation, Op, Store, Txn, Value, Version};
-use basisdb_storage::{Engine, EngineOptions, Snapshots, Span};
+use basisdb_mvcc::{
+    Compare, CompareResult, Conflict, Events, KeyRange, MAX_VALUE_BYTES, Mutation, Op, Store,
+    Target, Txn, Value, Version, VersionError,
+};
+use basisdb_storage::{Engine, EngineOptions, Error, Snapshots, Span};
 use common::draw::index;
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -162,6 +165,168 @@ async fn open() -> Engine {
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+/// Physical tombstones count only where they removed a live key, even after a merge.
+#[tokio::test]
+async fn validate_history_across_range_deletes() -> Result<(), Box<dyn std::error::Error>> {
+    use Bound::{Excluded, Included};
+
+    let dir = tempfile::tempdir()?;
+    let disk = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path())?);
+    let mut engine = Engine::open(disk.clone(), "replica".into(), engine_options()).await?;
+    let store = Store::new();
+    let point = |key: u8| (Included(vec![key]), Included(vec![key]));
+    let put = |key: u8| Op::Put { key: vec![key], value: Value::Null };
+    let span = (Included(vec![b'a']), Excluded(vec![b'c']));
+    for (revision, success) in [
+        (1, vec![put(b'b'), put(b'c')]),
+        (2, vec![Op::DeleteRange { keys: span.clone() }]),
+        (3, vec![Op::DeleteRange { keys: span.clone() }]),
+        (4, vec![put(b'd')]),
+        (5, vec![Op::DeleteRange { keys: point(b'd') }]),
+        (6, vec![Op::DeleteRange { keys: point(b'd') }]),
+    ] {
+        let txn = Txn { success, ..Txn::default() };
+        store.apply(revision, txn.clone(), Events::Skip)?;
+        if matches!(revision, 2 | 3) {
+            engine.apply_range_tombstone(revision, Span::of(&span))?;
+        } else {
+            engine.apply(revision, txn, Events::Skip).await?;
+        }
+        engine.flush(revision).await?;
+    }
+    store.compact(1)?;
+    engine.compact(1)?;
+    engine.compact_runs(0..engine.manifest().runs.len()).await?;
+    drop(engine);
+    let mut engine = Engine::open(disk, "replica".into(), engine_options()).await?;
+    let unchanged = Compare::unchanged_since;
+    let absent =
+        Compare { keys: point(b'b'), target: Target::Mod(0), result: CompareResult::Equal };
+    for (compare, expected) in [
+        (unchanged(point(b'a'), 1), true),
+        (unchanged(point(b'b'), 1), false),
+        (unchanged(span, 2), true),
+        (unchanged((Excluded(vec![b'b']), Excluded(vec![b'd'])), 1), true),
+        (unchanged(point(b'd'), 3), false),
+        (unchanged(point(b'd'), 4), false),
+        (unchanged(point(b'd'), 5), true),
+        (absent, true),
+    ] {
+        let version = store.applied() + 1;
+        let txn = Txn { compares: vec![compare], ..Txn::default() };
+        let outcome = store.apply(version, txn.clone(), Events::Skip)?;
+        assert_eq!(outcome.succeeded, expected, "{txn:?}");
+        assert_eq!(engine.apply(version, txn, Events::Skip).await?, outcome);
+    }
+
+    // A previous compare miss cannot turn a refusal into a failure-branch write.
+    let before = store.applied();
+    let txn = Txn {
+        compares: vec![unchanged(point(b'b'), 1), unchanged(all(), 0)],
+        success: vec![put(b's')],
+        failure: vec![put(b'f')],
+    };
+    let error = Conflict::History(VersionError::Compacted { requested: 0, watermark: 1 });
+    assert_eq!(store.apply(before + 1, txn.clone(), Events::Skip), Err(error.clone()));
+    assert!(
+        matches!(engine.apply(before + 1, txn, Events::Skip).await, Err(Error::Conflict(e)) if e == error)
+    );
+    assert_eq!((store.applied(), engine.applied()), (before, before));
+    Ok(())
+}
+
+/// A watermark raised after a transaction cannot invalidate its replay from an older run.
+#[tokio::test]
+async fn replay_history_before_later_compaction() -> Result<(), Error> {
+    let disk = Arc::new(InMemory::new());
+    let open = || Engine::open(disk.clone(), "replica".into(), engine_options());
+    let mut engine = open().await?;
+    let put = |key: u8| Op::Put { key: vec![key], value: Value::Null };
+    engine.apply(1, Txn { success: vec![put(b'a')], ..Txn::default() }, Events::Skip).await?;
+    let txn = Txn {
+        compares: vec![Compare::unchanged_since(
+            (Bound::Included(vec![b'b']), Bound::Unbounded),
+            0,
+        )],
+        success: vec![put(b'b')],
+        failure: vec![],
+    };
+    let expected = engine.apply(2, txn.clone(), Events::Collect).await?;
+    assert!(expected.succeeded);
+    engine.compact(1)?;
+    engine.flush(1).await?;
+    engine.compact_runs(0..1).await?;
+    drop(engine);
+    let mut recovered = open().await?;
+    assert_eq!(recovered.apply(2, txn, Events::Collect).await?, expected);
+    Ok(())
+}
+
+/// A raise before the flush point must still refuse a stale compare on replay.
+#[tokio::test]
+async fn replay_history_after_earlier_compaction() -> Result<(), Error> {
+    use Bound::Included;
+
+    let disk = Arc::new(InMemory::new());
+    let open = || Engine::open(disk.clone(), "replica".into(), engine_options());
+    let put = |key: u8| Op::Put { key: vec![key], value: Value::Null };
+    let write = |key| Txn { success: vec![put(key)], ..Txn::default() };
+    let apply_tail = async |engine: &mut Engine| -> Result<(), Error> {
+        let point = (Included(vec![b'b']), Included(vec![b'b']));
+        let txn = Txn {
+            compares: vec![Compare::unchanged_since(point, 0)],
+            success: vec![put(b'b')],
+            failure: vec![put(b'f')],
+        };
+        let error = Conflict::History(VersionError::Compacted { requested: 0, watermark: 1 });
+        let result = engine.apply(3, txn, Events::Collect).await;
+        assert!(
+            matches!(&result, Err(Error::Conflict(e)) if *e == error),
+            "watermark {}: {result:?}",
+            engine.reader().watermark()
+        );
+        assert_eq!(engine.applied(), 2);
+        engine.apply(4, write(b'd'), Events::Skip).await?;
+        assert_eq!(engine.reader().get(b"b", 4).await?, None);
+        assert_eq!(engine.reader().get(b"f", 4).await?, None);
+        Ok(())
+    };
+    let mut engine = open().await?;
+    engine.apply(1, write(b'a'), Events::Skip).await?;
+    engine.compact(1)?;
+    engine.apply(2, write(b'c'), Events::Skip).await?;
+    apply_tail(&mut engine).await?;
+    engine.flush(2).await?;
+    drop(engine);
+    let mut recovered = open().await?;
+    assert_eq!(recovered.applied(), 2);
+    apply_tail(&mut recovered).await
+}
+
+/// A raise at the frozen revision belongs to the next compaction, even after another apply.
+#[tokio::test]
+async fn replay_history_after_frozen_flush() -> Result<(), Error> {
+    let disk = Arc::new(InMemory::new());
+    let open = || Engine::open(disk.clone(), "replica".into(), engine_options());
+    let mut engine = open().await?;
+    let success = vec![Op::Put { key: b"a".to_vec(), value: Value::Null }];
+    engine.apply(4, Txn { success, ..Txn::default() }, Events::Skip).await?;
+    engine.compact(1)?;
+    let frozen = engine.freeze_flush(4)?;
+    engine.compact(2)?;
+    let txn = Txn { compares: vec![Compare::unchanged_since(all(), 2)], ..Txn::default() };
+    let expected = engine.apply(7, txn.clone(), Events::Collect).await?;
+    engine.compact(3)?;
+    engine.install_flush(frozen.write().await?).await?;
+    assert_eq!(engine.manifest().watermark, 1);
+    engine.compact_runs(0..1).await?;
+    drop(engine);
+    let mut recovered = open().await?;
+    assert_eq!(recovered.reader().watermark(), 2);
+    assert_eq!(recovered.apply(7, txn, Events::Collect).await?, expected);
+    Ok(())
 }
 
 /// The base is a value near the limit, alone in the oldest run, so windows
