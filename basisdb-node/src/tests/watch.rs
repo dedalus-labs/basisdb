@@ -5,7 +5,7 @@
 
 //! Watchers that fall behind the applier's feed catch up from the store.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use basisdb_proto::generated::basisdb::kv::v1::{CompactRequest, TxnRequest, WatchRequest};
 use connectrpc::ErrorCode;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -99,18 +99,31 @@ async fn invariant_compaction_ends_a_lagging_watch() -> Result<()> {
     Ok(())
 }
 
-/// The invariant: a node that replaces its state from a snapshot keeps its
-/// watches, which read what the snapshot brought from its store. The witness
-/// is a watch on a node held back while the others append forty records and
-/// compact their logs every eight entries, so only a snapshot can bring it
-/// level. The watch must deliver all forty appends once each, in order.
+/// A follower watch delivers the same acknowledged history whether it opens
+/// before or after a snapshot brings the follower up to date. Both watches
+/// must also deliver the next live append in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariant_a_watch_follows_a_snapshot_install() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut cluster = Cluster::start_with(dir.path(), 8, StoreConfig::default(), &[2]).await?;
-    let mut watch = cluster.apis[2].watch_from(records(1)).await?;
     let appended = append_all(&cluster, &[0, 1], 1..=40, 0).await?;
+    let start = appended[0];
+    let last = appended[appended.len() - 1];
+    assert!(cluster.states[2].read().await.applied < start, "the follower already applied {start}");
+    let before = cluster.apis[2].watch_from(records(start)).await?;
     cluster.launch(2)?;
-    assert_eq!(appended, take(&mut watch, appended.len()).await?, "the watch lost an append");
+    until(&[&cluster.runtimes[2]], || async {
+        let state = cluster.states[2].read().await;
+        Ok(state.snapshots_installed > 0 && state.applied >= last)
+    })
+    .await?;
+    let after = cluster.apis[2].watch_from(records(start)).await?;
+    let live = append_all(&cluster, &ALL, 41..=41, last).await?;
+    for (when, mut watch) in [("before", before), ("after", after)] {
+        let context = || format!("watch opened {when} snapshot installation");
+        let history = take(&mut watch, appended.len()).await.with_context(context)?;
+        assert_eq!(appended, history, "{}", context());
+        assert_eq!(live, take(&mut watch, 1).await.with_context(context)?, "{}", context());
+    }
     Ok(())
 }
