@@ -190,6 +190,7 @@ impl Exprs<'_> {
         args: &[&FunctionArgExpr],
     ) -> Result<LExpr, SqlError> {
         let columns = self.columns;
+        let _input = columns.references.enter();
         let arg = |e: &Expr| Exprs::row(columns, "aggregate function arguments").bind(e);
         let agg = match (name, distinct, args) {
             (

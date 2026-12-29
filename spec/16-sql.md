@@ -230,6 +230,16 @@ its own dependencies for commit. A scalar subquery returning two or more
 rows raises `21000`. An empty subquery yields null in scalar position,
 false for EXISTS and false for IN, even for a null left operand.
 
+Aggregate arguments with only outer column references belong to an outer
+query. This implementation refuses them with `0A000` until it can place
+their aggregate slots in that query. Arguments and aggregate ordering
+expressions are classified together, including references inside subqueries.
+Ownership is recorded during name resolution, before nested queries simplify
+expressions or discard unused aggregate slots.
+Columns belonging only to those subqueries do not determine aggregate ownership.
+Local column arguments, mixed local and outer arguments, constant arguments,
+uncorrelated subqueries, and correlated filters remain supported.
+
 The [binder](../basisdb-sql/src/bind/scope.rs) assigns a slot range to each
 relation occurrence. A capture carries its lexical depth and slot. A
 derived table can see a left sibling only through a dependent input.

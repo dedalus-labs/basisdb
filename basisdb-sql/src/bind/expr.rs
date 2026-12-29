@@ -5,6 +5,7 @@
 
 //! Binds scalar expressions with Postgres typing.
 
+pub(super) mod aggregate;
 mod builtin;
 mod call;
 mod input;
@@ -388,19 +389,6 @@ impl<'a> Exprs<'a> {
             (field, ty) => return Err(unsupported(format!("EXTRACT({field} FROM {ty})"))),
         };
         Ok(LExpr::Extract { field, expr: Box::new(expr) })
-    }
-
-    fn aggregate(&mut self, agg: LAgg) -> Result<LExpr, SqlError> {
-        let width = self.columns.fields.len();
-        let Some(aggs) = self.aggs.as_deref_mut() else {
-            return Err(SqlError::AggregateNotAllowed(self.clause));
-        };
-        let ty = agg.ty();
-        let index = aggs.iter().position(|a| *a == agg).unwrap_or_else(|| {
-            aggs.push(agg);
-            aggs.len() - 1
-        });
-        Ok(LExpr::Column { index: width + index, ty })
     }
 }
 

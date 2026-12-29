@@ -54,6 +54,240 @@ async fn refused(client: &Client, sql: &str, code: &str) {
 
 const CREATE: &str = "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL)";
 
+/// Invariant: simplification cannot change an aggregate's lexical owner.
+/// Witness: discarded nested references still determine refusals and valid local inputs.
+#[tokio::test]
+async fn invariant_simplified_aggregate_scope() -> Result<()> {
+    let (_, client, _) = setup().await?;
+    for sql in [
+        "SELECT (SELECT count((SELECT CASE WHEN true THEN 1 ELSE x.k END))) \
+         FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count((SELECT coalesce(1, x.k)))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count((SELECT CASE WHEN true THEN 1 ELSE max(x.k+z.k) END \
+         FROM (VALUES (1)) z(k)))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT array_agg(1 ORDER BY (SELECT coalesce(1,x.k)))) \
+         FROM (VALUES (10),(20)) x(k)",
+    ] {
+        refused(&client, sql, "0A000").await;
+    }
+    for (expr, expected) in [
+        ("count((SELECT 1 AS a GROUP BY a))", "2"),
+        ("count((SELECT CASE WHEN true THEN x.k ELSE y.k END))", "2"),
+        ("count((SELECT coalesce(1, y.k)) + x.k)", "2"),
+        ("array_agg(x.k ORDER BY (SELECT coalesce(1, y.k)))", "{10,10}"),
+    ] {
+        let sql =
+            format!("SELECT (SELECT {expr} FROM (VALUES (2),(1)) y(k)) FROM (VALUES (10)) x(k)");
+        let rows = client.simple_query(&sql).await?;
+        let values = rows
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, [expected], "{sql}");
+    }
+    Ok(())
+}
+
+/// Invariant: an aggregate never silently changes its owning query.
+/// Witness: outer-only arguments return an explicit unsupported error.
+#[tokio::test]
+async fn invariant_outer_aggregate_scope() -> Result<()> {
+    let (_, client, _) = setup().await?;
+    for sql in [
+        "SELECT (SELECT sum(x.k)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count(x.k)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count(DISTINCT x.k)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT avg(x.k)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT min(x.k)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT max(x.k)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum(x.k + 1)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum(CASE WHEN false THEN x.k ELSE 0 END)) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT (SELECT sum(x.k))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum((SELECT x.k))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum((SELECT (SELECT x.k)))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum((SELECT x.k + y.k FROM (VALUES (1)) y(k)))) \
+         FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum((SELECT x.k + (SELECT y.k) FROM (VALUES (1)) y(k)))) \
+         FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count(EXISTS (SELECT 1 WHERE x.k > 0))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count(1 IN (SELECT x.k))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT count(x.k IN (SELECT 1))) FROM (VALUES (10),(20)) x(k)",
+        "SELECT (SELECT sum((SELECT z.k FROM (VALUES (1)) y(k) \
+         CROSS JOIN LATERAL (SELECT x.k + y.k AS k) z))) FROM (VALUES (10),(20)) x(k)",
+    ] {
+        let result = client.simple_query(sql).await;
+        let error = result.expect_err(sql);
+        assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("0A000"));
+    }
+    Ok(())
+}
+
+/// Invariant: local aggregate inputs retain their rows and grouping.
+/// Witness: correlated filters, local columns and constant arguments still run.
+#[tokio::test]
+async fn invariant_local_aggregate_scope() -> Result<()> {
+    let (_, client, _) = setup().await?;
+    for (sql, expected) in [
+        ("SELECT sum(k) FROM (VALUES (10),(20)) x(k)", vec!["30"]),
+        ("SELECT (SELECT sum(1)) FROM (VALUES (10),(20)) x(k)", vec!["1", "1"]),
+        ("SELECT (SELECT count(*)) FROM (VALUES (10),(20)) x(k)", vec!["1", "1"]),
+        (
+            "SELECT (SELECT sum(y.k + x.k) FROM (VALUES (1),(2)) y(k)) \
+             FROM (VALUES (10),(20)) x(k) ORDER BY 1",
+            vec!["23", "43"],
+        ),
+        (
+            "SELECT (SELECT sum(y.k) FROM (VALUES (10),(20)) y(k) WHERE y.k=x.k) \
+             FROM (VALUES (10),(20)) x(k) ORDER BY 1",
+            vec!["10", "20"],
+        ),
+    ] {
+        let rows = client.simple_query(sql).await?;
+        let values = rows
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected, "{sql}");
+    }
+    Ok(())
+}
+
+/// Invariant: subquery-local references do not change aggregate ownership.
+/// Witness: closed subqueries and captures of the aggregate input retain their results.
+#[tokio::test]
+async fn invariant_subquery_aggregate_scope() -> Result<()> {
+    let (_, client, _) = setup().await?;
+    for (sql, expected) in [
+        ("SELECT count(EXISTS (SELECT 1))", vec!["1"]),
+        ("SELECT count(1 IN (SELECT 1))", vec!["1"]),
+        ("SELECT sum((SELECT 1)) FROM (VALUES (10),(20)) x(k)", vec!["2"]),
+        ("SELECT sum((SELECT x.k)) FROM (VALUES (10),(20)) x(k)", vec!["30"]),
+        ("SELECT sum((SELECT (SELECT x.k))) FROM (VALUES (10),(20)) x(k)", vec!["30"]),
+        ("SELECT count(EXISTS (SELECT 1 WHERE x.k > 0)) FROM (VALUES (10),(20)) x(k)", vec!["2"]),
+        ("SELECT count(x.k IN (SELECT x.k)) FROM (VALUES (10),(20)) x(k)", vec!["2"]),
+        ("SELECT sum((VALUES (x.k))) FROM (VALUES (10),(20)) x(k)", vec!["30"]),
+        ("SELECT sum((SELECT x.k UNION SELECT x.k)) FROM (VALUES (10),(20)) x(k)", vec!["30"]),
+        (
+            "SELECT sum((SELECT y.k FROM (VALUES (3)) y(k) ORDER BY 1 LIMIT 1)) \
+             FROM (VALUES (10),(20)) x(k)",
+            vec!["6"],
+        ),
+        (
+            "SELECT sum((SELECT max(y.k + x.k) FROM (VALUES (1),(2)) y(k))) \
+             FROM (VALUES (10),(20)) x(k)",
+            vec!["34"],
+        ),
+        (
+            "SELECT (SELECT sum((SELECT y.k + x.k)) FROM (VALUES (1),(2)) y(k)) \
+             FROM (VALUES (10),(20)) x(k) ORDER BY 1",
+            vec!["23", "43"],
+        ),
+        (
+            "SELECT sum((SELECT z.k FROM (VALUES (1)) y(k) \
+             CROSS JOIN LATERAL (SELECT y.k + x.k AS k) z)) FROM (VALUES (10),(20)) x(k)",
+            vec!["32"],
+        ),
+    ] {
+        let rows = client.simple_query(sql).await?;
+        let values = rows
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected, "{sql}");
+    }
+    Ok(())
+}
+
+/// Invariant: every aggregate input contributes to its owning query.
+/// Witness: identical expressions work locally and refuse unsupported outer ownership.
+#[tokio::test]
+async fn invariant_extended_aggregate_scope() -> Result<()> {
+    let (_, client, _) = setup().await?;
+    for (expr, expected) in [
+        ("array_agg(x.k ORDER BY x.k)", "{10,20}"),
+        ("array_agg(1 ORDER BY x.k)", "{1,1}"),
+        ("count(1 IN (x.k, 2))", "2"),
+        ("sum(DISTINCT x.k)", "30"),
+        ("string_agg(x.k::text, ',')", "10,20"),
+        ("count(pg_input_is_valid(x.k::text, 'int4'))", "2"),
+        ("sum(x.k % 3)", "3"),
+        ("sum(bit_count(x.k::bit(8)))", "4"),
+        ("sum(date_part('second', to_timestamp(x.k)))", "30"),
+        ("sum((SELECT row_number() OVER (ORDER BY x.k)))", "2"),
+        ("sum((SELECT lag(x.k, 1, 0) OVER ()))", "0"),
+        ("sum((SELECT row_number() OVER (PARTITION BY x.k)))", "2"),
+        ("count(EXISTS (SELECT 1 FROM generate_series(1, x.k)))", "2"),
+    ] {
+        let sql = format!("SELECT {expr} FROM (VALUES (10),(20)) x(k)");
+        let rows = client.simple_query(&sql).await?;
+        let values = rows
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, [expected], "{sql}");
+        let sql = format!("SELECT (SELECT {expr}) FROM (VALUES (10),(20)) x(k)");
+        let error = client.simple_query(&sql).await.expect_err(&sql);
+        assert_eq!(error.code().map(tokio_postgres::error::SqlState::code), Some("0A000"), "{sql}");
+    }
+    Ok(())
+}
+
+/// Invariant: aggregate ownership combines values and ordering without counting nested-local inputs.
+/// Witness: mixed argument scopes and closed common-table plans retain PostgreSQL results.
+#[tokio::test]
+async fn invariant_ordered_aggregate_scope() -> Result<()> {
+    let (_, client, _) = setup().await?;
+    for (sql, expected) in [
+        (
+            "SELECT (SELECT array_agg(x.k ORDER BY y.k) FROM (VALUES (2),(1)) y(k)) \
+             FROM (VALUES (10),(20)) x(k)",
+            vec!["{10,10}", "{20,20}"],
+        ),
+        (
+            "SELECT (SELECT array_agg(y.k ORDER BY x.k, y.k) FROM (VALUES (2),(1)) y(k)) \
+             FROM (VALUES (10),(20)) x(k)",
+            vec!["{1,2}", "{1,2}"],
+        ),
+        (
+            "SELECT (SELECT count(x.k IN (y.k, 2)) FROM (VALUES (1),(2)) y(k)) \
+             FROM (VALUES (10),(20)) x(k)",
+            vec!["2", "2"],
+        ),
+        (
+            "SELECT sum((WITH t(k) AS (VALUES (1)) SELECT k FROM t)) FROM (VALUES (10),(20)) x(k)",
+            vec!["2"],
+        ),
+        (
+            "SELECT sum((WITH RECURSIVE t(k) AS (VALUES (1) UNION ALL \
+             SELECT k + 1 FROM t WHERE k < 2) SELECT sum(k) FROM t)) FROM (VALUES (10),(20)) x(k)",
+            vec!["6"],
+        ),
+    ] {
+        let rows = client.simple_query(sql).await?;
+        let values = rows
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected, "{sql}");
+    }
+    Ok(())
+}
+
 /// Invariant: DDL, inserts, updates and deletes in one open transaction
 /// appear together exactly once. Witness: the first writer sees its own
 /// state, another connection sees no table and COMMIT advances the log once.
