@@ -219,6 +219,19 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{Corruption, DIGEST, Manifest};
+    use crate::RunCheckpoint;
+
+    #[test]
+    fn reject_run_count_outside_u64() {
+        // A run count of 2^64 would wrap to zero in an otherwise empty manifest.
+        let mut body = vec![0; 4];
+        body.extend([0x80; 9]);
+        body.extend([0x02, 0]);
+        let mut bytes = Sha256::digest(&body).to_vec();
+        bytes.extend_from_slice(&body);
+        let digest = Sha256::digest(&bytes).into();
+        assert_eq!(RunCheckpoint::decode(&bytes, &digest), Err(Corruption::Varint));
+    }
 
     #[test]
     fn reject_reserved_tag_and_trailing_bytes_with_valid_digest() {

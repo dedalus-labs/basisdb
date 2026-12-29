@@ -36,7 +36,7 @@ pub enum Corruption {
     Utf8,
     #[error("A document nests deeper than {0} levels.")]
     Depth(usize),
-    #[error("A varint is longer than 10 bytes.")]
+    #[error("A varint has too many continuation bytes or an integer is out of range.")]
     Varint,
     #[error("A delta folding {folds} writes has no base below it.")]
     FoldedDeltaWithoutBase { folds: u64 },
