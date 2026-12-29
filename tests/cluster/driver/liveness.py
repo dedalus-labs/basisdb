@@ -263,7 +263,8 @@ class LivenessRules:
             outcome.update(revision=at.applied, digests=digests)
             if not set(group.voters + group.learners).issubset(digests):
                 return False
-            check_agreement(at.applied, digests, "Replicas are compared after faults stop")
+            details = check_agreement(at.applied, digests)
+            properties.reachable("Replicas are compared after faults stop", details)
             return True
 
         properties.always(

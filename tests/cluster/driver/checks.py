@@ -23,6 +23,8 @@ MAX_HISTORY_KEYS = 64
 DEEP_APPLIED = 5_000
 DEEP_RESTARTS = 3
 
+DigestDetails = dict[str, int | dict[int, str]]
+
 
 def agree(revision: int, range_id: int = 1) -> dict[int, str]:
     """The digest of range `range_id` on every replica that serves revision, by node."""
@@ -35,12 +37,12 @@ def agree(revision: int, range_id: int = 1) -> dict[int, str]:
     return digests
 
 
-def check_agreement(revision: int, digests: dict[int, str], message: str) -> None:
-    details = {"revision": revision, "digests": digests}
+def check_agreement(revision: int, digests: dict[int, str]) -> DigestDetails:
+    details: DigestDetails = {"revision": revision, "digests": digests}
     properties.always(
         len(set(digests.values())) == 1, "Replicas agree on the store at a revision", details
     )
-    properties.reachable(message, details)
+    return details
 
 
 def ordered(kv: dict[str, str], revision: int) -> bool:
@@ -87,7 +89,8 @@ class CheckRules:
             revision = case.draw(generators.integers(max(at.watermark, 1), at.applied))
         digests = agree(revision, range_id)
         if len(digests) > 1:
-            check_agreement(revision, digests, "Replicas are compared at a revision")
+            details = check_agreement(revision, digests)
+            properties.reachable("Replicas are compared at a revision", details)
         self.observe_nodes()
 
     def observe_nodes(self) -> None:
