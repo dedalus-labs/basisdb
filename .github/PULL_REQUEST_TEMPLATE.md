@@ -1,58 +1,30 @@
-## Summary
+**Closes:** <!-- #123, or none --> | **Stack:** <!-- on #122, or none -->
 
-<!-- What's the purpose of this change? What does it do, and why? -->
+## Issue
 
-## Motivation
+<!-- What is wrong or missing, and who it hurts. One to three sentences. -->
 
-<!-- Why is this change needed? Link to issue if applicable. -->
+## Solution
 
-Closes #
+<!-- The approach, and why it is safe. Then one to five changes, linking the code that matters. -->
 
-## Changes
+## Result
 
-<!-- List the key changes. Reviewers will read this first. -->
+<!--
+What proves it, before and after: a test that failed, a query, a fault run or a
+measurement. Then what was not tested. For performance, give the host, the
+command and the raw data.
+-->
 
--
--
+## Review focus
 
-## Testing
+<!--
+The one thing to check hardest. Name any change to the on-disk format, the wire
+format or the consensus rules, and what an older node or client does with it.
+-->
 
-<!-- How was this tested? Include relevant commands or output. -->
+## References
 
-- [ ] `cargo test --workspace` passes
-- [ ] Manual testing (describe below)
+<!-- The spec section this follows or changes, and related issues and pull requests. -->
 
-```bash
-# Commands used to test
-```
-
-## Security Checklist
-
-<!-- Blockchain/consensus code requires extra scrutiny. Check all that apply. -->
-
-- [ ] No secrets/keys hardcoded or logged
-- [ ] Input validation on all untrusted data
-- [ ] Constant-time comparison for secrets/signatures
-- [ ] Error messages don't leak sensitive info
-- [ ] No integer overflow in arithmetic (checked_* or saturating_*)
-- [ ] No unbounded allocations from untrusted input
-
-## Code Quality
-
-- [ ] `cargo fmt --all` applied
-- [ ] `cargo clippy --workspace` passes with no warnings
-- [ ] New public items have rustdoc comments
-- [ ] No `unwrap()` in non-test code (use `expect()` with context or `?`)
-
-## Breaking Changes
-
-<!-- Does this break existing behavior? If yes, describe migration. -->
-
-- [ ] No breaking changes
-- [ ] Breaking change (describe below):
-
-## Documentation
-
-- [ ] README updated (if needed)
-- [ ] Rustdoc comments added/updated
-- [ ] docs/ updated (if needed)
+**Authorship:** <!-- Exact model IDs, or "a person". -->
