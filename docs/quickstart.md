@@ -304,8 +304,10 @@ psql -h 127.0.0.1 -p 5433 -c "select * from events limit 3"
 ```
 
 Send SQL to the leader. In this alpha a follower serves no SQL: it refuses
-every query with SQLSTATE `57P03` and a message that names the leader, as the
-KV API does with `failed_precondition`.
+the connection with SQLSTATE `57P03` and a message that names the leader, as
+the KV API does with `failed_precondition`. A node that knows no leader yet
+refuses the same way, so a client that connects can query. If leadership moves
+later, open connections stay up and table queries on them fail with `57P03`.
 
 `examples/demo.sh` runs the whole path on one host. It starts three nodes and
 streams one million Bluesky events into a table named `bluesky`. It runs the
